@@ -11,6 +11,26 @@ the actual connection state.
 For source setup, launch commands, Lab root selection, visual styles, and
 current platform limits, see [MAW daily use](docs/maw.md).
 
+## Start with MAW — the actual fork
+
+MAW is a **multi-provider coding assistant for your terminal**. You can use it in an ordinary Git repository without any Ultramonkeydog Lab services, or explicitly launch the Lab-connected mode if you have that separate private system. It is a public fork of [LLxprt Code](https://github.com/vybestack/llxprt-code), not a new implementation of all the upstream CLI features.
+
+| Command | What it does | Needs the Lab? |
+| --- | --- | --- |
+| `maw` | Ordinary coding CLI: provider/profile switching, tools, sessions and coding work | **No** |
+| `maw-lab` / `lab-maw` | Same application, with the existing Lab MCP connection requested | **Yes, for Lab capabilities** |
+| `/mcp` (inside MAW) | Inspect which MCP servers really connected | No — it also exposes missing connections |
+
+**Windows source setup:** Clone this repository, install Node 24+, Git, npm and Bun 1.3.14+ first. From the checkout, run `npm ci` and `npm run build`; then run `& .\scripts\install-maw-windows.ps1` in the same PowerShell window. Start with `maw --help`, then `maw`. The [Windows installation and safe-update guide](docs/maw.md) covers isolated release snapshots, launcher repair and source-worktree preservation.
+
+**Termux / Android ARM64:** There is a separate **experimental** source path using a pinned Android Bun 1.4.2 runtime. Follow the [Termux steps](docs/termux-maw.md); desktop success does not prove every native dependency works on your phone.
+
+**Providers:** MAW's OpenRouter alias starts with `xiaomi/mimo-v2.6-pro` by default, but users can change provider/model explicitly. External model calls may cost money; set up your own credentials/profile. The default is a preference, not a forced or free provider.
+
+**What is distinctive about this fork:** its separate MAW command identity, optional Lab attachment without making the Lab mandatory, Windows launcher/update preservation around dirty development checkouts, and an Android/Termux source path. These are implemented pathways—not a claim that every machine, provider or unattended coding workload has been validated.
+
+This repository is the source; don't confuse installing the upstream `@vybestack/llxprt-code` package with installing the customized MAW fork. The original LLxprt foundation, its upstream documentation and attribution remain below.
+
 The LLxprt foundation, documentation, and Apache-2.0 attribution follow below.
 
 <h1>
