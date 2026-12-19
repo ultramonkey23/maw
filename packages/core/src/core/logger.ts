@@ -6,9 +6,7 @@
 
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
-import { ensureDir } from '../utils/paths.js';
 import { linkOrCopyExclusive } from '@vybestack/llxprt-code-storage/utils/linkOrCopyExclusive.js';
-import { Storage } from '@vybestack/llxprt-code-settings';
 import { debugLogger } from '../utils/debugLogger.js';
 import { delay } from '../utils/delay.js';
 import { handleIsPathEntry, lstatPathEntry } from '../utils/fileIdentity.js';

@@ -22,7 +22,7 @@ import { fuzzyReplace } from '../utils/fuzzy-replacer.js';
 import { validatePathWithinWorkspace } from '../utils/pathValidation.js';
 import { stringOrDefault } from '../utils/stringCoalescing.js';
 import { statFileSizeGate } from '../utils/fileUtils.js';
-import { nodeTextWriteIo, type TextWriteIo } from '../utils/verifiedWrite.js';
+import type { TextWriteIo } from '../utils/verifiedWrite.js';
 
 /**
  * Computes the character offset for the start of a 1-based line number
@@ -389,14 +389,9 @@ export async function readTextFileViaHost(
  * through the same channel the write took.
  */
 export function hostTextWriteIo(host: IToolHost): TextWriteIo {
-  const fileSystemService = host.getFileSystemService?.();
-  if (fileSystemService === undefined) {
-    return nodeTextWriteIo;
-  }
   return {
-    write: (filePath, content) =>
-      fileSystemService.writeTextFile(filePath, content),
-    read: (filePath) => fileSystemService.readTextFile(filePath),
+    write: (filePath, content) => host.writeTextFile(filePath, content),
+    read: (filePath) => host.readTextFile(filePath),
   };
 }
 

@@ -78,7 +78,7 @@ describe('MAW Lab attachment boundary', () => {
     process.env['MAW_LAB_MODE'] = 'on';
     process.env['MAW_LAB_ROOT'] = root;
     const { mcpServers } = resolveMcpServers(settings, context, undefined);
-    expect(Object.keys(mcpServers)).toStrictEqual(['lab', 'other']);
+    expect(Object.keys(mcpServers).sort()).toStrictEqual(['lab', 'other']);
     const lab = mcpServers['lab'];
     expect(lab?.command).toBe('python');
     expect(lab?.cwd).toBe(root);
@@ -196,7 +196,7 @@ describe('MAW Lab attachment boundary', () => {
   it('leaves ordinary LLxprt MCP settings alone', () => {
     delete process.env['MAW_LAB_MODE'];
     const { mcpServers } = resolveMcpServers(settings, context, undefined);
-    expect(Object.keys(mcpServers)).toStrictEqual(['lab', 'other']);
+    expect(Object.keys(mcpServers).sort()).toStrictEqual(['lab', 'other']);
   });
 
   it('respects an explicit MCP server allow list in Lab mode', () => {

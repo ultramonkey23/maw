@@ -55,7 +55,6 @@ import {
   toIdeConnectionStatus,
   readTextFileViaHost,
   hostTextWriteIo,
-  createDefaultToolHost,
   getTargetDirCompat,
   getWorkspaceRootsCompat,
   createEditModifyContext,

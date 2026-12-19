@@ -60,7 +60,7 @@ import {
  * empty settings instead of crashing; production Config always provides it.
  */
 type EphemeralSettingsReader = {
-  getEphemeralSettings?: () => Record<string, unknown>;
+  getInitialSettings?: () => Readonly<Record<string, unknown>>;
 };
 
 export interface MessageStreamDeps {
@@ -831,8 +831,8 @@ export class MessageStreamOrchestrator {
     const getBoundedTurns = () => Math.min(ctx.turns, MAX_TURNS);
 
     const settingsReader: EphemeralSettingsReader = this.deps.config;
-    const settings: Record<string, unknown> =
-      settingsReader.getEphemeralSettings?.() ?? {};
+    const settings: Readonly<Record<string, unknown>> =
+      settingsReader.getInitialSettings?.() ?? {};
     const disabled = settings['tools.disabled'];
     const toolsDisabled =
       Array.isArray(disabled) &&

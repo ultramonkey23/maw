@@ -150,8 +150,9 @@ export class ResultAggregator {
       );
     }
 
-    const previousByExecutionIndex =
-      this.pendingResultsByExecutionIndex.get(entry.executionIndex);
+    const previousByExecutionIndex = this.pendingResultsByExecutionIndex.get(
+      entry.executionIndex,
+    );
     if (previousByExecutionIndex) {
       this.pendingResults.delete(previousByExecutionIndex.callId);
     }
@@ -532,7 +533,7 @@ export class ResultAggregator {
     }
 
     return {
-      getEphemeralSettings: () => ({
+      readExecutionPolicy: () => ({
         ...budget.baseEphemeral,
         'tool-output-max-tokens': fairShare,
         ...(hasTruthyTruncateMode(budget.baseEphemeral)
