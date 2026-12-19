@@ -533,7 +533,7 @@ export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = deepFreezeTable<
     owner: 'application',
     propagation: 'service-reconfigure',
     description:
-      'Maximum bytes queued for session recording writes. Default: 16777216.',
+      'Maximum bytes queued for session recording writes. Default: 16777216 (4194304 on Termux).',
     type: 'number',
     default: 16 * 1024 * 1024,
     persistToProfile: true,
@@ -546,7 +546,7 @@ export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = deepFreezeTable<
     owner: 'application',
     propagation: 'service-reconfigure',
     description:
-      'Maximum bytes queued for persisted session-state writes. Default: 16777216.',
+      'Maximum bytes queued for persisted session-state writes. Default: 16777216 (4194304 on Termux).',
     type: 'number',
     default: 16 * 1024 * 1024,
     persistToProfile: true,

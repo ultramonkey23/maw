@@ -20,6 +20,13 @@ describe('appendDurable', () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
 
+  it('truncates a torn tail instead of gluing onto it', async () => {
+    const file = path.join(dir, 'session.jsonl');
+    await fs.writeFile(file, '{"seq":1}\n{"seq":2,"partial');
+    await appendDurable(file, '{"seq":2}\n');
+    expect(await fs.readFile(file, 'utf-8')).toBe('{"seq":1}\n{"seq":2}\n');
+  });
+
   it('appends sequentially and preserves prior content', async () => {
     const file = path.join(dir, 'session.jsonl');
     await appendDurable(file, '{"seq":1}\n');
