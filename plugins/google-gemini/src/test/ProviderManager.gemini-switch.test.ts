@@ -1,3 +1,4 @@
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -7,7 +8,6 @@
 import { describe, it, expect, beforeEach, vi } from 'bun:test';
 import { ProviderManager } from '@vybestack/llxprt-code-providers/ProviderManager.js';
 import type { IProvider } from '@vybestack/llxprt-code-providers/IProvider.js';
-import { ContentGeneratorRole } from '@vybestack/llxprt-code-providers/ContentGeneratorRole.js';
 import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { GeminiProvider } from '../gemini/GeminiProvider.js';
@@ -24,18 +24,31 @@ describe('ProviderManager - Gemini switching', () => {
 
   beforeEach(() => {
     // Set up runtime context for ProviderManager
+    const settings = new SettingsService();
     const runtime = createProviderRuntimeContext({
-      settingsService: new SettingsService(),
       runtimeId: 'test-runtime',
     });
-    manager = new ProviderManager(runtime);
+    manager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      settings,
+      undefined,
+      runtime,
+      new CredentialAuthority(),
+    );
     mockProvider = {
       name: 'openai',
+      getDefaultModel: () => 'test-model',
       async getModels() {
         return [];
       },
       async *generateChatCompletion() {
-        yield { role: ContentGeneratorRole.ASSISTANT, content: 'test' };
+        yield {
+          speaker: 'ai',
+          blocks: [{ type: 'text', text: 'test' }],
+        } satisfies import('@vybestack/llxprt-code-core/services/history/IContent.js').IContent;
       },
     };
   });
@@ -108,16 +121,24 @@ describe('ProviderManager - Gemini switching', () => {
     try {
       const settings = new SettingsService();
       const runtime = createProviderRuntimeContext({
-        settingsService: settings,
         runtimeId: 'gemini-roundtrip',
       });
-      const roundtripManager = new ProviderManager(runtime);
+      const roundtripManager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        settings,
+        undefined,
+        runtime,
+        new CredentialAuthority(),
+      );
       // Config first so registerProvider applies the full production
       // wrapping (RetryOrchestrator + LoggingProviderWrapper).
       roundtripManager.setConfig(makeFakeConfig());
 
       const gemini = new GeminiProvider();
-      const openai = new OpenAIProvider();
+      const openai = new OpenAIProvider(undefined);
       gemini.setRuntimeSettingsService(settings);
       openai.setRuntimeSettingsService(settings);
       settings.setProviderSetting('gemini', 'auth-key', 'gemini-key-1');

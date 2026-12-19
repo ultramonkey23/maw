@@ -16,13 +16,13 @@
  * @pseudocode 003-github-broker.md lines 38-55
  */
 
+import type { GitHubReportOperations } from '../interfaces/github-report-operations.js';
 import { describe, it, expect } from 'bun:test';
 import {
   GithubTool,
   MUTATING_OPS,
   SUPPORTED_OPS,
   renderChecks,
-  type GitHubBrokerClient,
 } from './github.js';
 import {
   GITHUB_OP_SPECS,
@@ -37,15 +37,15 @@ function textOrEmpty(value: string | null | undefined): string {
 
 function stubClient(
   result: Record<string, unknown> = { ok: true },
-): GitHubBrokerClient & { calls: Array<[string, Record<string, unknown>]> } {
+): GitHubReportOperations & {
+  calls: Array<[string, Record<string, unknown>]>;
+} {
   const calls: Array<[string, Record<string, unknown>]> = [];
-  return {
-    calls,
-    async runOperation(op, params) {
-      calls.push([op, params]);
-      return result;
-    },
+  const dispatch: GitHubReportOperations['readReport'] = async (op, params) => {
+    calls.push([op, params]);
+    return result;
   };
+  return { calls, readReport: dispatch, submitReport: dispatch };
 }
 
 /**
@@ -281,6 +281,71 @@ describe('github tool', () => {
     });
 
     /**
+     * Issue #4001: gh must run in the session workspace, which the host
+     * knows and the model must not control. The directory travels beside the
+     * parameters, never inside them, and is read at call time.
+     *
+     * @issue 4001
+     */
+    it('hands the host workspace directory to the report port as an option, not a parameter', async () => {
+      const seen: Array<{
+        params: Record<string, unknown>;
+        options: unknown;
+      }> = [];
+      const record: GitHubReportOperations['readReport'] = async (
+        _op,
+        params,
+        _signal,
+        options,
+      ) => {
+        seen.push({ params, options });
+        return { ok: true };
+      };
+      let workspace = '/workspace/one';
+      const tool = new GithubTool(
+        { readReport: record, submitReport: record },
+        undefined,
+        () => workspace,
+      );
+
+      await tool
+        .build({ op: 'issue.view', number: 1 })
+        .execute(new AbortController().signal);
+      workspace = '/workspace/two';
+      await tool
+        .build({ op: 'issue.view', number: 2 })
+        .execute(new AbortController().signal);
+
+      expect(seen).toStrictEqual([
+        {
+          params: { number: 1 },
+          options: { workingDirectory: '/workspace/one' },
+        },
+        {
+          params: { number: 2 },
+          options: { workingDirectory: '/workspace/two' },
+        },
+      ]);
+    });
+
+    /**
+     * @issue 4001
+     */
+    it('does not let the model set the working directory', () => {
+      const tool = new GithubTool(stubClient());
+      expect(
+        tool.validateToolParams({
+          op: 'pr.create',
+          title: 't',
+          workingDirectory: '/etc',
+        }),
+      ).not.toBeNull();
+      expect(JSON.stringify(tool.parameterSchema)).not.toContain(
+        'workingDirectory',
+      );
+    });
+
+    /**
      * @plan PLAN-20260731-GHBROKER.P15
      * @requirement REQ-013
      */
@@ -301,10 +366,12 @@ describe('github tool', () => {
      * @requirement REQ-013
      */
     it('reports a broker failure as a tool error', async () => {
-      const failing: GitHubBrokerClient = {
-        async runOperation() {
-          throw new Error('NOT_FOUND: no such issue');
-        },
+      const reject = async (): Promise<Record<string, unknown>> => {
+        throw new Error('NOT_FOUND: no such issue');
+      };
+      const failing: GitHubReportOperations = {
+        readReport: reject,
+        submitReport: reject,
       };
       const tool = new GithubTool(failing);
       const result = await tool
@@ -325,10 +392,12 @@ describe('github tool', () => {
      */
 
     it('prefixes a failure with the github context and guards an empty message', async () => {
-      const empty: GitHubBrokerClient = {
-        async runOperation() {
-          throw new Error('');
-        },
+      const reject = async (): Promise<Record<string, unknown>> => {
+        throw new Error('');
+      };
+      const empty: GitHubReportOperations = {
+        readReport: reject,
+        submitReport: reject,
       };
       const tool = new GithubTool(empty);
       const result = await tool

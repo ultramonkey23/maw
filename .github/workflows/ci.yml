@@ -388,6 +388,9 @@ jobs:
           npm run lint:cli-boundary
           npm run lint:a2a-boundary
 
+      - name: 'Run agent-core import-boundary guard'
+        run: npm run lint:agent-core-boundary
+
       - name: 'Run Gemini containment guard'
         run: |-
           npm run lint:gemini-containment
@@ -484,6 +487,33 @@ jobs:
       - name: 'Run agents API-surface guard'
         run: |-
           npm run lint:agents-api-surface
+
+      # The audit type-checks the non-workspace runtime plugins (see
+      # productionPlugins in scripts/runtime-entry-manifest.ts). The
+      # google-gemini plugin imports @ai-sdk/google from its own
+      # node_modules, which the root `bun install` does not populate, so the
+      # compiler reports TS2307/TS7006 and blocks the service-shape scanner.
+      # Plugin installs need bun >= 1.4.2 for the same reason as the
+      # runtime_plugins job (older Bun re-resolves the plugin lockfile and
+      # stalls on hosted runners). The setup-bun step above installs the
+      # repo pin from .bun-version, which satisfies that floor, so the
+      # installs below use the job's own bun.
+      - name: 'Install runtime plugin dependencies for the audit'
+        run: |-
+          for plugin in plugins/google-gemini plugins/google-mcp-auth; do
+            (cd "$plugin" && bun install --frozen-lockfile --omit=peer)
+          done
+          git checkout -- bun.lock
+
+      - name: 'Run runtime-boundary production audit (#2616)'
+        # TypeScript-aware audit of production sources: every finding and
+        # compiler diagnostic fails, including runtime-service-bundle and
+        # runtime-service-bag-parameter. Needs declarations from build:types.
+        run: |-
+          npm run check:runtime-boundary
+
+      - name: 'Run ambient runtime symbols guard (#3979)'
+        run: npm run check:ambient-runtime-symbols
 
       # ESLint cache is CI opt-in only (issue #2710). The exact key hashes
       # every linted source/config/type input so a changed cross-file type
@@ -1014,7 +1044,7 @@ jobs:
           # An empty list means the API call failed, not that the PR changed
           # nothing: fail open and run the gate (mirrors doc_change_filter).
           if [[ ! -s "${files_json}" ]] || grep -Eq \
-            '^(scripts/|packages/[^/]+/run-bun-tests\.ts$|packages/[^/]+/bun-preload\.ts$|packages/auth/src/__tests__/|packages/cli/bin/|packages/(cli|core)/test/.*run-bun-tests|packages/agents/test-bun/|\.github/workflows/(ci|nightly)\.yml$|bun\.lock$|package(-lock)?\.json$|tsconfig[^/]*)' \
+            '^(scripts/|packages/[^/]+/run-bun-tests\.ts$|packages/[^/]+/bun-preload\.ts$|packages/auth/src/__tests__/|packages/cli/(bin/|src/launcher/|package\.json$)|packages/(cli|core)/test/.*run-bun-tests|packages/agents/test-bun/|\.github/workflows/(ci|nightly)\.yml$|bun\.lock$|package(-lock)?\.json$|tsconfig[^/]*)' \
             "${files_json}"; then
             echo "affected=true" >>"${GITHUB_OUTPUT}"
           else
@@ -1048,13 +1078,13 @@ jobs:
       - name: 'Fix rollup platform dependency'
         if: steps.filter.outputs.affected == 'true'
         run: |-
-          npm install @rollup/rollup-win32-x64-msvc --no-save || true
+          npm install @rollup/rollup-win32-x64-msvc@4.59.0 --no-save --ignore-scripts || true
         shell: 'bash'
 
       - name: 'Run launcher shim and output-generator tests'
         if: steps.filter.outputs.affected == 'true'
         run: |-
-          bun test --preload ./scripts/tests/test-setup.ts scripts/tests/issue-2978-node-shim.bun.test.ts scripts/tests/issue-2978-oven-fallback.bun.test.ts scripts/tests/memory/output-generator.test.ts
+          bun test --preload ./scripts/tests/test-setup.ts scripts/tests/issue-2978-node-shim.bun.test.ts packages/cli/src/launcher/bun-path-resolver.test.ts scripts/tests/issue-2978-oven-fallback.bun.test.ts scripts/tests/memory/output-generator.test.ts
 
       - name: 'Run test-runner and orchestrator meta-tests'
         if: steps.filter.outputs.affected == 'true'
@@ -1137,6 +1167,7 @@ jobs:
         uses: 'actions/setup-node@820762786026740c76f36085b0efc47a31fe5020' # ratchet:actions/setup-node@v7
         with:
           node-version: '${{ matrix.node-version }}'
+          check-latest: true
 
       - name: 'Setup Bun'
         uses: 'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6' # ratchet:oven-sh/setup-bun@v2
@@ -1164,17 +1195,16 @@ jobs:
         # plugins/ directory (#2759), and the google-gemini plugin imports
         # @ai-sdk/google from its own node_modules at load time. Plugin
         # installs need bun >= 1.4.2 for the same reason as the
-        # runtime_plugins job: the repo pin rejects the plugin lockfile's
+        # runtime_plugins job: older Bun rejects the plugin lockfile's
         # unresolved root peers, discards the lock, and re-resolves, which
-        # stalls indefinitely on hosted runners.
+        # stalls indefinitely on hosted runners. The setup-bun step above
+        # installs the repo pin from .bun-version, which satisfies that
+        # floor, so the installs below use the job's own bun.
         run: |-
           bun install
           git checkout -- bun.lock
-          curl -fsSL https://bun.sh/install | BUN_INSTALL="$RUNNER_TEMP/bun-plugin" bash -s "bun-v1.4.2"
-          for plugin in plugins/*/; do
-            if [ -f "${plugin}package.json" ]; then
-              (cd "$plugin" && "$RUNNER_TEMP/bun-plugin/bin/bun" install --omit=peer)
-            fi
+          for plugin in plugins/google-gemini plugins/google-mcp-auth; do
+            (cd "$plugin" && bun install --frozen-lockfile --omit=peer)
           done
           git checkout -- bun.lock
       # Issue #2983: tests never read compiled output. Every workspace declares
@@ -1219,15 +1249,6 @@ jobs:
 
       - name: 'Run shard tests (issue #2707)'
         env:
-          # Provider configuration from repository secrets/variables
-          OPENAI_API_KEY: ${{ secrets[vars.KEY_VAR_NAME] }}
-          OPENAI_API_KEY_2: ${{ secrets[vars.KEY_VAR_NAME_2] }}
-          KEY_VAR_NAME: ${{ vars.KEY_VAR_NAME }}
-          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
-          LLXPRT_DEFAULT_MODEL: ${{ vars.LLXPRT_DEFAULT_MODEL }}
-          LLXPRT_DEFAULT_PROVIDER: ${{ vars.LLXPRT_DEFAULT_PROVIDER }}
-          # Set auth type to provider for API key authentication
-          LLXPRT_AUTH_TYPE: provider
           NO_COLOR: true
           # Ensure OAuth tests are skipped in CI (they require browser interaction)
           CI: true
@@ -1390,6 +1411,24 @@ jobs:
       - name: 'Build project'
         run: |-
           npm run build
+
+      # Reuse this full JS build on Node 24/Linux, independently of shard
+      # selection. All non-doc changes run here, including MCP's transitive
+      # workspace dependencies and the distribution runner. No extra install.
+      # POSIX fixture coverage only; this does not claim Windows coverage.
+      - name: 'Verify standalone MCP distribution'
+        run: |-
+          npm run test:mcp:distribution -- tmp/mcp-distribution-ci
+
+      - name: 'Upload standalone MCP distribution diagnostics'
+        if: ${{ always() }}
+        uses: 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a' # ratchet:actions/upload-artifact@v7
+        with:
+          name: 'mcp-distribution-diagnostics'
+          path: |-
+            tmp/mcp-distribution-ci/
+            !tmp/mcp-distribution-ci/packed/
+          if-no-files-found: 'warn'
 
       - name: 'Run acplint'
         run: |-
@@ -1559,6 +1598,7 @@ jobs:
         uses: 'actions/setup-node@820762786026740c76f36085b0efc47a31fe5020' # ratchet:actions/setup-node@v7
         with:
           node-version: '${{ matrix.node-version }}'
+          check-latest: true
 
       - name: 'Setup Bun'
         uses: 'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6' # ratchet:oven-sh/setup-bun@v2
@@ -1736,9 +1776,8 @@ jobs:
         with:
           # Plugin-local flows need bun >= 1.4.2: earlier releases reject the
           # plugin lockfile's unresolved root peers on re-install and hang.
-          # The repo-wide pin (.bun-version) stays older on purpose so the
-          # root bun.lock format is never migrated.
-          bun-version: '1.4.2'
+          # The repo-wide pin (.bun-version) satisfies that floor.
+          bun-version-file: '.bun-version'
 
       # The plugin contexts sit outside the root workspaces (issue #2759), so
       # each one installs, typechecks, tests, builds, and pack-smokes from its

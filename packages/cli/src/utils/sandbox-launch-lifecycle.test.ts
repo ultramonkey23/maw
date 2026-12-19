@@ -33,10 +33,11 @@ const realAuthProviderModule = {
 };
 void vi.mock('@vybestack/llxprt-code-providers/auth.js', () => ({
   ...realAuthProviderModule,
-  createAndStartProxy: vi.fn(async () => ({ stop: async () => {} })),
-  getProxySocketPath: vi.fn(() => '/tmp/llxprt-issue3450-fake.sock'),
-  getProxyCapabilityToken: vi.fn(() => 'issue3450-fake-capability-token'),
-  stopProxy: vi.fn(async () => {}),
+  createAndStartProxy: vi.fn(async () => ({
+    socketPath: '/tmp/llxprt-issue3450-fake.sock',
+    capabilityToken: 'issue3450-fake-capability-token',
+    stop: async () => {},
+  })),
 }));
 
 // Main-container spawn and shell-based name lookup are stubbed. The async
@@ -197,7 +198,7 @@ describe('#3450 private dependency storage lifecycle on a failed launch', () => 
     // runContainerSandbox resolves the workspace from process.cwd(); launch
     // against the empty fixture instead of this repository's own tree.
     process.chdir(fixturePath);
-    vi.resetAllMocks();
+    vi.clearAllMocks();
     (
       childProcess.execSync as Mock<typeof childProcess.execSync>
     ).mockReturnValue(Buffer.from('image-id\\n'));
@@ -297,7 +298,9 @@ describe('#3450 private dependency storage lifecycle on a failed launch', () => 
     const cliConfig = configWithIncludeDirectories([missingRoot]);
 
     await expect(
-      runContainerSandbox(CONFIG, [], cliConfig),
+      runContainerSandbox(CONFIG, [], cliConfig, undefined, () =>
+        cliConfig.getConfiguredIncludeDirectories(),
+      ),
     ).rejects.toThrowError(missingRoot);
     expect(engine.snapshot().invocations).toStrictEqual([]);
     expect(leakedRunRoots()).toStrictEqual([]);
@@ -309,7 +312,9 @@ describe('#3450 private dependency storage lifecycle on a failed launch', () => 
     const cliConfig = configWithIncludeDirectories([nestedRoot]);
 
     await expect(
-      runContainerSandbox(CONFIG, [], cliConfig),
+      runContainerSandbox(CONFIG, [], cliConfig, undefined, () =>
+        cliConfig.getConfiguredIncludeDirectories(),
+      ),
     ).rejects.toThrowError('overlap');
     expect(engine.snapshot().invocations).toStrictEqual([]);
     expect(leakedRunRoots()).toStrictEqual([]);
@@ -322,7 +327,9 @@ describe('#3450 private dependency storage lifecycle on a failed launch', () => 
       const cliConfig = configWithIncludeDirectories([fileRoot]);
 
       await expect(
-        runContainerSandbox(CONFIG, [], cliConfig),
+        runContainerSandbox(CONFIG, [], cliConfig, undefined, () =>
+          cliConfig.getConfiguredIncludeDirectories(),
+        ),
       ).rejects.toThrowError('mountable directory');
       expect(engine.snapshot().invocations).toStrictEqual([]);
       expect(leakedRunRoots()).toStrictEqual([]);

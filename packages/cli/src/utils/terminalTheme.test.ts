@@ -13,9 +13,11 @@ import {
   afterEach,
   type Mock,
 } from 'bun:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Config, coreEvents } from '@vybestack/llxprt-code-core';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { initializeTestConfig } from '../integration-tests/test-utils.js';
 
 import type { LoadedSettings } from '../config/settings.js';
@@ -55,22 +57,21 @@ void vi.mock('../ui/themes/theme-manager.js', () => ({
 
 describe('setupTerminalAndTheme', () => {
   let config: Config;
-  let settingsService: SettingsService;
   let mockSettings: LoadedSettings;
+  let workspaceRoot: string;
 
   beforeEach(async () => {
     vi.clearAllMocks();
 
-    settingsService = new SettingsService();
+    workspaceRoot = await mkdtemp(join(tmpdir(), 'terminal-theme-'));
     config = new Config({
-      cwd: '/tmp',
-      targetDir: '/tmp/test',
+      cwd: workspaceRoot,
+      targetDir: workspaceRoot,
       debugMode: false,
       question: undefined,
       userMemory: '',
       sessionId: 'test-session',
       model: 'test-model',
-      settingsService,
     });
     await initializeTestConfig(config);
 
@@ -82,8 +83,9 @@ describe('setupTerminalAndTheme', () => {
     } as LoadedSettings;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.clearAllMocks();
+    await rm(workspaceRoot, { recursive: true, force: true });
   });
 
   describe('Interactive TTY', () => {

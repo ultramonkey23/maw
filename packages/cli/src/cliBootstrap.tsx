@@ -22,11 +22,10 @@ import {
   ExitCodes,
   writeToStderr,
   writeToStdout,
-  type Config,
 } from '@vybestack/llxprt-code-core';
 import {
-  debugLogger,
   ConfigurationManager,
+  debugLogger,
   DebugLogger,
 } from '@vybestack/llxprt-code-telemetry';
 import { runExitCleanup } from './utils/cleanup.js';
@@ -48,7 +47,9 @@ export function validateDnsResolutionOrder(
   return defaultValue;
 }
 
-export function configureEarlyDebugLogging(): void {
+export function configureEarlyDebugLogging(
+  configuration: Pick<ConfigurationManager, 'setCliConfig'>,
+): void {
   const bootstrapParsed = parseBootstrapArgs();
   const debugArg = coerceDebugFlag(
     bootstrapParsed.bootstrapArgs.debug ?? undefined,
@@ -58,13 +59,19 @@ export function configureEarlyDebugLogging(): void {
     return;
   }
   const namespaces = typeof debugArg === 'string' ? debugArg : 'llxprt:*';
-  ConfigurationManager.getInstance().setCliConfig({
+  configuration.setCliConfig({
     enabled: true,
     namespaces: namespaces
       .split(',')
       .map((ns) => ns.trim())
       .filter((ns) => ns.length > 0),
   });
+}
+
+export function configureCliDebugLogging(): ConfigurationManager {
+  const configuration = ConfigurationManager.getInstance();
+  configureEarlyDebugLogging(configuration);
+  return configuration;
 }
 
 export async function handleVersionAndHelpFlags(
@@ -138,9 +145,15 @@ export async function maybeRelaunchForMemory(
 }
 
 /** Register per-tool dynamic settings once Config is fully initialized. */
-export function registerDynamicToolSettings(config: Config): void {
+export function registerDynamicToolSettings(
+  describeToolConfiguration: NonNullable<
+    Parameters<typeof generateDynamicToolSettings>[0]
+  >['describeToolConfiguration'],
+): void {
   try {
-    const dynamicToolSettings = generateDynamicToolSettings(config);
+    const dynamicToolSettings = generateDynamicToolSettings({
+      describeToolConfiguration,
+    });
     const fullDynamicSettings: Record<string, SettingDefinition> = {};
     for (const [toolName, definition] of Object.entries(dynamicToolSettings)) {
       fullDynamicSettings[`coreToolSettings.${toolName}`] = definition;

@@ -21,12 +21,29 @@
  * Exit code is 0 when every file passes and 1 when any file fails.
  */
 
+import {
+  resolveRunnerTimeouts,
+  classifyAttempt,
+  runTimeoutRetry,
+  killTimedOutChild,
+  renderJUnitReport,
+  buildCliJUnitCases,
+  escapeCliXml as escapeXml,
+  stripAnsi,
+  parseCaseCounts,
+  failureExcerpt,
+} from '../../scripts/lib/bun-test-retry.js';
 import { spawn } from 'node:child_process';
-import { readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { writeReportFile } from '../../scripts/lib/junit-report-writer.js';
+import {
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { isAbsolute, join, relative, win32 } from 'node:path';
 import {
-  DEFAULT_PER_FILE_TIMEOUT_MS,
-  DEFAULT_PER_TEST_TIMEOUT_MS,
   envPerFileTimeoutMs,
   resolveTestConcurrency,
 } from '../../scripts/lib/bun-test-policy.js';
@@ -37,34 +54,12 @@ import {
   installRunnerSignalHandlers,
   trackRunnerChild,
 } from '../../scripts/lib/bespoke-runner-isolation.js';
+import {
+  collectStallDiagnostics,
+  createStallProbe,
+} from './runner-stall-inspector.js';
 
 process.env.LLXPRT_RUNNING_TESTS = 'true';
-
-const PER_INTEGRATION_FILE_TIMEOUT_MS = 900_000;
-/**
- * Per-test timeout. Bun defaults to 5s, which the tests that spawn the real
- * CLI exceed once the suite runs with concurrency. Passed as a flag because
- * the bunfig.toml key is not picked up for a single-file invocation.
- *
- * Raised from 30s to the shared budget for issue #3139: this workspace was the
- * worst-failing CI shard (5/15 first attempts) because it combined the tight
- * bound with a pool that saturated every core.
- */
-const PER_TEST_TIMEOUT_MS = DEFAULT_PER_TEST_TIMEOUT_MS;
-
-/**
- * Integration tests spawn the built CLI, which cold-starts from TypeScript
- * source and is far slower than an in-process test — especially on a loaded CI
- * runner. They get a larger per-test budget so a slow boot is not reported as a
- * failure.
- *
- * Expressed as a multiple of the shared budget rather than a fixed 120s: once
- * the unit budget rose to 180s for issue #3139 a fixed value silently became
- * the *smaller* of the two, which would have given the slowest tests in the
- * workspace the tightest bound. It stays well inside
- * PER_INTEGRATION_FILE_TIMEOUT_MS, which remains the hang backstop.
- */
-const PER_INTEGRATION_TEST_TIMEOUT_MS = DEFAULT_PER_TEST_TIMEOUT_MS * 2;
 
 const SKIPPED_DIRECTORIES = new Set([
   'node_modules',
@@ -104,9 +99,11 @@ export function toPathArgument(file: string): string {
 }
 
 export function timeoutForFile(file: string): number {
-  return INTEGRATION_FILE_PATTERN.test(file)
-    ? PER_INTEGRATION_TEST_TIMEOUT_MS
-    : PER_TEST_TIMEOUT_MS;
+  return resolveRunnerTimeouts({
+    runner: 'cli',
+    integration: INTEGRATION_FILE_PATTERN.test(file),
+    env: {},
+  }).perTestMs;
 }
 
 /**
@@ -117,16 +114,12 @@ export function timeoutForFile(file: string): number {
  * slow-but-progressing file rather than to bound total runtime.
  */
 export function fileTimeoutForFile(file: string): number {
-  const override = envPerFileTimeoutMs(
-    process.env,
-    'LLXPRT_TEST_FILE_TIMEOUT_MS',
-  );
-  // Integration files keep their dedicated multi-spawn budget: the override
-  // exists for short behavioral-runner tests, not to shrink CI-scale budgets.
-  if (INTEGRATION_FILE_PATTERN.test(file)) {
-    return PER_INTEGRATION_FILE_TIMEOUT_MS;
-  }
-  return override ?? DEFAULT_PER_FILE_TIMEOUT_MS;
+  const runnerEnv = process.env;
+  return resolveRunnerTimeouts({
+    runner: 'cli',
+    integration: INTEGRATION_FILE_PATTERN.test(file),
+    env: runnerEnv,
+  }).perFileMs;
 }
 
 function parseConcurrency(): number {
@@ -142,6 +135,16 @@ function parseConcurrency(): number {
 
 export function isTestFile(fileName: string): boolean {
   return TEST_FILE_PATTERN.test(fileName);
+}
+
+export function requiresFakeEngineExecutables(
+  selectedFiles: readonly string[],
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    platform === 'win32' &&
+    selectedFiles.some((file) => file.startsWith('src/utils/sandbox-'))
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -301,24 +304,21 @@ export async function runTestFileWithTimeoutRetry<
   runAttempt: () => Promise<T>,
   logRetry: (message: string) => void = (message) => console.log(message),
 ): Promise<T> {
-  const firstAttempt = await runAttempt();
-  if (!firstAttempt.timedOut) {
-    return firstAttempt;
-  }
-
-  logRetry(`RETRY (2/2): ${file} after per-file timeout`);
-  return runAttempt();
+  return runTimeoutRetry(file, runAttempt, logRetry);
 }
 
 export async function runTestFile(
   file: string,
-  env: NodeJS.ProcessEnv = { ...process.env },
+  inheritedEnv: NodeJS.ProcessEnv = { ...process.env },
   onTimeout?: () => void,
+  onTimedOutAttempt?: (attempt: TestResult) => void,
 ): Promise<TestResult> {
   assertRunnerActive();
   // Resolve the budget before spawning so an invalid override fails fast
   // instead of stranding an already-started child without a timeout.
   const timeoutMs = fileTimeoutForFile(file);
+  const stallProbe = createStallProbe();
+  const env = { ...inheritedEnv, ...stallProbe.env };
   return new Promise((resolve) => {
     let settled = false;
     let output = '';
@@ -352,33 +352,63 @@ export async function runTestFile(
     // which is how a timeout on one file turns into timeouts on others.
     let killedByTimeout = false;
 
-    const timer = setTimeout(() => {
-      killedByTimeout = true;
-      killProcessTree(child);
+    const reapTimedOutChild = async (): Promise<void> => {
+      // A process that already printed its summary and still did not exit holds
+      // something nothing has named; ask it before the kill destroys the
+      // evidence. A hang before the summary is an ordinary test hang.
+      if (TESTS_FINISHED_PATTERN.test(stripAnsi(output)) && child.pid) {
+        try {
+          console.error(
+            await collectStallDiagnostics(stallProbe, child.pid, file),
+          );
+        } catch (error) {
+          // Diagnostics are best effort and must never keep the kill from
+          // happening.
+          console.error(
+            `Stall diagnostics for ${file} failed: ${String(error)}`,
+          );
+        }
+      }
+      if (!settled) killTimedOutChild({ runner: 'cli', child });
       try {
         onTimeout?.();
       } catch (error) {
         console.error(`Test timeout callback failed: ${String(error)}`);
       }
+    };
+
+    const timer = setTimeout(() => {
+      killedByTimeout = true;
+      void reapTimedOutChild();
     }, timeoutMs);
 
     child.on('exit', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({
+      stallProbe.dispose();
+      const result: TestResult = {
         file,
-        passed: !killedByTimeout && code === 0,
+        passed: classifyAttempt({
+          runner: 'cli',
+          killedByTimer: killedByTimeout,
+          exitCode: code,
+        }).passed,
         exitCode: killedByTimeout ? null : code,
         timedOut: killedByTimeout,
         output,
-      });
+      };
+      // Reported here, before the retry replaces this result, so a recovered
+      // timeout still leaves its output behind.
+      if (result.timedOut) onTimedOutAttempt?.(result);
+      resolve(result);
     });
 
     child.on('error', (error: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      stallProbe.dispose();
       resolve({
         file,
         passed: false,
@@ -390,215 +420,160 @@ export async function runTestFile(
   });
 }
 
-/**
- * XML 1.0 forbids most C0 control characters outright, and Bun test output
- * routinely contains ANSI escapes (U+001B). Emitting them produces a document
- * that a strict parser rejects, which matters because CI feeds this file to a
- * test reporter. Strip the disallowed code points before escaping.
- */
-function stripInvalidXmlChars(value: string): string {
-  // Filtered by code point rather than a regex so no control-character escape
-  // appears in a pattern literal. Allowed C0 characters are tab (0x09), line
-  // feed (0x0A) and carriage return (0x0D).
-  let out = '';
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    const isAllowedControl = code === 0x09 || code === 0x0a || code === 0x0d;
-    const isForbidden = code < 0x20 || code === 0x7f;
-    if (!isForbidden || isAllowedControl) {
-      out += char;
-    }
-  }
-  return out;
-}
-
-/**
- * Kills a timed-out child and anything it spawned. On POSIX the child leads its
- * own process group, so a negative PID signals the whole group; killing only
- * the direct child would strand grandchildren such as a spawned CLI.
- *
- * On Windows there is no process group to signal, so the fallback kills only
- * the direct child and grandchildren can survive the timeout. The suite runs
- * on Linux in CI, so this is a documented limitation rather than a silent one.
- */
-function killProcessTree(child: {
-  pid?: number;
-  kill: (s: NodeJS.Signals) => boolean;
-}): void {
-  if (process.platform !== 'win32' && child.pid !== undefined) {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-      return;
-    } catch {
-      // Group already gone, or the child never became a group leader.
-    }
-  }
-  child.kill('SIGKILL');
-}
-
-export function escapeXml(value: string): string {
-  return stripInvalidXmlChars(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-/**
- * Reads the per-file case tallies out of Bun's summary lines, e.g.
- * " 12 pass", " 1 fail", " 2 skip". Reported so the migration's test-count
- * parity with Vitest can be checked mechanically rather than by eye.
- */
-/**
- * Removes CSI escape sequences so summary parsing does not depend on whether
- * the runner decided to emit colour.
- */
-export function stripAnsi(value: string): string {
-  // Built from a char code rather than written as a regex literal: an escape
-  // character in a literal trips no-control-regex, and suppressing a lint rule
-  // is not an acceptable way to pass it.
-  const csi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
-  return value.replace(csi, '');
-}
-
-export function parseCaseCounts(output: string): {
-  pass: number;
-  fail: number;
-  skip: number;
-  todo: number;
-} {
-  // Bun disables colour when stdout is a pipe, but FORCE_COLOR (or a future
-  // default) would wrap these summary lines in escape sequences and every
-  // count would silently read zero — the worst outcome for a parity check.
-  const plain = stripAnsi(output);
-  const read = (label: string): number => {
-    const pattern = ['^[ \\t]*(\\d+)[ \\t]+', label, '[ \\t]*$'].join('');
-    const match = plain.match(new RegExp(pattern, 'm'));
-    return match ? Number.parseInt(match[1], 10) : 0;
-  };
-  return {
-    pass: read('pass'),
-    fail: read('fail'),
-    skip: read('skip'),
-    todo: read('todo'),
-  };
-}
-
-/**
- * React's "not wrapped in act(...)" warning is a fixed ~10-line block that can
- * repeat dozens of times in a single React/Ink test file. A naive tail of the
- * output is then entirely warning text, and the assertion failures that
- * actually failed the file are unrecoverable from the log. This collapses each
- * warning block to a one-line count before taking the excerpt, so the failures
- * stay visible within the budget. (issue #3149)
- */
-const ACT_WARNING_START =
-  /^An update to .* inside a test was not wrapped in act\(\.\.\.\)/;
-const ACT_WARNING_END =
-  /Learn more at https:\/\/react\.dev\/link\/wrap-tests-with-act/;
-const NEWLINE = String.fromCharCode(10);
-
-function collapseActWarnings(output: string): {
-  body: string;
-  elidedWarnings: number;
-} {
-  const kept: string[] = [];
-  let elided = 0;
-  let skipping = false;
-  // Cap lines consumed after a warning start whose end marker never arrives
-  // (truncated at the source). The standard block is ~10 lines.
-  let skipLineCount = 0;
-  const MAX_WARNING_BODY_LINES = 15;
-  for (const line of output.split(NEWLINE)) {
-    if (!skipping) {
-      if (ACT_WARNING_START.test(line)) {
-        elided += 1;
-        skipLineCount = 1;
-        skipping = !ACT_WARNING_END.test(line);
-      } else {
-        kept.push(line);
-      }
-    } else {
-      skipLineCount++;
-      if (ACT_WARNING_END.test(line)) {
-        skipping = false;
-      } else if (ACT_WARNING_START.test(line)) {
-        elided += 1;
-        skipLineCount = 1;
-        skipping = !ACT_WARNING_END.test(line);
-      } else if (skipLineCount > MAX_WARNING_BODY_LINES) {
-        skipping = false;
-        kept.push(line);
-      }
-    }
-  }
-  return { body: kept.join(NEWLINE), elidedWarnings: elided };
-}
-
-/**
- * Keeps an initial run and a final run of `text` so both the first failures
- * and the trailing summary stay visible when the content exceeds the budget.
- */
-function headTail(text: string, maxChars: number): string {
-  if (maxChars <= 0) return '';
-  if (text.length <= maxChars) return text;
-  const marker = `
-[... output elided ...]
-`;
-  const budget = Math.max(0, maxChars - marker.length);
-  const head = Math.ceil(budget / 2);
-  const tail = budget - head;
-  // Guard tail === 0: String.prototype.slice(-0) returns the whole string.
-  const tailSlice = tail > 0 ? text.slice(-tail) : '';
-  return `${text.slice(0, head)}${marker}${tailSlice}`;
-}
-
-/**
- * Returns a bounded excerpt of a failing file's output that keeps assertion
- * failures visible even when repetitive diagnostic noise would otherwise crowd
- * them out of a fixed-size slice.
- */
-export function failureExcerpt(output: string, maxChars: number): string {
-  if (output.length <= maxChars) {
-    return output;
-  }
-  const { body, elidedWarnings } = collapseActWarnings(output);
-  const banner =
-    elidedWarnings > 0
-      ? `[${elidedWarnings} React "not wrapped in act(...)" warning block(s) elided]
-`
-      : '';
-  const excerpt = headTail(body, maxChars - banner.length);
-  return (banner + excerpt).slice(0, maxChars);
-}
-
 export function generateJUnit(results: readonly TestResult[]): string {
+  const totalFiles = results.length;
   const failedCount = results.filter((result) => !result.passed).length;
-  const testCases = results
-    .map((result) => {
-      const className = escapeXml(
-        result.file.replace(/\.(test|spec)\.tsx?$/, ''),
-      );
-      const failure = result.passed
-        ? ''
-        : result.timedOut
-          ? `<failure message="Timed out after ${
-              fileTimeoutForFile(result.file) / 1000
-            }s">TIMEOUT</failure>`
-          : `<failure message="Exit code ${
-              result.exitCode ?? -1
-            }">${escapeXml(failureExcerpt(stripAnsi(result.output), 4000))}</failure>`;
-      return `    <testcase classname="${className}" name="${className}">${failure}</testcase>`;
-    })
-    .join('\n');
+  return renderJUnitReport({
+    kind: 'workspace-summary',
+    workspace: 'cli',
+    cases: buildCliJUnitCases(results, fileTimeoutForFile),
+    totalFiles,
+    failedCount,
+  });
+}
 
+/**
+ * Writes the report for the given files. The report is written beside its
+ * destination and renamed into place, so a cancellation mid-write cannot leave
+ * a truncated document.
+ */
+export function writeJUnitReport(
+  reportPath: string,
+  results: readonly TestResult[],
+): void {
+  const ordered = [...results].sort((a, b) => a.file.localeCompare(b.file));
+  const temporaryPath = `${reportPath}.${process.pid}.tmp`;
+  try {
+    writeReportFile(temporaryPath, generateJUnit(ordered));
+    renameSync(temporaryPath, reportPath);
+  } catch (error) {
+    rmSync(temporaryPath, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Minimum spacing between partial-report snapshots. A snapshot sorts and
+ * serialises every completed file, so writing one per completed file costs
+ * quadratic work across the run. A job cancelled at its time limit loses at
+ * most this much progress from the report; the runner also flushes on
+ * SIGTERM/SIGINT/SIGHUP and at the end of the run.
+ */
+export const JUNIT_SNAPSHOT_INTERVAL_MS = 30_000;
+
+export interface JUnitCheckpoint {
+  /** Retains a completed file; snapshots only when the interval has elapsed. */
+  record(result: TestResult): void;
+  /** Writes every file recorded so far, regardless of the interval. */
+  flush(): void;
+  /** True when the most recent write failed. */
+  readonly writeFailed: boolean;
+  /** Number of report writes attempted and the time they took. */
+  readonly stats: { readonly writes: number; readonly elapsedMs: number };
+}
+
+export interface JUnitCheckpointOptions {
+  readonly reportPath: string;
+  readonly intervalMs?: number;
+  readonly now?: () => number;
+  readonly write?: (reportPath: string, results: readonly TestResult[]) => void;
+  readonly logError?: (message: string) => void;
+}
+
+export function createJUnitCheckpoint(
+  options: JUnitCheckpointOptions,
+): JUnitCheckpoint {
+  const {
+    reportPath,
+    intervalMs = JUNIT_SNAPSHOT_INTERVAL_MS,
+    now = () => performance.now(),
+    write = writeJUnitReport,
+    logError = (message) => console.error(message),
+  } = options;
+  const recorded: TestResult[] = [];
+  let lastWriteAt = now();
+  let writeFailed = false;
+  let writes = 0;
+  let elapsedMs = 0;
+
+  const flush = (): void => {
+    const startedAt = now();
+    writes++;
+    try {
+      write(reportPath, recorded);
+      writeFailed = false;
+    } catch (error) {
+      // A write failure must not replace the run's verdict with an unhandled
+      // exception, but losing the required CI artifact is still a failed run.
+      writeFailed = true;
+      logError(
+        `Failed to write junit.xml: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    lastWriteAt = now();
+    elapsedMs += lastWriteAt - startedAt;
+  };
+
+  return {
+    record(result) {
+      recorded.push(result);
+      if (now() - lastWriteAt >= intervalMs) flush();
+    },
+    flush,
+    get writeFailed() {
+      return writeFailed;
+    },
+    get stats() {
+      return { writes, elapsedMs };
+    },
+  };
+}
+
+/**
+ * Bun prints this summary line only after every test in the file has run, so
+ * a child that timed out with the line present finished its tests and then
+ * failed to exit.
+ */
+const TESTS_FINISHED_PATTERN = /^Ran \d+ tests? across \d+ files?\./m;
+
+/**
+ * Names how a timed-out attempt ended: after its summary line (the tests ran,
+ * the process then failed to exit) or before it (a test or the process hung).
+ */
+function timeoutSuffix(output: string): string {
+  return TESTS_FINISHED_PATTERN.test(stripAnsi(output))
+    ? ' [timeout: tests finished, process did not exit]'
+    : ' [timeout]';
+}
+
+/** One-line progress record: verdict, position, file and wall-clock time. */
+export function formatFileProgress(
+  result: Pick<TestResult, 'file' | 'passed' | 'timedOut' | 'output'>,
+  position: number,
+  total: number,
+  durationMs: number,
+): string {
+  const verdict = result.passed ? 'PASS' : 'FAIL';
+  const suffix = result.timedOut ? timeoutSuffix(result.output) : '';
+  return `${verdict} (${position}/${total}) ${result.file} ${(
+    durationMs / 1000
+  ).toFixed(2)}s${suffix}`;
+}
+
+/**
+ * Record of an attempt that timed out and is about to be retried. The retry's
+ * result replaces this one, so without this record a recovered timeout leaves
+ * no evidence of whether its tests finished.
+ */
+export function formatTimedOutAttempt(
+  result: Pick<TestResult, 'file' | 'output'>,
+  attemptNumber: number,
+): string {
   return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    `<testsuites tests="${results.length}" failures="${failedCount}">`,
-    `  <testsuite name="cli" tests="${results.length}" failures="${failedCount}">`,
-    testCases,
-    '  </testsuite>',
-    '</testsuites>',
+    `TIMED OUT (attempt ${attemptNumber}) ${result.file}${timeoutSuffix(result.output)}`,
+    failureExcerpt(stripAnsi(result.output), 6000),
   ].join('\n');
 }
 
@@ -639,16 +614,32 @@ async function main(): Promise<void> {
     );
   }
 
+  const reportPath = join(root, 'junit.xml');
+  const checkpoint = createJUnitCheckpoint({ reportPath });
   // Session-scoped fake system root (issue #3622): every spawned test process
   // gets HOME/TMPDIR/XDG_* inside a throwaway root while this runner keeps
   // its real environment for the sentinel guard.
   const isolation = createBespokeRunnerIsolation(process.env);
   const removeSignalHandlers = installRunnerSignalHandlers(() => {
+    // Leave the results gathered so far when the job is cancelled.
+    checkpoint.flush();
     isolation.finalize();
   });
   let exitCode = 1;
   let failFast = false;
   try {
+    // Native fixture compilation must not compete with the test worker pool
+    // or run inside a suite's hook deadline. Keep these build artifacts out
+    // of disposable state directories, whose removal Windows can lock.
+    if (requiresFakeEngineExecutables(selectedFiles, process.platform)) {
+      const { prepareFakeEngineExecutables } = await import(
+        './test-utils/fake-engine-executables.js'
+      );
+      Object.assign(
+        isolation.sessionEnv,
+        await prepareFakeEngineExecutables(join(root, 'tmp')),
+      );
+    }
     const results: TestResult[] = [];
     let nextIndex = 0;
     let completed = 0;
@@ -658,21 +649,44 @@ async function main(): Promise<void> {
         const index = nextIndex++;
         if (index >= selectedFiles.length) return;
         const file = selectedFiles[index];
+        const startedAt = performance.now();
+        // A retry only follows a timeout, so counting timed-out attempts
+        // numbers each attempt correctly.
+        let timedOutAttempts = 0;
         const result = await isolation.runFile(file, () =>
           runTestFileWithTimeoutRetry(file, () =>
-            runTestFile(file, isolation.sessionEnv, () => {
-              failFast = true;
-            }),
+            runTestFile(
+              file,
+              isolation.sessionEnv,
+              () => {
+                failFast = true;
+              },
+              (attempt) => {
+                console.error(
+                  formatTimedOutAttempt(attempt, ++timedOutAttempts),
+                );
+              },
+            ),
           ),
         );
+        const durationMs = performance.now() - startedAt;
         results.push(result);
         completed++;
-        if (!result.passed) {
-          console.error(
-            `FAIL (${completed}/${selectedFiles.length}) ${result.file}${
-              result.timedOut ? ' [timeout]' : ''
-            }`,
-          );
+        checkpoint.record(result);
+        const progress = formatFileProgress(
+          result,
+          completed,
+          selectedFiles.length,
+          durationMs,
+        );
+        if (result.passed) {
+          console.log(progress);
+        } else {
+          console.error(progress);
+          // Emit the failure detail now: a job cancelled before every worker
+          // finishes must still leave the cause of each completed failure.
+          console.error(`\n----- ${result.file} -----`);
+          console.error(failureExcerpt(stripAnsi(result.output), 6000));
         }
       }
     }
@@ -687,11 +701,6 @@ async function main(): Promise<void> {
 
     results.sort((a, b) => a.file.localeCompare(b.file));
     const failed = results.filter((result) => !result.passed);
-
-    for (const result of failed) {
-      console.error(`\n----- ${result.file} -----`);
-      console.error(failureExcerpt(stripAnsi(result.output), 6000));
-    }
 
     const cases = results.reduce(
       (total, result) => {
@@ -716,20 +725,14 @@ async function main(): Promise<void> {
         `(${cases.pass + cases.fail + cases.skip + cases.todo} total)`,
     );
 
-    // A write failure must not replace the run's verdict with an unhandled
-    // exception, but losing the required CI artifact is still a failed run.
-    let junitWriteFailed = false;
-    try {
-      writeFileSync(join(root, 'junit.xml'), generateJUnit(results));
-    } catch (error) {
-      junitWriteFailed = true;
-      console.error(
-        `Failed to write junit.xml: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    exitCode = exitCodeForRun(failed.length, junitWriteFailed);
+    checkpoint.flush();
+    const { writes, elapsedMs } = checkpoint.stats;
+    console.log(`junit.xml: ${writes} writes, ${elapsedMs.toFixed(0)}ms total`);
+    exitCode = exitCodeForRun(failed.length, checkpoint.writeFailed);
+  } catch (error) {
+    // A worker failure ends the run early; keep what had completed.
+    checkpoint.flush();
+    throw error;
   } finally {
     try {
       if (isolation.finalize() > 0) exitCode = 1;
@@ -744,3 +747,5 @@ async function main(): Promise<void> {
 if (import.meta.main) {
   await main();
 }
+
+export { escapeXml, stripAnsi, parseCaseCounts, failureExcerpt };

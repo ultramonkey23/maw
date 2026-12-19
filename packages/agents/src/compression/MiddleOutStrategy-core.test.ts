@@ -1,3 +1,5 @@
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -26,6 +28,10 @@ import {
   toolResponseMsg,
   testProviderRuntime,
 } from './__tests__/MiddleOutStrategy-test-helpers.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 describe('MiddleOutStrategy core', () => {
   // -----------------------------------------------------------------------
@@ -34,12 +40,22 @@ describe('MiddleOutStrategy core', () => {
 
   describe('interface contract', () => {
     it('has name "middle-out"', () => {
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
       expect(strategy.name).toBe('middle-out');
     });
 
     it('reports requiresLLM as true', () => {
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
       expect(strategy.requiresLLM).toBe(true);
     });
   });
@@ -52,7 +68,12 @@ describe('MiddleOutStrategy core', () => {
     it('produces correct top/middle/bottom counts for 20 messages with default thresholds', async () => {
       const history = generateHistory(20);
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
 
@@ -70,7 +91,12 @@ describe('MiddleOutStrategy core', () => {
         topPreserveThreshold: 0.1,
         preserveThreshold: 0.3,
       });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
 
@@ -117,7 +143,12 @@ describe('MiddleOutStrategy core', () => {
       ];
 
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
       const result = await strategy.compress(ctx);
 
       const topMessages = result.newHistory.slice(
@@ -176,11 +207,28 @@ describe('MiddleOutStrategy core', () => {
       const ctx = buildContext({
         history,
         resolveProvider: () => ({
+          invocation: captureProviderInvocation(
+            {
+              fetch: requestFetch,
+              runtimeId: testProviderRuntime.runtimeId,
+              metadata: testProviderRuntime.metadata,
+              globalSettings: new SettingsService().getAllGlobalSettings(),
+              providerSettings: new SettingsService().getProviderSettings(
+                fakeProvider.name,
+              ),
+            },
+            fakeProvider.name,
+          ),
           provider: fakeProvider,
           runtime: testProviderRuntime,
         }),
       });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
 
@@ -224,7 +272,12 @@ describe('MiddleOutStrategy core', () => {
         );
 
         const history = generateHistory(20);
-        const strategy = new MiddleOutStrategy();
+        const strategy = new MiddleOutStrategy(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        );
 
         const ctxWithProfile = buildContext({
           history,
@@ -232,11 +285,39 @@ describe('MiddleOutStrategy core', () => {
           resolveProvider: (profileName?: string) => {
             if (profileName === 'compression-profile') {
               return {
+                invocation: captureProviderInvocation(
+                  {
+                    fetch: requestFetch,
+                    runtimeId: testProviderRuntime.runtimeId,
+                    metadata: testProviderRuntime.metadata,
+                    globalSettings:
+                      new SettingsService().getAllGlobalSettings(),
+                    providerSettings: new SettingsService().getProviderSettings(
+                      profileProvider.name,
+                    ),
+                  },
+                  profileProvider.name,
+                ),
                 provider: profileProvider,
                 runtime: testProviderRuntime,
               };
             }
-            return { provider: defaultProvider, runtime: testProviderRuntime };
+            return {
+              invocation: captureProviderInvocation(
+                {
+                  fetch: requestFetch,
+                  runtimeId: testProviderRuntime.runtimeId,
+                  metadata: testProviderRuntime.metadata,
+                  globalSettings: new SettingsService().getAllGlobalSettings(),
+                  providerSettings: new SettingsService().getProviderSettings(
+                    defaultProvider.name,
+                  ),
+                },
+                defaultProvider.name,
+              ),
+              provider: defaultProvider,
+              runtime: testProviderRuntime,
+            };
           },
         });
         const profileResult = await strategy.compress(ctxWithProfile);
@@ -262,11 +343,31 @@ describe('MiddleOutStrategy core', () => {
         history,
         resolveProvider: (profileName?: string) => {
           resolvedWithProfileName = profileName;
-          return { provider: defaultProvider, runtime: testProviderRuntime };
+          return {
+            invocation: captureProviderInvocation(
+              {
+                fetch: requestFetch,
+                runtimeId: testProviderRuntime.runtimeId,
+                metadata: testProviderRuntime.metadata,
+                globalSettings: new SettingsService().getAllGlobalSettings(),
+                providerSettings: new SettingsService().getProviderSettings(
+                  defaultProvider.name,
+                ),
+              },
+              defaultProvider.name,
+            ),
+            provider: defaultProvider,
+            runtime: testProviderRuntime,
+          };
         },
       });
 
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
       const result = await strategy.compress(ctx);
 
       const topCount = result.metadata.topPreserved!;
@@ -288,7 +389,12 @@ describe('MiddleOutStrategy core', () => {
     it('produces newHistory of [...top, humanSummary, aiAck, ...bottom]', async () => {
       const history = generateHistory(20);
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
 
@@ -322,7 +428,12 @@ describe('MiddleOutStrategy core', () => {
     it('AI acknowledgment message has the expected text', async () => {
       const history = generateHistory(20);
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
       const topCount = result.metadata.topPreserved!;
@@ -345,7 +456,12 @@ describe('MiddleOutStrategy core', () => {
     it('populates all required metadata fields', async () => {
       const history = generateHistory(20);
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
       const meta = result.metadata;
@@ -369,7 +485,12 @@ describe('MiddleOutStrategy core', () => {
     it('sets llmCallMade to true when compression occurs', async () => {
       const history = generateHistory(20);
       const ctx = buildContext({ history });
-      const strategy = new MiddleOutStrategy();
+      const strategy = new MiddleOutStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
 
       const result = await strategy.compress(ctx);
       expect(result.metadata.llmCallMade).toBe(true);

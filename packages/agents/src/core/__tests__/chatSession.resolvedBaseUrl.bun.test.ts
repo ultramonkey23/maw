@@ -1,22 +1,30 @@
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, expect, it } from 'bun:test';
-import { ANTHROPIC_DEFAULT_BASE_URL } from '@vybestack/llxprt-code-providers';
 import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
 import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
-import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import type { RuntimeProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import { createProviderAdapterFromManager } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import { ANTHROPIC_DEFAULT_BASE_URL } from '@vybestack/llxprt-code-providers';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
-import { ChatSession } from '../chatSession.js';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { TestRuntimeProviderManager } from '../../test-utils/runtimeProviderManager.js';
+import { ChatSession } from '../chatSession.js';
+import { chatSessionPorts } from '../chatSessionPorts.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
+
+const settingsOwners: SessionSettingsOwner[] = [];
 
 const UNUSED_CONTENT_GENERATOR: ContentGenerator = {
   generateContent: () => Promise.reject(new Error('Not used by this test')),
@@ -40,8 +48,9 @@ function createChatSession(options: {
   baseUrl?: string;
 }): ChatSession {
   const settingsService = new SettingsService();
+  const settingsOwner = new SessionSettingsOwner(settingsService);
+  settingsOwners.push(settingsOwner);
   const providerRuntime = createProviderRuntimeContext({
-    settingsService,
     runtimeId: 'resolved-base-url-test',
     metadata: { source: 'chatSession.resolvedBaseUrl.bun.test' },
   });
@@ -71,12 +80,37 @@ function createChatSession(options: {
       getToolMetadata: () => undefined,
     },
     providerRuntime,
+    prepareProviderInvocation: (name, parameters, signal) =>
+      settingsOwner.prepareProviderInvocation(
+        runtimeState.runtimeId,
+        name,
+        parameters,
+        signal,
+        undefined,
+        requestFetch,
+      ),
   });
 
-  return new ChatSession(runtimeContext, UNUSED_CONTENT_GENERATOR, {}, []);
+  return new ChatSession(
+    chatSessionPorts(runtimeContext),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    UNUSED_CONTENT_GENERATOR,
+    {},
+    [],
+  );
 }
 
 describe('ChatSession.getResolvedBaseUrl', () => {
+  afterEach(async () => {
+    for (const owner of settingsOwners.splice(0)) await owner.dispose();
+  });
+
   /**
    * @plan:PLAN-20260824-ISSUE2231.P01
    * @requirement:REQ-2231-4
@@ -173,7 +207,7 @@ describe('ChatSession.getResolvedBaseUrl', () => {
    * @plan:PLAN-20260824-ISSUE2231.P01
    * @requirement:REQ-2231-4
    */
-  it('S6: returns undefined when the LB last-selection probe throws, instead of propagating', () => {
+  it('S6: propagates the error thrown by the LB last-selection probe', () => {
     const manager = new TestRuntimeProviderManager();
     const provider = {
       ...createProvider('router'),
@@ -188,8 +222,6 @@ describe('ChatSession.getResolvedBaseUrl', () => {
       baseUrl: 'https://runtime.example/v1',
     });
 
-    const result = chat.getResolvedBaseUrl();
-
-    expect(result).toBeUndefined();
+    expect(() => chat.getResolvedBaseUrl()).toThrow('probe exploded');
   });
 });

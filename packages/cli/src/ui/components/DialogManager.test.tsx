@@ -1,20 +1,14 @@
-/**
- * @license
- * Copyright 2026 Vybestack LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-
-import { Config } from '@vybestack/llxprt-code-core';
-import { buildSlashCommandRuntime } from '../cliUiRuntime.js';
+import { useOwnerSessionAgents } from '../hooks/__tests__/owner-session-agents.js';
+import { createUiSessionOwner } from '../../__tests__/uiSessionOwner.js';
+import { Config, HydratedModel } from '@vybestack/llxprt-code-core';
+import { buildLayoutRuntimeForTest } from '../../__tests__/slash-command-runtime-fixture.js';
 import { DialogManager } from './DialogManager.js';
 import { DialogProvider } from '../stores/dialog/DialogContext.js';
 import { AppCommandsProvider } from '../contexts/AppCommandsContext.js';
 import { createAppCommandBindings } from '../../__tests__/appCommandBindings.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import { useTextBuffer } from './shared/text-buffer.js';
-
 import { hasDialogRequest } from '../../__tests__/dialogStore.js';
-
 import { describe, it, expect, vi, beforeEach } from 'bun:test';
 import {
   renderHook,
@@ -22,22 +16,24 @@ import {
   renderWithProviders,
   createMockSettings,
 } from '../../__tests__/render.js';
-import type { HydratedModel } from '@vybestack/llxprt-code-core';
-
-// Mock the providers runtime barrel to avoid the broken dist dependency chain.
-void vi.mock('@vybestack/llxprt-code-providers/runtime.js', () => ({
-  parseEphemeralSettingValue: vi.fn(),
-  applyCliSetArguments: vi.fn(() => ({ modelParams: {} })),
-}));
-
-void vi.mock('@vybestack/llxprt-code-providers', () => ({}));
-
+import { readFile } from 'node:fs/promises';
 import { useModelDialogHandler } from './modelDialogHandler.js';
+import { bindModelSwitchRecording } from '../utils/recordActiveProviderSwitch.js';
 import {
   createDialogStore,
   type DialogStore,
   type DialogRequest,
 } from '../stores/dialog/dialogStore.js';
+
+/**
+ * @license
+ * Copyright 2026 Vybestack LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// Mock the providers runtime barrel to avoid the broken dist dependency chain.
+
+void vi.mock('@vybestack/llxprt-code-providers', () => ({}));
 
 // --- Stateful runtime fake ---
 interface FakeRuntimeState {
@@ -88,7 +84,7 @@ function createFakeRuntime(overrides: Partial<FakeRuntimeState> = {}) {
       }
       return state.setProviderResult;
     }),
-    getActiveProviderStatus: vi.fn(() => state.providerStatus),
+    providerStatus: vi.fn(() => state.providerStatus),
     getActiveProviderName: () => state.providerStatus.providerName,
   };
 }
@@ -97,9 +93,27 @@ let fakeRuntime: ReturnType<typeof createFakeRuntime>;
 let mockAddItem: ReturnType<typeof vi.fn>;
 let callSequence: string[];
 
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  useRuntimeApi: () => fakeRuntime,
-}));
+const selectedRuntimeMock1 = (() =>
+  (() => {
+    const useSelectedTestRuntime = () => fakeRuntime;
+    return {
+      useGetActiveProviderName: () =>
+        useSelectedTestRuntime().getActiveProviderName,
+
+      useProviderStatus: () => useSelectedTestRuntime().providerStatus,
+
+      useSetActiveModel: () => useSelectedTestRuntime().setActiveModel,
+
+      useSetProvider: () => useSelectedTestRuntime().setProvider,
+
+      useRuntimeApi: useSelectedTestRuntime,
+    };
+  })())();
+void vi.mock('../contexts/RuntimeContext.js', () => selectedRuntimeMock1);
+void vi.mock(
+  '../../__tests__/runtime-context-fixture.js',
+  () => selectedRuntimeMock1,
+);
 
 function makeModel(provider: string, id: string): HydratedModel {
   return {
@@ -117,21 +131,64 @@ function createSeededStore(): DialogStore {
 }
 
 describe('useModelDialogHandler', () => {
+  const openAgent = useOwnerSessionAgents();
   beforeEach(() => {
     mockAddItem = vi.fn();
     callSequence = [];
     fakeRuntime = createFakeRuntime();
   });
+  it('persists model selection through the Agent recorder without a raw write', async () => {
+    const { agent } = await openAgent();
+    await agent.setHistory([
+      { speaker: 'human', blocks: [{ type: 'text', text: 'start' }] },
+    ]);
+    await agent.session.setRecording({ enabled: true });
+    const path = agent.session.getRecording().path;
+    if (!path) throw new Error('No recording path');
+    const store = createSeededStore();
+    const rawWrite = vi.fn();
+    const { result, unmount } = renderHook(() =>
+      useModelDialogHandler(
+        fakeRuntime as never,
+        mockAddItem,
+        store,
+        'openai',
+        bindModelSwitchRecording(
+          'agent',
+          (event) => agent.session.recordRecordingEvent(event),
+          { recordProviderSwitch: rawWrite },
+        ),
+      ),
+    );
+    result.current(makeModel('openai', 'owner-model'));
+    await waitFor(() =>
+      expect(hasDialogRequest(store, 'modelConfig')).toBe(true),
+    );
+    const lines = (await readFile(path, 'utf8')).split('\n');
+    expect(
+      lines.filter((line) => line.includes('provider_switch')),
+    ).toHaveLength(1);
+    expect(rawWrite).not.toHaveBeenCalled();
+    unmount();
+  }, 30000);
 
   it('opens config dialog after successful same-provider model switch', async () => {
     const store = createSeededStore();
+    // The success path records the switch, so bind the real unowned,
+    // no-recorder configuration rather than a stand-in callback.
     const { result } = renderHook(() =>
       useModelDialogHandler(
         fakeRuntime as never,
         mockAddItem,
         store,
         'openai',
-        {},
+        bindModelSwitchRecording(
+          undefined,
+          () => {
+            throw new Error('Unexpected owner recording');
+          },
+          undefined,
+        ),
       ),
     );
 
@@ -153,7 +210,7 @@ describe('useModelDialogHandler', () => {
         mockAddItem,
         store,
         'openai',
-        { recordingIntegration: { recordProviderSwitch } },
+        recordProviderSwitch,
       ),
     );
 
@@ -181,7 +238,7 @@ describe('useModelDialogHandler', () => {
         mockAddItem,
         store,
         'openai',
-        {},
+        () => undefined,
       ),
     );
 
@@ -205,7 +262,7 @@ describe('useModelDialogHandler', () => {
         mockAddItem,
         store,
         'openai',
-        {},
+        () => undefined,
       ),
     );
 
@@ -232,7 +289,7 @@ describe('useModelDialogHandler', () => {
         mockAddItem,
         store,
         'openai',
-        {},
+        () => undefined,
       ),
     );
 
@@ -266,7 +323,7 @@ describe('useModelDialogHandler', () => {
         mockAddItem,
         store,
         'openai',
-        { recordingIntegration: { recordProviderSwitch } },
+        recordProviderSwitch,
       ),
     );
 
@@ -290,13 +347,20 @@ const LOAD_PROFILE_MARKER = 'Select Profile (';
 const CREATE_PROFILE_MARKER = 'Create New Profile - Step 1 of 6';
 const TOOLS_MARKER = 'Select a tool to disable:';
 
-function DialogManagerHarness({ store }: { store: DialogStore }) {
+function DialogManagerHarness({
+  store,
+  owner,
+}: {
+  store: DialogStore;
+  owner: Awaited<ReturnType<typeof createUiSessionOwner>>;
+}) {
   const buffer = useTextBuffer({
     viewport: { width: 100, height: 40 },
     isValidPath: () => false,
   });
   const bindings = createAppCommandBindings('DialogManager', {
     buffer,
+    generatePromptContent: null,
     commandContext: createMockCommandContext(),
     inputHistory: [],
   });
@@ -315,7 +379,7 @@ function DialogManagerHarness({ store }: { store: DialogStore }) {
       return standIn;
     },
   });
-  const config = buildSlashCommandRuntime(
+  const config = buildLayoutRuntimeForTest(
     new Config({
       sessionId: 'dialog-dispatch',
       targetDir: process.cwd(),
@@ -323,48 +387,60 @@ function DialogManagerHarness({ store }: { store: DialogStore }) {
       debugMode: false,
       model: 'test',
     }),
+    owner,
   );
   return (
     <AppCommandsProvider value={commands}>
       <DialogProvider store={store}>
-        <DialogManager config={config} settings={createMockSettings({})} />
+        <DialogManager
+          readIdeWorkspaceTrust={() => undefined}
+          subscribeIdeWorkspaceTrust={() => () => {}}
+          config={config}
+          settings={createMockSettings({})}
+        />
       </DialogProvider>
     </AppCommandsProvider>
   );
 }
 
-function renderDialogManager(requests: DialogRequest[]): string {
+async function renderDialogManager(requests: DialogRequest[]): Promise<string> {
+  const owner = await createUiSessionOwner();
   const store = createDialogStore();
   for (const request of requests) store.commands.openDialog(request);
-  const view = renderWithProviders(<DialogManagerHarness store={store} />, {
-    terminal: {
-      terminalWidth: 100,
-      terminalHeight: 40,
-      mainAreaWidth: 100,
-      constrainHeight: false,
+  const view = renderWithProviders(
+    <DialogManagerHarness store={store} owner={owner} />,
+    {
+      terminal: {
+        terminalWidth: 100,
+        terminalHeight: 40,
+        mainAreaWidth: 100,
+        constrainHeight: false,
+      },
+      settingsProfile: {
+        providerOptions: ['ollama'],
+        profiles: ['alpha', 'beta'],
+        toolsDialogTools: [
+          {
+            name: 'shell',
+            displayName: 'Shell',
+            source: 'builtin',
+            enabled: true,
+          },
+        ],
+        toolsDialogDisabledTools: [],
+      },
     },
-    settingsProfile: {
-      providerOptions: ['ollama'],
-      profiles: ['alpha', 'beta'],
-      toolsDialogTools: [
-        {
-          name: 'shell',
-          displayName: 'Shell',
-          source: 'builtin',
-          enabled: true,
-        },
-      ],
-      toolsDialogDisabledTools: [],
-    },
-  });
+  );
   const frame = view.lastFrame() ?? '';
   view.unmount();
   return frame;
 }
 
 describe('DialogManager render dispatch', () => {
-  it('renders the folder-trust dialog when only its request is open', () => {
-    const frame = renderDialogManager([{ kind: 'folderTrust', payload: {} }]);
+  it('renders the folder-trust dialog when only its request is open', async () => {
+    const frame = await renderDialogManager([
+      { kind: 'folderTrust', payload: {} },
+    ]);
     expect(frame).toContain(FOLDER_TRUST_MARKER);
     expect(frame).not.toContain(PROVIDER_MARKER);
     expect(frame).not.toContain(LOAD_PROFILE_MARKER);
@@ -372,8 +448,10 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders the provider dialog when only its request is open', () => {
-    const frame = renderDialogManager([{ kind: 'provider', payload: {} }]);
+  it('renders the provider dialog when only its request is open', async () => {
+    const frame = await renderDialogManager([
+      { kind: 'provider', payload: {} },
+    ]);
     expect(frame).toContain(PROVIDER_MARKER);
     expect(frame).not.toContain(FOLDER_TRUST_MARKER);
     expect(frame).not.toContain(LOAD_PROFILE_MARKER);
@@ -381,8 +459,10 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders the load-profile dialog when only its request is open', () => {
-    const frame = renderDialogManager([{ kind: 'loadProfile', payload: {} }]);
+  it('renders the load-profile dialog when only its request is open', async () => {
+    const frame = await renderDialogManager([
+      { kind: 'loadProfile', payload: {} },
+    ]);
     expect(frame).toContain(LOAD_PROFILE_MARKER);
     expect(frame).not.toContain(FOLDER_TRUST_MARKER);
     expect(frame).not.toContain(PROVIDER_MARKER);
@@ -390,8 +470,10 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders the profile-create wizard when only its request is open', () => {
-    const frame = renderDialogManager([{ kind: 'createProfile', payload: {} }]);
+  it('renders the profile-create wizard when only its request is open', async () => {
+    const frame = await renderDialogManager([
+      { kind: 'createProfile', payload: {} },
+    ]);
     expect(frame).toContain(CREATE_PROFILE_MARKER);
     expect(frame).not.toContain(FOLDER_TRUST_MARKER);
     expect(frame).not.toContain(PROVIDER_MARKER);
@@ -399,8 +481,8 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders the tools dialog when only its request is open', () => {
-    const frame = renderDialogManager([
+  it('renders the tools dialog when only its request is open', async () => {
+    const frame = await renderDialogManager([
       { kind: 'tools', payload: { action: 'disable' } },
     ]);
     expect(frame).toContain(TOOLS_MARKER);
@@ -410,10 +492,10 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(CREATE_PROFILE_MARKER);
   });
 
-  it('renders exactly the folder-trust dialog when early, first-half, and second-half requests are all open', () => {
+  it('renders exactly the folder-trust dialog when early, first-half, and second-half requests are all open', async () => {
     // Early dialogs win: folder trust beats provider (first half) and tools
     // (second half).
-    const frame = renderDialogManager([
+    const frame = await renderDialogManager([
       { kind: 'folderTrust', payload: {} },
       { kind: 'provider', payload: {} },
       { kind: 'tools', payload: { action: 'disable' } },
@@ -423,9 +505,9 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders exactly the provider dialog when first-half and second-half requests are both open', () => {
+  it('renders exactly the provider dialog when first-half and second-half requests are both open', async () => {
     // First half beats second half: provider beats tools.
-    const frame = renderDialogManager([
+    const frame = await renderDialogManager([
       { kind: 'provider', payload: {} },
       { kind: 'tools', payload: { action: 'disable' } },
     ]);
@@ -433,9 +515,9 @@ describe('DialogManager render dispatch', () => {
     expect(frame).not.toContain(TOOLS_MARKER);
   });
 
-  it('renders exactly the load-profile dialog when both profile requests are open', () => {
+  it('renders exactly the load-profile dialog when both profile requests are open', async () => {
     // The store priority gives load precedence over create.
-    const frame = renderDialogManager([
+    const frame = await renderDialogManager([
       { kind: 'loadProfile', payload: {} },
       { kind: 'createProfile', payload: {} },
     ]);

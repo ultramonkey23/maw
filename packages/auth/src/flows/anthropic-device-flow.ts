@@ -1,3 +1,4 @@
+import type { OAuthFetch } from '../types.js';
 /**
  * Anthropic OAuth 2.0 Device Flow Implementation
  *
@@ -31,7 +32,10 @@ export class AnthropicDeviceFlow {
   private redirectUri: string;
   revokeToken?: (token: string) => Promise<void>;
 
-  constructor(config?: Partial<AnthropicFlowConfig>) {
+  constructor(
+    private readonly requestFetch: OAuthFetch,
+    config?: Partial<AnthropicFlowConfig>,
+  ) {
     const defaultConfig: AnthropicFlowConfig = {
       clientId: '9d1c250a-e61b-44d9-88ed-5944d1962f5e', // Anthropic's public OAuth client ID
       authorizationEndpoint: 'https://claude.ai/oauth/authorize', // Use claude.ai like OpenCode's "max" mode
@@ -105,7 +109,10 @@ export class AnthropicDeviceFlow {
   /**
    * Exchange authorization code for access token (PKCE flow)
    */
-  async exchangeCodeForToken(authCodeWithState: string): Promise<OAuthToken> {
+  async exchangeCodeForToken(
+    authCodeWithState: string,
+    redirectUri: string = this.redirectUri,
+  ): Promise<OAuthToken> {
     if (!this.codeVerifier) {
       throw new Error(
         'No PKCE code verifier found - OAuth flow not initialized',
@@ -123,11 +130,11 @@ export class AnthropicDeviceFlow {
       code: authCode,
       state: stateFromResponse, // Include state in the request
       client_id: this.config.clientId,
-      redirect_uri: this.redirectUri,
+      redirect_uri: redirectUri,
       code_verifier: this.codeVerifier,
     };
 
-    const response = await fetch(this.config.tokenEndpoint, {
+    const response = await this.requestFetch(this.config.tokenEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json', // JSON, not form-encoded!
@@ -166,7 +173,6 @@ export class AnthropicDeviceFlow {
       );
     }
 
-    this.redirectUri = redirectUri;
     const params = new URLSearchParams({
       code: 'true',
       client_id: this.config.clientId,
@@ -190,7 +196,7 @@ export class AnthropicDeviceFlow {
 
     while (Date.now() - startTime < expiresIn) {
       try {
-        const response = await fetch(this.config.tokenEndpoint, {
+        const response = await this.requestFetch(this.config.tokenEndpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
@@ -242,8 +248,12 @@ export class AnthropicDeviceFlow {
   /**
    * Refreshes an expired access token using a refresh token.
    */
-  async refreshToken(refreshToken: string): Promise<OAuthToken> {
-    const response = await fetch(this.config.tokenEndpoint, {
+  async refreshToken(
+    refreshToken: string,
+    signal?: AbortSignal,
+  ): Promise<OAuthToken> {
+    const response = await this.requestFetch(this.config.tokenEndpoint, {
+      signal,
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

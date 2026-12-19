@@ -1,3 +1,7 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -11,11 +15,12 @@ import type {
   ContentBlock,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { ProviderContentEnvelope } from '@vybestack/llxprt-code-core/services/history/historyProviderPipeline.js';
-import { annotateCompressionSpan } from '@vybestack/llxprt-code-core/services/history/historyChronology.js';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { CompressionHandlerRuntime } from '../core/chatSessionPorts.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { PromptEnvelopeBudgetEstimator } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import type {
+  CompressionAuditProvenance,
   CompressionContext,
   CompressionProviderResult,
   CompressionStrategyName,
@@ -31,10 +36,26 @@ import {
   parseCompressionStrategyName,
 } from './compressionStrategyFactory.js';
 import { PendingContextWindowEnforcer } from './pendingContextWindowEnforcement.js';
-import { applyCompressionWithAnchor } from './cacheAnchor.js';
+import { createCompressionApplyCallback } from './compressionApplyCallback.js';
+import { CompressionAuditState } from './CompressionAuditState.js';
 import { buildCompressionContext as buildContext } from './compressionContextBuilder.js';
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
 import type { TokenUsageLogger } from '../core/TokenUsageLogger.js';
-import { emitCompressionLifecycleEvent } from './compressionLifecycleTelemetry.js';
+import {
+  CompressionRunReport,
+  recordCompressionTelemetry,
+} from './compressionLifecycleTelemetry.js';
+import { completeCompressionAttempt } from './compressionCompletion.js';
+import {
+  applyFallbackCompressionResult as applyFallbackResult,
+  beginCompressionLifecycle,
+  endCompressionAttempt,
+} from './compressionAuditProvenance.js';
+import {
+  notifyCompressionCooldown,
+  compressionCooldownResult,
+  wasRecentlyCompressed as isRecentlyCompressed,
+} from './compressionCooldown.js';
 /**
  * @plan:PLAN-20260603-ISSUE1584.P05
  * @requirement:REQ-DEP-001
@@ -55,10 +76,15 @@ import {
   estimatePendingTokens,
   getCompletionBudget,
 } from './compressionBudgeting.js';
+import { ProviderContentEnforcer } from './providerContentEnforcement.js';
 import {
-  ProviderContentEnforcer,
-  type CompressionGuardInfo,
-} from './providerContentEnforcement.js';
+  attachCompressionCallback,
+  clearCompressionCallback,
+} from './providerCompressionCallback.js';
+import {
+  fireCompressionHookForAttempt,
+  type CompressionAttemptOptions,
+} from './compressionHookExecution.js';
 import {
   TOKEN_SAFETY_MARGIN,
   CONTEXT_LIMIT_FUDGE_FACTOR,
@@ -89,7 +115,7 @@ export class CompressionHandler {
   private compressionFailureCount: number = 0;
   private lastCompressionFailureTime: number | null = null;
   private lastSuccessfulCompressionTime: number | null = null;
-  private compressionSummary: IContent | undefined;
+  private readonly auditState = new CompressionAuditState();
   densityDirty: boolean = true;
   private _suppressDensityDirty: boolean = false;
   private _suppressDensityDirtyDepth: number = 0;
@@ -100,32 +126,48 @@ export class CompressionHandler {
 
   private logger = new DebugLogger('llxprt:gemini:compression');
 
+  private strategy(name: CompressionStrategyName) {
+    return getCompressionStrategy(
+      name,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+    );
+  }
+
+  setCompressionAuditListener(
+    listener: (provenance: CompressionAuditProvenance) => void,
+  ): () => void {
+    return this.auditState.setListener(listener);
+  }
+
+  rebindHistory(
+    ports: CompressionHandlerRuntime,
+    providerFileBindings: ProviderFileBindingStore | undefined,
+  ): void {
+    this.providerFileBindings = providerFileBindings;
+    this.ports = ports;
+    this.historyService = ports.history;
+  }
+
   constructor(
-    private readonly runtimeContext: AgentRuntimeContext,
-    private readonly historyService: HistoryService,
+    private ports: CompressionHandlerRuntime,
+    private readonly config: Config | undefined,
+    private historyService: HistoryService,
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
     private readonly generationConfig: ModelGenerationSettings,
     private readonly providerResolver: (
       compressionProfileName: string | undefined,
     ) => CompressionProviderResult | Promise<CompressionProviderResult>,
     private readonly hookTrigger: (
       context: CompressionContext,
+      owner?: HookExecutionOwner,
     ) => Promise<void>,
   ) {}
-  /**
-   * Runtime provider context, widened to include null/undefined for defensive
-   * runtime boundary guards. Provider runtime state may be absent during
-   * bootstrap and test doubles despite declared types.
-   */
-  private get providerRuntimeNullable():
-    | ProviderRuntimeContext
-    | null
-    | undefined {
-    return this.runtimeContext.providerRuntime as
-      | ProviderRuntimeContext
-      | null
-      | undefined;
-  }
-
   /**
    * Calculate effective token count based on reasoning settings.
    * Accounts for whether reasoning will be included in API calls.
@@ -134,7 +176,8 @@ export class CompressionHandler {
    * @requirement REQ-THINK-005.1, REQ-THINK-005.2
    */
   getEffectiveTokenCount(): number {
-    return computeEffectiveTokenCount(this.historyService, this.runtimeContext);
+    const reasoning = this.ports.ephemerals.reasoning;
+    return computeEffectiveTokenCount(this.historyService, reasoning);
   }
 
   /**
@@ -153,9 +196,9 @@ export class CompressionHandler {
     try {
       // Step 1: Resolve the active compression strategy
       const strategyName = parseCompressionStrategyName(
-        this.runtimeContext.ephemerals.compressionStrategy(),
+        this.ports.ephemerals.compressionStrategy(),
       );
-      const strategy = getCompressionStrategy(strategyName);
+      const strategy = this.strategy(strategyName);
 
       // REQ-HD-002.2: If strategy has no optimize method or trigger isn't continuous
       if (!strategy.optimize || strategy.trigger.mode !== 'continuous') {
@@ -163,9 +206,9 @@ export class CompressionHandler {
       }
 
       // Check threshold: use ephemeral override or strategy's defaultThreshold
-      const contextLimit = this.runtimeContext.ephemerals.contextLimit();
+      const contextLimit = this.ports.ephemerals.contextLimit();
       const optimizeThreshold =
-        this.runtimeContext.ephemerals.densityOptimizeThreshold() ??
+        this.ports.ephemerals.densityOptimizeThreshold() ??
         strategy.trigger.defaultThreshold;
       const currentTokens = this.historyService.getTotalTokens();
       const currentUsage = currentTokens / contextLimit;
@@ -180,12 +223,10 @@ export class CompressionHandler {
 
       // Step 2: Build DensityConfig from ephemerals
       const config: DensityConfig = {
-        readWritePruning:
-          this.runtimeContext.ephemerals.densityReadWritePruning(),
-        fileDedupe: this.runtimeContext.ephemerals.densityFileDedupe(),
-        recencyPruning: this.runtimeContext.ephemerals.densityRecencyPruning(),
-        recencyRetention:
-          this.runtimeContext.ephemerals.densityRecencyRetention(),
+        readWritePruning: this.ports.ephemerals.densityReadWritePruning(),
+        fileDedupe: this.ports.ephemerals.densityFileDedupe(),
+        recencyPruning: this.ports.ephemerals.densityRecencyPruning(),
+        recencyRetention: this.ports.ephemerals.densityRecencyRetention(),
         workspaceRoot: process.cwd(),
       };
 
@@ -230,13 +271,13 @@ export class CompressionHandler {
    */
   shouldCompress(pendingTokens: number = 0): boolean {
     // Calculate fresh each time to respect runtime setting changes
-    const threshold = this.runtimeContext.ephemerals.compressionThreshold();
-    const contextLimit = this.runtimeContext.ephemerals.contextLimit();
+    const threshold = this.ports.ephemerals.compressionThreshold();
+    const contextLimit = this.ports.ephemerals.contextLimit();
     const completionBudget = getCompletionBudget(
       this.generationConfig,
-      this.runtimeContext.state.model,
+      this.ports.state.model,
       undefined,
-      this.providerRuntimeNullable?.settingsService,
+      this.ports.readCompletionBudgetSetting(),
       contextLimit,
     );
     const effectiveLimit = contextLimit - completionBudget;
@@ -356,59 +397,17 @@ export class CompressionHandler {
     limit: number;
     marginAdjustedLimit: number;
   } {
-    const userContextLimit = this.runtimeContext.ephemerals.contextLimit();
-    const limit = tokenLimit(this.runtimeContext.state.model, userContextLimit);
+    const userContextLimit = this.ports.ephemerals.contextLimit();
+    const limit = tokenLimit(this.ports.state.model, userContextLimit);
     const completionBudget = getCompletionBudget(
       this.generationConfig,
-      this.runtimeContext.state.model,
+      this.ports.state.model,
       provider,
-      this.providerRuntimeNullable?.settingsService,
+      this.ports.readCompletionBudgetSetting(),
       limit,
     );
     const marginAdjustedLimit = computeMarginAdjustedLimit(limit);
     return { completionBudget, limit, marginAdjustedLimit };
-  }
-
-  private attachCompressionCallback(
-    provider: IProvider | undefined,
-    promptId: string,
-    enforcer: ProviderContentEnforcer,
-    pendingContents: IContent[] | undefined,
-  ): void {
-    if (!provider || typeof provider.setCompressionCallback !== 'function') {
-      return;
-    }
-
-    const callback = async (
-      _contents: IContent[],
-      guard?: CompressionGuardInfo,
-    ): Promise<IContent[]> => {
-      if (pendingContents === undefined) {
-        throw new Error(
-          'Compression callback invoked but the pending-content boundary is ' +
-            'unrecoverable: a BeforeModel hook replaced or restructured the ' +
-            'conversation contents, and no usable llm_request_boundary ' +
-            'metadata was available, so compression cannot safely recompose ' +
-            'the pending region.',
-        );
-      }
-      try {
-        return await enforcer.compressAndRecompose(
-          pendingContents,
-          promptId,
-          guard,
-          provider,
-        );
-      } catch (error) {
-        this.logger.warn(
-          () => '[CompressionHandler] Compression callback failed',
-          error,
-        );
-        throw error;
-      }
-    };
-
-    provider.setCompressionCallback(callback);
   }
 
   private pushSuppressDensityDirty(): void {
@@ -443,32 +442,35 @@ export class CompressionHandler {
    * invoke the provider while the compression callback remains attached.
    */
   clearProviderCompressionCallback(provider?: IProvider): void {
-    try {
-      if (provider && typeof provider.setCompressionCallback === 'function') {
-        provider.setCompressionCallback(null);
-      }
-    } catch (error) {
-      this.logger.warn(
-        () =>
-          '[CompressionHandler] Failed to detach compression callback during cleanup',
-        error,
-      );
-    }
+    clearCompressionCallback(provider, this.logger);
   }
 
   private createProviderContentEnforcer(
-    estimateFinalizedPromptTokens?: (contents: IContent[]) => Promise<number>,
+    estimateFinalizedPromptTokens?: PromptEnvelopeBudgetEstimator,
+    transcriptPathProvider?: () => string | undefined,
+    historyOrigin?: object,
+    hookOwner?: HookExecutionOwner,
+    modelParameters?: AdmittedModelParameters,
   ): ProviderContentEnforcer {
     return new ProviderContentEnforcer({
       historyService: this.historyService,
-      runtimeContext: this.runtimeContext,
+      historyOrigin,
+      runtimeContext: this.ports,
       generationConfig: this.generationConfig,
-      providerRuntimeNullable: this.providerRuntimeNullable,
+      readCompletionBudgetSetting: () =>
+        this.ports.readCompletionBudgetSetting(),
       logger: this.logger,
       ensureDensityOptimized: () => this.ensureDensityOptimized(),
       performCompression: (promptId, options) =>
-        this.performCompression(promptId, options),
+        this.performCompression(promptId, {
+          ...options,
+          modelParameters,
+          transcriptPathProvider,
+          historyOrigin,
+          hookOwner,
+        }),
       estimateFinalizedPromptTokens,
+      requestMediaBudgetBytes: this.requestMediaBudgetBytes,
       getPromptTokenBaseline: () => this.lastPromptTokenCount,
       resetPromptTokenBaseline: () => {
         this.lastPromptTokenCount = null;
@@ -483,13 +485,16 @@ export class CompressionHandler {
       ) => {
         this.pushSuppressDensityDirty();
         try {
-          const context = await this.buildCompressionContext(promptId, {
-            targetTokenCount,
-          });
+          const context = await this.buildCompressionContext(
+            promptId,
+            { targetTokenCount, modelParameters },
+            transcriptPathProvider,
+          );
           const outcome = await this.performFallbackCompression(
             context,
             new Error('Provider content fallback truncation triggered'),
             (newHistory, _summary, _topPreserved) => applyResult(newHistory),
+            new CompressionRunReport(),
             { swallowErrors: false },
           );
           return outcome === 'applied';
@@ -513,17 +518,26 @@ export class CompressionHandler {
     envelope: ProviderContentEnvelope,
     promptId: string,
     provider?: IProvider,
-    estimateFinalizedPromptTokens?: (contents: IContent[]) => Promise<number>,
+    estimateFinalizedPromptTokens?: PromptEnvelopeBudgetEstimator,
+    transcriptPathProvider?: () => string | undefined,
+    historyOrigin?: object,
+    hookOwner?: HookExecutionOwner,
+    modelParameters?: AdmittedModelParameters,
   ): Promise<IContent[]> {
     const enforcer = this.createProviderContentEnforcer(
       estimateFinalizedPromptTokens,
+      transcriptPathProvider,
+      historyOrigin,
+      hookOwner,
+      modelParameters,
     );
     try {
-      this.attachCompressionCallback(
+      attachCompressionCallback(
         provider,
         promptId,
         enforcer,
         envelope.pendingContents,
+        this.logger,
       );
       return await enforcer.enforce(envelope, promptId, provider);
     } catch (error) {
@@ -536,9 +550,15 @@ export class CompressionHandler {
     pendingTokens: number,
     promptId: string,
     provider?: IProvider,
+    transcriptPathProvider?: () => string | undefined,
+    historyOrigin?: object,
+    hookOwner?: HookExecutionOwner,
+    modelParameters?: AdmittedModelParameters,
   ): Promise<void> {
+    const runReport = new CompressionRunReport();
     const enforcer = new PendingContextWindowEnforcer({
       historyService: this.historyService,
+      historyOrigin,
       logger: this.logger,
       ineffectiveCompressionReductionThreshold:
         INEFFECTIVE_COMPRESSION_REDUCTION_THRESHOLD,
@@ -548,21 +568,31 @@ export class CompressionHandler {
         this.computeProjectedTokens(tokens, completionBudget),
       ensureDensityOptimized: () => this.ensureDensityOptimized(),
       performCompression: (activePromptId, options) =>
-        this.performCompression(activePromptId, options),
+        this.performCompression(activePromptId, {
+          ...options,
+          modelParameters,
+          transcriptPathProvider,
+          historyOrigin,
+          hookOwner,
+        }),
       buildCompressionContext: (activePromptId, targetTokenCount) =>
-        this.buildCompressionContext(activePromptId, { targetTokenCount }),
+        this.buildCompressionContext(
+          activePromptId,
+          { targetTokenCount, modelParameters },
+          transcriptPathProvider,
+        ),
       compressWithFallbackStrategy: (context) =>
-        this.compressWithFallbackStrategy(context),
+        this.compressWithFallbackStrategy(context, runReport),
       applyFallbackCompressionResult: (result, applyResult) =>
-        this.applyFallbackCompressionResult(result, applyResult),
+        this.applyFallbackCompressionResult(result, applyResult, runReport),
       setSuppressDensityDirty: (value) => this.setSuppressDensityDirty(value),
       recordCompressionFailure: () => this.recordCompressionFailure(),
       resetLastPromptTokenCount: () => {
         this.lastPromptTokenCount = null;
       },
-      getRuntimeModel: () => this.runtimeContext.state.model,
+      getRuntimeModel: () => this.ports.state.model,
       estimateBlockTokensAsync: async (block: ContentBlock) => {
-        const model = this.runtimeContext.state.model;
+        const model = this.ports.state.model;
         const wrapped: IContent = { speaker: 'tool', blocks: [block] };
         return this.historyService.estimateTokensForContents([wrapped], model);
       },
@@ -583,35 +613,27 @@ export class CompressionHandler {
    */
   async performCompression(
     prompt_id: string,
-    options?: { bypassCooldown?: boolean; trigger?: 'manual' | 'auto' },
+    options?: CompressionAttemptOptions,
   ): Promise<PerformCompressionResult> {
     // Cooldown: skip compression if we have too many recent failures
     // When bypassCooldown is true (called from enforceContextWindow), skip this check
-    if (options?.bypassCooldown !== true && this.isCompressionInCooldown()) {
-      this.logger.debug(
-        'Skipping compression — in cooldown after repeated failures',
-        {
-          failureCount: this.compressionFailureCount,
-          lastFailureTime: this.lastCompressionFailureTime,
-        },
-      );
-      return PerformCompressionResult.SKIPPED_COOLDOWN;
-    }
+    const cooldownResult = compressionCooldownResult(
+      options?.bypassCooldown === true,
+      this.compressionFailureCount,
+      this.lastCompressionFailureTime,
+      CompressionHandler.COMPRESSION_FAILURE_THRESHOLD,
+      CompressionHandler.COMPRESSION_COOLDOWN_MS,
+      this.logger,
+    );
+    if (cooldownResult !== null) return cooldownResult;
 
-    // Trigger PreCompress hook (fail-open) before checking history.
-    // This ensures automatic/manual compression attempts emit PreCompress hooks
-    // even when the attempt is later skipped due to empty history.
-    const context = await this.buildCompressionContext(prompt_id);
-    try {
-      await this.hookTrigger({
-        ...context,
-        trigger: options?.trigger ?? 'manual',
-      });
-    } catch {
-      // Hooks are fail-open - continue even if hook fails
-    }
+    await fireCompressionHookForAttempt(
+      this,
+      prompt_id,
+      options,
+      this.hookTrigger,
+    );
 
-    // Skip compression if history is empty
     const currentHistory = this.historyService.getCurated();
     if (currentHistory.length === 0) {
       this.logger.debug('Skipping compression — empty history');
@@ -620,18 +642,16 @@ export class CompressionHandler {
 
     this.logger.debug('Starting compression');
 
-    // Capture the pre-compression token count for the lifecycle telemetry
-    // event (#3130 AC-7). Must be read BEFORE startCompression mutates state.
-    const tokensBefore = this.historyService.getTotalTokens();
-
-    const preCompressionCount =
-      this.historyService.getStatistics().totalMessages;
-    this.historyService.startCompression();
+    // Capture token/history counts before startCompression mutates state.
+    const { tokensBefore, itemCount: preCompressionCount } =
+      beginCompressionLifecycle(this.historyService, options?.historyOrigin);
     // Compression outcome determined by runCompressionWithRetryAndFallback.
     // On 'noop', we must avoid history mutation, recording events, and
     // counter/timestamp changes entirely. (Issue #2602)
     let compressionOutcome: 'applied' | 'noop' | 'failed' = 'failed';
-    this.compressionSummary = undefined;
+    this.auditState.reset();
+    const runReport = new CompressionRunReport();
+    runReport.begin();
     // @plan PLAN-20260211-HIGHDENSITY.P20
     // @requirement REQ-HD-002.6
     // Suppress densityDirty during compression rebuild (clear+add loop)
@@ -639,117 +659,50 @@ export class CompressionHandler {
     try {
       compressionOutcome = await this.runCompressionWithRetryAndFallback(
         prompt_id,
-        this.createApplyCallback(),
+        runReport,
+        createCompressionApplyCallback(
+          this.historyService,
+          this.ports.state.model,
+          options?.historyOrigin,
+          (summary) => {
+            this.lastPromptTokenCount = null;
+            this.auditState.setSummary(summary);
+          },
+        ),
+        options?.transcriptPathProvider,
+        options?.modelParameters,
       );
     } finally {
       this.setSuppressDensityDirty(false);
       // Balance the compression lock in all cases. On 'noop' no history was
       // mutated, so flush/unlock WITHOUT summary/itemsCompressed to avoid
       // emitting a compressionEnded recording event. (Issue #2602)
-      if (compressionOutcome === 'noop') {
-        this.historyService.endCompression();
-      } else {
-        this.historyService.endCompression(
-          this.compressionSummary,
-          preCompressionCount,
-        );
-      }
-    }
-
-    if (compressionOutcome === 'noop') {
-      this.logger.debug(
-        'Compression was a structural no-op — no history mutation or recording',
-      );
-      return PerformCompressionResult.NOOP;
-    }
-
-    await this.historyService.waitForTokenUpdates();
-    if (compressionOutcome === 'applied') {
-      // Emit the compression lifecycle event into the token-usage log (#3130
-      // AC-7). Exactly-once: this branch runs only on a genuine 'applied'
-      // outcome; retry logic is internal to runCompressionWithRetryAndFallback.
-      const tokensAfter = this.historyService.getTotalTokens();
-      // The compression itself has already succeeded and history is updated.
-      // Observing it must not undo that, so this is the one fail-open boundary
-      // for the emission; the emitter stays guard-free inside.
-      await emitCompressionLifecycleEvent(
-        this.tokenUsageLogger,
-        this.runtimeContext,
-        this.historyService,
-        (profileName) => this.providerResolver(profileName),
-        tokensBefore,
-        tokensAfter,
-        this.compressionSummary,
-      ).catch((error: unknown) => {
-        this.logger.error('Failed to record compression telemetry', error);
+      endCompressionAttempt({
+        history: this.historyService,
+        outcome: compressionOutcome,
+        summary: this.auditState.summary,
+        itemCount: preCompressionCount,
+        origin: options?.historyOrigin,
+        provenance: this.auditState.provenance,
       });
-      return PerformCompressionResult.COMPRESSED;
     }
 
-    this.logger.warn(
-      'Compression strategy reported failure without applying history updates',
+    return completeCompressionAttempt(
+      compressionOutcome,
+      this.logger,
+      () => this.historyService.waitForTokenUpdates(),
+      () =>
+        recordCompressionTelemetry(
+          this.logger,
+          this.tokenUsageLogger,
+          this.ports,
+          this.historyService,
+          (profileName) => this.providerResolver(profileName),
+          tokensBefore,
+          runReport.telemetry(),
+          this.auditState.provenance,
+        ),
     );
-
-    return PerformCompressionResult.FAILED;
-  }
-
-  /**
-   * Create the apply callback for runCompressionWithRetryAndFallback.
-   *
-   * Resolves and validates the new cache anchor BEFORE mutating history so an
-   * invalid strategy result cannot leave a partially applied compression
-   * (#3070 Defect 3). After mutation: if the prefix was destroyed
-   * (topPreserved <= 0), explicitly reset the anchor (#3070 Defect 5);
-   * otherwise set it to the last preserved-head entry's exact identity.
-   */
-  private createApplyCallback(): (
-    newHistory: IContent[],
-    summary: IContent | undefined,
-    topPreserved: number,
-  ) => Promise<void> {
-    return async (newHistory, summary, topPreserved) => {
-      await applyCompressionWithAnchor(
-        this.historyService,
-        newHistory,
-        topPreserved,
-        this.runtimeContext.state.model,
-        annotateCompressionSpan,
-      );
-      this.lastPromptTokenCount = null;
-      this.compressionSummary = summary;
-    };
-  }
-
-  /**
-   * Select the genuine compression snapshot entry from candidate history for
-   * recording. Prefers the entry explicitly marked with the
-   * 'compression-state-snapshot' reason; falls back to text-based detection
-   * of the canonical <state_snapshot> container for legacy/imported histories.
-   * Returns undefined when no summary entry is identifiable (e.g. truncation
-   * strategies that emit no synthetic snapshot).
-   *
-   * @plan PLAN-20260727-ISSUE2602
-   */
-  static selectCompressionSummary(
-    newHistory: readonly IContent[],
-  ): IContent | undefined {
-    for (const entry of newHistory) {
-      if (entry.metadata?.reason === 'compression-state-snapshot') {
-        return entry;
-      }
-    }
-    for (const entry of newHistory) {
-      if (
-        entry.metadata?.isSummary === true ||
-        (entry.metadata?.synthetic === true &&
-          entry.blocks.some(
-            (b) => b.type === 'text' && b.text.includes('<state_snapshot>'),
-          ))
-      ) {
-        return entry;
-      }
-    }
-    return undefined;
   }
 
   /**
@@ -759,17 +712,14 @@ export class CompressionHandler {
    * @requirement REQ-CR-005
    */
   isCompressionInCooldown(): boolean {
-    if (
-      this.compressionFailureCount <
-      CompressionHandler.COMPRESSION_FAILURE_THRESHOLD
-    ) {
-      return false;
-    }
-    if (this.lastCompressionFailureTime === null) {
-      return false;
-    }
-    const elapsed = Date.now() - this.lastCompressionFailureTime;
-    return elapsed < CompressionHandler.COMPRESSION_COOLDOWN_MS;
+    return notifyCompressionCooldown(
+      true,
+      this.compressionFailureCount,
+      CompressionHandler.COMPRESSION_FAILURE_THRESHOLD,
+      this.lastCompressionFailureTime,
+      CompressionHandler.COMPRESSION_COOLDOWN_MS,
+      () => undefined,
+    );
   }
 
   /**
@@ -777,12 +727,9 @@ export class CompressionHandler {
    * Used to distinguish ALREADY_COMPRESSED from NOOP in the /compress command.
    */
   wasRecentlyCompressed(): boolean {
-    if (this.lastSuccessfulCompressionTime === null) {
-      return false;
-    }
-    return (
-      Date.now() - this.lastSuccessfulCompressionTime <
-      CompressionHandler.RECENT_COMPRESSION_WINDOW_MS
+    return isRecentlyCompressed(
+      this.lastSuccessfulCompressionTime,
+      CompressionHandler.RECENT_COMPRESSION_WINDOW_MS,
     );
   }
 
@@ -800,20 +747,27 @@ export class CompressionHandler {
    */
   private async runCompressionWithRetryAndFallback(
     promptId: string,
+    runReport: CompressionRunReport,
     applyResult: (
       newHistory: IContent[],
       summary: IContent | undefined,
       topPreserved: number,
     ) => Promise<void>,
+    transcriptPathProvider?: () => string | undefined,
+    modelParameters?: AdmittedModelParameters,
   ): Promise<'applied' | 'noop' | 'failed'> {
-    const context = await this.buildCompressionContext(promptId);
+    const context = await this.buildCompressionContext(
+      promptId,
+      { modelParameters },
+      transcriptPathProvider,
+    );
     const configuredStrategyName = parseCompressionStrategyName(
-      this.runtimeContext.ephemerals.compressionStrategy(),
+      this.ports.ephemerals.compressionStrategy(),
     );
 
     const attemptPrimary = async (): Promise<StrategyCompressionResult> => {
-      const strategy = getCompressionStrategy(configuredStrategyName);
-      return strategy.compress(context);
+      runReport.countAttempt();
+      return this.strategy(configuredStrategyName).compress(context);
     };
 
     let primaryError: unknown;
@@ -834,10 +788,11 @@ export class CompressionHandler {
           configuredStrategyName,
           context,
           applyResult,
+          runReport,
         );
       }
 
-      await this.applyFallbackCompressionResult(result, applyResult);
+      await this.applyFallbackCompressionResult(result, applyResult, runReport);
       this.logger.debug('Compression completed with primary strategy');
       return 'applied';
     } catch (err) {
@@ -860,6 +815,7 @@ export class CompressionHandler {
       primaryError,
       (newHistory, summary, topPreserved) =>
         applyResult(newHistory, summary, topPreserved),
+      runReport,
     );
     return fallbackOutcome;
   }
@@ -881,6 +837,7 @@ export class CompressionHandler {
       summary: IContent | undefined,
       topPreserved: number,
     ) => Promise<void>,
+    runReport: CompressionRunReport,
   ): Promise<'applied' | 'noop'> {
     if (configuredStrategyName !== 'middle-out') {
       this.logger.debug(
@@ -888,9 +845,9 @@ export class CompressionHandler {
       );
       return 'noop';
     }
-    const routed = await this.runOneShotFallback(context);
+    const routed = await this.runOneShotFallback(context, runReport);
     if (routed.kind === 'applied') {
-      await this.applyFallbackCompressionResult(routed, applyResult);
+      await this.applyFallbackCompressionResult(routed, applyResult, runReport);
       this.logger.debug(
         'Compression completed — middle-out structural no-op routed to one-shot',
       );
@@ -902,22 +859,17 @@ export class CompressionHandler {
     return 'noop';
   }
 
-  /**
-   * Run the one-shot strategy against an immutable context for the middle-out
-   * structural no-op fallback route. Only the strategy execution is performed;
-   * provider/transient/LLM failures propagate as errors (not structural no-op).
-   */
+  /** Run one-shot for middle-out structural no-ops, propagating execution errors. */
   private async runOneShotFallback(
     context: CompressionContext,
+    runReport: CompressionRunReport,
   ): Promise<StrategyCompressionResult> {
-    const oneShot = getCompressionStrategy('one-shot');
+    const oneShot = this.strategy('one-shot');
+    runReport.countAttempt();
     return oneShot.compress(context);
   }
 
-  /**
-   * Apply an 'applied' strategy outcome: commit history, reset failure
-   * counters, and surface the marked compression snapshot for recording.
-   */
+  /** Commit an applied strategy outcome and publish its summary and telemetry. */
   private async applyFallbackCompressionResult(
     result: StrategyCompressionResult,
     applyResult: (
@@ -925,53 +877,36 @@ export class CompressionHandler {
       summary: IContent | undefined,
       topPreserved: number,
     ) => Promise<void>,
+    runReport: CompressionRunReport,
   ): Promise<void> {
-    if (result.kind === 'noop') {
-      this.logger.debug(
-        `applyFallbackCompressionResult received structural no-op (${result.reason}); not applying`,
-      );
-      return;
-    }
-    // Delegate the history mutation to the caller-supplied applyResult so each
-    // caller's rewrite runs with its own contract. The primary path applies the
-    // cache anchor, while fallback paths atomically replace history and reset the
-    // stale prompt-token baseline (#3070 fallback truncation propagation).
-    const summary = CompressionHandler.selectCompressionSummary(
-      result.newHistory,
-    );
-    await applyResult(
-      result.newHistory,
-      summary,
-      result.metadata.topPreserved ?? 0,
-    );
-    this.compressionSummary = summary;
-    this.compressionFailureCount = 0;
-    this.lastCompressionFailureTime = null;
-    this.lastSuccessfulCompressionTime = Date.now();
+    await applyFallbackResult({
+      result,
+      applyResult,
+      recordApplied: (metadata) => runReport.recordApplied(metadata),
+      notifyAudit: ({ summary, provenance }) =>
+        this.auditState.record(summary, provenance),
+      notifyNoop: (reason) =>
+        this.logger.debug(
+          `applyFallbackCompressionResult received structural no-op (${reason}); not applying`,
+        ),
+      resetFailures: () => {
+        this.compressionFailureCount = 0;
+        this.lastCompressionFailureTime = null;
+        this.lastSuccessfulCompressionTime = Date.now();
+      },
+    });
   }
 
   private async compressWithFallbackStrategy(
     context: CompressionContext,
+    runReport: CompressionRunReport,
   ): Promise<StrategyCompressionResult> {
-    const fallback = getCompressionStrategy('top-down-truncation');
+    const fallback = this.strategy('top-down-truncation');
+    runReport.countAttempt();
     return fallback.compress(context);
   }
 
-  /**
-   * Attempt fallback compression using TopDownTruncationStrategy.
-   *
-   * @plan PLAN-20260218-COMPRESSION-RETRY.P01
-   * @plan PLAN-20260727-ISSUE2602
-   * @requirement REQ-CR-004-005
-   *
-   * When `swallowErrors` is true (default), errors are caught and false is
-   * returned to avoid blocking the conversation turn. When false (provider
-   * hard-limit enforcement), errors propagate so the enforcer can capture
-   * them as truncationFailure for actionable overflow diagnostics.
-   *
-   * Returns true if history was applied (fallback compressed), false if the
-   * fallback was itself a structural no-op or errored (when swallowErrors).
-   */
+  /** Run truncation fallback, swallowing errors except during hard-limit enforcement. */
   private async performFallbackCompression(
     context: CompressionContext,
     primaryError: unknown,
@@ -980,12 +915,16 @@ export class CompressionHandler {
       summary: IContent | undefined,
       topPreserved: number,
     ) => Promise<void>,
+    runReport: CompressionRunReport,
     options?: { swallowErrors?: boolean },
   ): Promise<'applied' | 'noop' | 'failed'> {
     const swallowErrors = options?.swallowErrors ?? true;
     try {
       // Use the strategy factory so tests can intercept
-      const result = await this.compressWithFallbackStrategy(context);
+      const result = await this.compressWithFallbackStrategy(
+        context,
+        runReport,
+      );
       if (result.kind === 'noop') {
         // Truthful fallback no-op: do not apply, do not reset counters.
         this.logger.debug(
@@ -993,7 +932,7 @@ export class CompressionHandler {
         );
         return 'noop';
       }
-      await this.applyFallbackCompressionResult(result, applyResult);
+      await this.applyFallbackCompressionResult(result, applyResult, runReport);
       this.logger.debug(
         'Compression completed with fallback (TopDownTruncation)',
       );
@@ -1036,15 +975,21 @@ export class CompressionHandler {
    */
   async buildCompressionContext(
     promptId: string,
-    options?: { targetTokenCount?: number },
+    options?: {
+      targetTokenCount?: number;
+      modelParameters?: AdmittedModelParameters;
+    },
+    transcriptPathProvider: (() => string | undefined) | undefined = this
+      .transcriptPathProvider,
   ): Promise<CompressionContext> {
     return buildContext(
       promptId,
-      this.runtimeContext,
+      this.ports,
+      this.config,
       this.historyService,
       (profileName?) => Promise.resolve(this.providerResolver(profileName)),
       this.activeTodosProvider,
-      this.transcriptPathProvider,
+      transcriptPathProvider,
       this.logger,
       options,
     );
@@ -1111,7 +1056,7 @@ export class CompressionHandler {
     return estimatePendingTokens(
       contents,
       this.historyService,
-      this.runtimeContext.state.model,
+      this.ports.state.model,
     );
   }
 }

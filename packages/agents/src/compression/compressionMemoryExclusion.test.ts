@@ -1,3 +1,4 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -17,6 +18,7 @@
  * response is applied.
  */
 
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 import {
   describe,
   it,
@@ -46,6 +48,10 @@ import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.
 import type { PromptResolver } from '@vybestack/llxprt-code-core/prompt-config/prompt-resolver.js';
 import { buildCompressionSystemInstruction } from './compressionSystemPrompt.js';
 import { OneShotStrategy } from './OneShotStrategy.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 // ---------------------------------------------------------------------------
 // Sentinels
@@ -80,7 +86,7 @@ let projectDir: string;
  */
 function createMcpConfigDouble(mcpInstructions: string): Config {
   const manager = {
-    getMcpInstructions: () => mcpInstructions,
+    readInstructions: () => mcpInstructions,
   };
   return {
     getMcpClientManager: () => manager,
@@ -148,11 +154,6 @@ const noopLogger = {
 
 function createStubProviderRuntime(): ProviderRuntimeContext {
   return {
-    settingsService: {
-      get: () => undefined,
-      set: () => {},
-      getProviderSettings: () => ({}),
-    },
     config: undefined,
     runtimeId: 'test-provider-runtime',
     metadata: { source: 'test' },
@@ -168,7 +169,18 @@ function buildCompressionContext(
 ): CompressionContext {
   const provider =
     overrides.provider ?? createOptionsCapturingProvider([], VALID_SNAPSHOT);
+  const settingsService = new SettingsService();
   const resolveProvider = (): CompressionProviderResult => ({
+    invocation: captureProviderInvocation(
+      {
+        fetch: requestFetch,
+        runtimeId: createStubProviderRuntime().runtimeId,
+        metadata: createStubProviderRuntime().metadata,
+        globalSettings: settingsService.getAllGlobalSettings(),
+        providerSettings: settingsService.getProviderSettings(provider.name),
+      },
+      provider.name,
+    ),
     provider,
     runtime: createStubProviderRuntime(),
   });
@@ -313,7 +325,12 @@ describe('Compression memory exclusion (issue #3174)', () => {
         provider,
       });
 
-      const strategy = new OneShotStrategy();
+      const strategy = new OneShotStrategy(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
       const result = await strategy.compress(context);
 
       const request = captured[0];

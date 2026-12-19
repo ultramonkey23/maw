@@ -5,7 +5,11 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'bun:test';
-import { GeminiProvider } from '../gemini/GeminiProvider.js';
+import { join } from 'node:path';
+import {
+  buildGoogleCredentialEnvironment,
+  GeminiProvider,
+} from '../gemini/GeminiProvider.js';
 import type { SettingsService } from '@vybestack/llxprt-code-settings';
 
 // These assertions are about the client OPTIONS the provider builds, not about
@@ -26,6 +30,15 @@ void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
 
 const mockSettingsService = {
   get: vi.fn(),
+  getAllGlobalSettings: () =>
+    Object.fromEntries(
+      [
+        'GOOGLE_API_KEY',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_CLOUD_PROJECT',
+        'GOOGLE_CLOUD_LOCATION',
+      ].map((key) => [key, mockSettingsService.get(key)]),
+    ),
   getProviderSettings: vi.fn().mockReturnValue({}),
 };
 
@@ -37,6 +50,23 @@ type GeminiProviderInternals = {
     baseURL?: string,
   ) => unknown;
 };
+
+function ambientCredentialEnvironment(
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  const configRoot =
+    process.platform === 'win32'
+      ? process.env.APPDATA
+      : join(String(process.env.HOME), '.config');
+  return {
+    wellKnownFile: join(
+      String(configRoot),
+      'gcloud',
+      'application_default_credentials.json',
+    ),
+    ...extra,
+  };
+}
 
 function mockVertexAISettings(
   project = 'settings-project',
@@ -79,7 +109,20 @@ function createProviderWithRuntimeSettings(): GeminiProvider {
   const provider = new GeminiProvider(
     undefined,
     undefined,
-    undefined,
+    {
+      googleAuthDefaults: {
+        GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+        GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
+        GOOGLE_APPLICATION_CREDENTIALS:
+          process.env.GOOGLE_APPLICATION_CREDENTIALS,
+        HOME: process.env.HOME,
+        APPDATA: process.env.APPDATA,
+        GCE_METADATA_IP: process.env.GCE_METADATA_IP,
+        GCE_METADATA_HOST: process.env.GCE_METADATA_HOST,
+        METADATA_SERVER_DETECTION: process.env.METADATA_SERVER_DETECTION,
+        GOOGLE_CLOUD_QUOTA_PROJECT: process.env.GOOGLE_CLOUD_QUOTA_PROJECT,
+      },
+    },
     injectedClientFactory,
   );
   provider.setRuntimeSettingsService(
@@ -132,7 +175,9 @@ describe('GeminiProvider Authentication', () => {
 
   it('should check AuthResolver before falling back to Vertex AI', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue('test-key'),
+      resolveAuthenticationResult: vi
+        .fn()
+        .mockResolvedValue({ token: 'test-key' }),
     };
 
     const provider = createProviderWithRuntimeSettings();
@@ -148,8 +193,8 @@ describe('GeminiProvider Authentication', () => {
       }
     ).determineBestAuth();
 
-    expect(mockAuthResolver.resolveAuthentication).toHaveBeenCalledWith({
-      settingsService: expect.anything(),
+    expect(mockAuthResolver.resolveAuthenticationResult).toHaveBeenCalledWith({
+      settingsService: mockSettingsService,
       includeOAuth: false,
     });
     expect(auth.authMode).toBe('gemini-api-key');
@@ -158,7 +203,7 @@ describe('GeminiProvider Authentication', () => {
 
   it('should fallback to Vertex AI if no standard auth', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue(null),
+      resolveAuthenticationResult: vi.fn().mockResolvedValue({ token: null }),
     };
     process.env.GOOGLE_APPLICATION_CREDENTIALS = '/path/to/credentials.json';
 
@@ -180,7 +225,7 @@ describe('GeminiProvider Authentication', () => {
 
   it('uses runtime settings for Vertex AI project and location', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue(null),
+      resolveAuthenticationResult: vi.fn().mockResolvedValue({ token: null }),
     };
     mockVertexAISettings();
 
@@ -213,6 +258,7 @@ describe('GeminiProvider Authentication', () => {
     expect(googleGenAIConstructor).toHaveBeenCalledWith({
       apiKey: 'USE_VERTEX_AI',
       vertexai: true,
+      credentialEnvironment: ambientCredentialEnvironment(),
       project: 'settings-project',
       location: 'europe-west4',
       httpOptions: { headers: {} },
@@ -230,13 +276,14 @@ describe('GeminiProvider Authentication', () => {
     expect(googleGenAIConstructor).toHaveBeenCalledWith({
       apiKey: 'USE_VERTEX_AI',
       vertexai: true,
+      credentialEnvironment: ambientCredentialEnvironment(),
       project: 'settings-project',
       location: 'settings-location',
       httpOptions: { headers: {} },
     });
   });
 
-  it('falls back to env vars when settings service returns no Vertex AI config', async () => {
+  it('uses captured host defaults when settings service returns no Vertex AI config', async () => {
     process.env.GOOGLE_CLOUD_PROJECT = 'env-project';
     process.env.GOOGLE_CLOUD_LOCATION = 'us-central1';
     const provider = createProviderWithRuntimeSettings();
@@ -246,6 +293,7 @@ describe('GeminiProvider Authentication', () => {
     expect(googleGenAIConstructor).toHaveBeenCalledWith({
       apiKey: 'USE_VERTEX_AI',
       vertexai: true,
+      credentialEnvironment: ambientCredentialEnvironment(),
       project: 'env-project',
       location: 'us-central1',
       httpOptions: { headers: {} },
@@ -293,8 +341,55 @@ describe('GeminiProvider Authentication', () => {
     expect(googleGenAIConstructor).toHaveBeenCalledWith({
       apiKey: 'USE_VERTEX_AI',
       vertexai: true,
+      credentialEnvironment: ambientCredentialEnvironment({
+        credentialsFile: '/path/to/credentials.json',
+      }),
       httpOptions: { headers: {} },
     });
+  });
+
+  it('builds the credential environment from explicit variables without reading the process environment', () => {
+    expect(
+      buildGoogleCredentialEnvironment(
+        '/creds.json',
+        {
+          HOME: '/home/user',
+          GCE_METADATA_IP: '10.0.0.1',
+          GCE_METADATA_HOST: 'metadata.example',
+          METADATA_SERVER_DETECTION: 'ping-only',
+          GOOGLE_CLOUD_QUOTA_PROJECT: 'quota',
+        },
+        'linux',
+      ),
+    ).toStrictEqual({
+      credentialsFile: '/creds.json',
+      wellKnownFile: join(
+        '/home/user',
+        '.config',
+        'gcloud',
+        'application_default_credentials.json',
+      ),
+      metadataHost: '10.0.0.1',
+      metadataDetection: 'ping-only',
+      quotaProject: 'quota',
+    });
+    expect(
+      buildGoogleCredentialEnvironment(
+        undefined,
+        { APPDATA: 'C:/Users/u/AppData/Roaming', GCE_METADATA_HOST: 'host' },
+        'win32',
+      ),
+    ).toStrictEqual({
+      wellKnownFile: join(
+        'C:/Users/u/AppData/Roaming',
+        'gcloud',
+        'application_default_credentials.json',
+      ),
+      metadataHost: 'host',
+    });
+    expect(
+      buildGoogleCredentialEnvironment(undefined, {}, 'linux'),
+    ).toStrictEqual({});
   });
 
   it('requires project and location when only GOOGLE_API_KEY is configured for Vertex AI', async () => {
@@ -326,9 +421,11 @@ describe('GeminiProvider Authentication', () => {
     process.env.GEMINI_API_KEY = 'env-key';
     mockSettingsService.get.mockImplementation(readPreferredGeminiApiKey);
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn(
+      resolveAuthenticationResult: vi.fn(
         ({ settingsService }: { settingsService: SettingsService }) =>
-          Promise.resolve(resolvePreferredGeminiApiKey(settingsService)),
+          Promise.resolve({
+            token: resolvePreferredGeminiApiKey(settingsService) ?? null,
+          }),
       ),
     };
 
@@ -346,7 +443,7 @@ describe('GeminiProvider Authentication', () => {
     ).determineBestAuth();
 
     expect(auth.token).toBe('settings-key');
-    expect(mockAuthResolver.resolveAuthentication).toHaveBeenCalledWith({
+    expect(mockAuthResolver.resolveAuthenticationResult).toHaveBeenCalledWith({
       settingsService: mockSettingsService,
       includeOAuth: false,
     });
@@ -381,7 +478,7 @@ describe('GeminiProvider Authentication', () => {
   // no longer crosses into the container).
   it('gives a sandbox-aware auth message when LLXPRT_CREDENTIAL_SOCKET is set', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue(null),
+      resolveAuthenticationResult: vi.fn().mockResolvedValue({ token: null }),
     };
     process.env.LLXPRT_CREDENTIAL_SOCKET = '/tmp/test-cred-socket.sock';
 
@@ -404,7 +501,7 @@ describe('GeminiProvider Authentication', () => {
 
   it('keeps the standard auth message when not in a sandbox', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue(null),
+      resolveAuthenticationResult: vi.fn().mockResolvedValue({ token: null }),
     };
 
     const provider = createProviderWithRuntimeSettings();
@@ -421,7 +518,7 @@ describe('GeminiProvider Authentication', () => {
   // message must match that routing rather than claiming a sandbox.
   it('keeps the standard auth message when LLXPRT_CREDENTIAL_SOCKET is empty', async () => {
     const mockAuthResolver = {
-      resolveAuthentication: vi.fn().mockResolvedValue(null),
+      resolveAuthenticationResult: vi.fn().mockResolvedValue({ token: null }),
     };
     process.env.LLXPRT_CREDENTIAL_SOCKET = '';
 

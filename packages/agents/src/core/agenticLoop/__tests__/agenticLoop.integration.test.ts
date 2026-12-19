@@ -1,3 +1,6 @@
+import { bindTurnModel } from '../../../session/bind-turn-model.js';
+import { TurnToolExecutionOwner } from '../../../session/turn-tool-execution-owner.js';
+import { CoreToolScheduler } from '../../coreToolScheduler.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,6 +8,7 @@
  */
 
 import { describe, it, expect, vi } from 'bun:test';
+import { bindSchedulerOwner } from '../../../session/assembleSchedulerOwner.js';
 import { AgenticLoop } from '../AgenticLoop.js';
 import { MockTool } from '@vybestack/llxprt-code-test-utils/core/mock-tool.js';
 import { MockModifiableTool } from '@vybestack/llxprt-code-test-utils/core/tools.js';
@@ -58,13 +62,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
     const toolRegistry = createToolRegistryForTest([tool]);
     const messageBus = new MessageBus(createAskPolicyEngine(), false);
-    const config = createTestConfig({
-      messageBus,
-      toolRegistry,
-      policyEngine: createAskPolicyEngine(),
-      interactive: true,
-      approvalMode: ApprovalMode.DEFAULT,
-    });
+    const { config: config, settingsOwner: configSettingsOwner } =
+      createTestConfig({
+        messageBus,
+        toolRegistry,
+        policyEngine: createAskPolicyEngine(),
+        interactive: true,
+        approvalMode: ApprovalMode.DEFAULT,
+      });
 
     const approvalHandler: ApprovalHandler = async () => ({
       outcome: ToolConfirmationOutcome.ProceedOnce,
@@ -80,10 +85,26 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
       ]);
 
     const loop = new AgenticLoop({
-      agentClient: client,
       config,
-      messageBus,
-      approvalHandler,
+      ...bindTurnModel(client),
+      tools: new TurnToolExecutionOwner(
+        messageBus,
+        approvalHandler,
+        bindSchedulerOwner(
+          config,
+          messageBus,
+          config.isInteractive(),
+          toolRegistry,
+          (options) => new CoreToolScheduler(options),
+          () => configSettingsOwner.readToolExecutionPolicy(),
+          () =>
+            configSettingsOwner.readToolGovernance(
+              config.getExcludeTools() ?? [],
+            ),
+          undefined,
+          configSettingsOwner.telemetry,
+        ),
+      ),
     });
 
     const events = await collectEvents(
@@ -139,13 +160,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
     const toolRegistry = createToolRegistryForTest([tool]);
     const messageBus = new MessageBus(createAskPolicyEngine(), false);
-    const config = createTestConfig({
-      messageBus,
-      toolRegistry,
-      policyEngine: createAskPolicyEngine(),
-      interactive: true,
-      approvalMode: ApprovalMode.DEFAULT,
-    });
+    const { config: config, settingsOwner: configSettingsOwner } =
+      createTestConfig({
+        messageBus,
+        toolRegistry,
+        policyEngine: createAskPolicyEngine(),
+        interactive: true,
+        approvalMode: ApprovalMode.DEFAULT,
+      });
 
     const approvalHandler: ApprovalHandler = async () => ({
       outcome: ToolConfirmationOutcome.Cancel,
@@ -156,10 +178,26 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
     ]);
 
     const loop = new AgenticLoop({
-      agentClient: client,
       config,
-      messageBus,
-      approvalHandler,
+      ...bindTurnModel(client),
+      tools: new TurnToolExecutionOwner(
+        messageBus,
+        approvalHandler,
+        bindSchedulerOwner(
+          config,
+          messageBus,
+          config.isInteractive(),
+          toolRegistry,
+          (options) => new CoreToolScheduler(options),
+          () => configSettingsOwner.readToolExecutionPolicy(),
+          () =>
+            configSettingsOwner.readToolGovernance(
+              config.getExcludeTools() ?? [],
+            ),
+          undefined,
+          configSettingsOwner.telemetry,
+        ),
+      ),
     });
 
     const events = await collectEvents(
@@ -191,13 +229,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
     const toolRegistry = createToolRegistryForTest([tool]);
     const messageBus = new MessageBus(createAskPolicyEngine(), false);
-    const config = createTestConfig({
-      messageBus,
-      toolRegistry,
-      policyEngine: createAskPolicyEngine(),
-      interactive: true,
-      approvalMode: ApprovalMode.DEFAULT,
-    });
+    const { config: config, settingsOwner: configSettingsOwner } =
+      createTestConfig({
+        messageBus,
+        toolRegistry,
+        policyEngine: createAskPolicyEngine(),
+        interactive: true,
+        approvalMode: ApprovalMode.DEFAULT,
+      });
 
     const approvalHandler: ApprovalHandler = async () => ({
       outcome: ToolConfirmationOutcome.ProceedOnce,
@@ -212,10 +251,26 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
     ]);
 
     const loop = new AgenticLoop({
-      agentClient: client,
       config,
-      messageBus,
-      approvalHandler,
+      ...bindTurnModel(client),
+      tools: new TurnToolExecutionOwner(
+        messageBus,
+        approvalHandler,
+        bindSchedulerOwner(
+          config,
+          messageBus,
+          config.isInteractive(),
+          toolRegistry,
+          (options) => new CoreToolScheduler(options),
+          () => configSettingsOwner.readToolExecutionPolicy(),
+          () =>
+            configSettingsOwner.readToolGovernance(
+              config.getExcludeTools() ?? [],
+            ),
+          undefined,
+          configSettingsOwner.telemetry,
+        ),
+      ),
     });
 
     const events = await collectEvents(
@@ -248,13 +303,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
     const toolRegistry = createToolRegistryForTest([tool]);
     const messageBus = new MessageBus(createAskPolicyEngine(), false);
-    const config = createTestConfig({
-      messageBus,
-      toolRegistry,
-      policyEngine: createAskPolicyEngine(),
-      interactive: true,
-      approvalMode: ApprovalMode.DEFAULT,
-    });
+    const { config: config, settingsOwner: configSettingsOwner } =
+      createTestConfig({
+        messageBus,
+        toolRegistry,
+        policyEngine: createAskPolicyEngine(),
+        interactive: true,
+        approvalMode: ApprovalMode.DEFAULT,
+      });
 
     const modifiedContent = 'editor-modified-content';
     const approvalHandler: ApprovalHandler = async () => ({
@@ -268,10 +324,26 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
     ]);
 
     const loop = new AgenticLoop({
-      agentClient: client,
       config,
-      messageBus,
-      approvalHandler,
+      ...bindTurnModel(client),
+      tools: new TurnToolExecutionOwner(
+        messageBus,
+        approvalHandler,
+        bindSchedulerOwner(
+          config,
+          messageBus,
+          config.isInteractive(),
+          toolRegistry,
+          (options) => new CoreToolScheduler(options),
+          () => configSettingsOwner.readToolExecutionPolicy(),
+          () =>
+            configSettingsOwner.readToolGovernance(
+              config.getExcludeTools() ?? [],
+            ),
+          undefined,
+          configSettingsOwner.telemetry,
+        ),
+      ),
     });
 
     const events = await collectEvents(
@@ -315,13 +387,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
       const toolRegistry = createToolRegistryForTest([tool]);
       const messageBus = new MessageBus(createAskPolicyEngine(), false);
-      const config = createTestConfig({
-        messageBus,
-        toolRegistry,
-        policyEngine: createAskPolicyEngine(),
-        interactive: true,
-        approvalMode: ApprovalMode.DEFAULT,
-      });
+      const { config: config, settingsOwner: configSettingsOwner } =
+        createTestConfig({
+          messageBus,
+          toolRegistry,
+          policyEngine: createAskPolicyEngine(),
+          interactive: true,
+          approvalMode: ApprovalMode.DEFAULT,
+        });
 
       let confirmationCount = 0;
       const approvalHandler: ApprovalHandler = async () => {
@@ -338,16 +411,32 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
       ]);
 
       const loop = new AgenticLoop({
-        agentClient: client,
         config,
-        messageBus,
-        approvalHandler,
         interactiveMode: true,
         displayCallbacks: {
           getPreferredEditor: () => 'vscode',
           onEditorOpen: () => {},
           onEditorClose: () => {},
         },
+        ...bindTurnModel(client),
+        tools: new TurnToolExecutionOwner(
+          messageBus,
+          approvalHandler,
+          bindSchedulerOwner(
+            config,
+            messageBus,
+            config.isInteractive(),
+            toolRegistry,
+            (options) => new CoreToolScheduler(options),
+            () => configSettingsOwner.readToolExecutionPolicy(),
+            () =>
+              configSettingsOwner.readToolGovernance(
+                config.getExcludeTools() ?? [],
+              ),
+            undefined,
+            configSettingsOwner.telemetry,
+          ),
+        ),
       });
 
       const events = await collectEvents(
@@ -373,13 +462,14 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
 
     const toolRegistry = createToolRegistryForTest([tool]);
     const messageBus = new MessageBus(createAskPolicyEngine(), false);
-    const config = createTestConfig({
-      messageBus,
-      toolRegistry,
-      policyEngine: createAskPolicyEngine(),
-      interactive: true,
-      approvalMode: ApprovalMode.DEFAULT,
-    });
+    const { config: config, settingsOwner: configSettingsOwner } =
+      createTestConfig({
+        messageBus,
+        toolRegistry,
+        policyEngine: createAskPolicyEngine(),
+        interactive: true,
+        approvalMode: ApprovalMode.DEFAULT,
+      });
 
     const approvalHandler: ApprovalHandler = async () => {
       throw new Error('handler blew up');
@@ -390,10 +480,26 @@ describe('AgenticLoop integration - CLI-style with ASK_USER policy', () => {
     ]);
 
     const loop = new AgenticLoop({
-      agentClient: client,
       config,
-      messageBus,
-      approvalHandler,
+      ...bindTurnModel(client),
+      tools: new TurnToolExecutionOwner(
+        messageBus,
+        approvalHandler,
+        bindSchedulerOwner(
+          config,
+          messageBus,
+          config.isInteractive(),
+          toolRegistry,
+          (options) => new CoreToolScheduler(options),
+          () => configSettingsOwner.readToolExecutionPolicy(),
+          () =>
+            configSettingsOwner.readToolGovernance(
+              config.getExcludeTools() ?? [],
+            ),
+          undefined,
+          configSettingsOwner.telemetry,
+        ),
+      ),
     });
 
     const events = await collectEvents(

@@ -1,3 +1,4 @@
+import type { OAuthFetch } from '@vybestack/llxprt-code-auth/types.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -9,7 +10,7 @@ import {
   type OAuthUICallback,
 } from '@vybestack/llxprt-code-auth';
 import { CodexDeviceFlow } from '@vybestack/llxprt-code-auth/flows/codex-device-flow.js';
-import { oauthUIBridge } from '@vybestack/llxprt-code-auth/oauth-ui-bridge.js';
+import type { OAuthProviderUIPort } from '@vybestack/llxprt-code-auth/oauth-ui-bridge.js';
 import { CodexOAuthTokenSchema } from '@vybestack/llxprt-code-auth/types.js';
 import type {
   CodexOAuthToken,
@@ -28,7 +29,7 @@ import type { OAuthProvider } from './types.js';
 import { startLocalOAuthCallback } from './local-oauth-callback.js';
 import { ClipboardService } from './ClipboardService.js';
 import { InitializationGuard } from './oauth-provider-base.js';
-import { oauthRuntimeBridge } from './runtime-accessor-bridge.js';
+import type { BrowserProfileAssociation } from './browser-profile-association-store.js';
 
 /**
  * Port configuration for Codex OAuth callback
@@ -72,6 +73,17 @@ function waitForAbort<T>(
     }
   });
 }
+
+/** Reads a non-blank string field a stored token may carry. */
+function storedStringField(
+  token: OAuthToken,
+  field: string,
+): string | undefined {
+  if (!(field in token)) return undefined;
+  const value: unknown = Reflect.get(token, field);
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+
 /**
  * Shared per-bucket auth flight with participant-counted cancellation
  * ownership: the underlying flow is aborted only when no live participant
@@ -95,17 +107,40 @@ export class CodexOAuthProvider implements OAuthProvider {
   private logger: DebugLogger;
   private tokenStore: TokenStore;
   private addItem?: OAuthUICallback;
+  private ui?: OAuthProviderUIPort;
   private initGuard: InitializationGuard;
   private authInProgressByBucket: Map<string, AuthFlightState> = new Map();
   private currentAuthBucket?: string;
 
-  constructor(tokenStore: TokenStore, addItem?: OAuthUICallback) {
-    this.deviceFlow = new CodexDeviceFlow();
+  constructor(
+    requestFetch: OAuthFetch,
+    tokenStore: TokenStore,
+    addItem?: OAuthUICallback,
+    private readonly isBrowserDisabled: () => boolean = () => false,
+    private readonly getBrowserProfileAssociation: (
+      provider: string,
+      bucket?: string,
+    ) => BrowserProfileAssociation | undefined = () => undefined,
+  ) {
+    this.deviceFlow = new CodexDeviceFlow(requestFetch);
     this.logger = new DebugLogger('llxprt:auth:codex');
     this.tokenStore = tokenStore;
     this.addItem = addItem;
     // Codex uses rethrow mode — no OAuthError wrapping, simpler semantics
     this.initGuard = new InitializationGuard('rethrow');
+  }
+
+  bindUIPort(port: OAuthProviderUIPort): void {
+    this.ui = port;
+  }
+
+  private requireUI(): OAuthProviderUIPort {
+    if (this.ui === undefined) {
+      throw new Error(
+        `OAuth provider ${this.name} has no UI port; register it with an OAuthManager before authenticating.`,
+      );
+    }
+    return this.ui;
   }
 
   /**
@@ -340,13 +375,7 @@ export class CodexOAuthProvider implements OAuthProvider {
   ): Promise<CodexOAuthToken> {
     this.logger.debug(() => '[FLOW] performAuth() starting');
 
-    let noBrowser = false;
-    try {
-      noBrowser =
-        oauthRuntimeBridge.getEphemeralSetting('auth.noBrowser') === true;
-    } catch {
-      // Runtime not initialized (e.g., tests) — use default
-    }
+    const noBrowser = this.isBrowserDisabled();
     const interactive = shouldLaunchBrowser({ forceManual: noBrowser });
     this.logger.debug(() => `[FLOW] Interactive mode: ${interactive}`);
 
@@ -437,7 +466,7 @@ export class CodexOAuthProvider implements OAuthProvider {
     if (this.addItem) {
       this.addItem(historyItem);
     } else {
-      oauthUIBridge.emit(historyItem);
+      this.requireUI().emit(historyItem);
     }
 
     debugLogger.log('Please visit the following URL to authenticate:');
@@ -457,10 +486,7 @@ export class CodexOAuthProvider implements OAuthProvider {
     // using the immutable request bucket captured at initiateAuth entry.
     let browserOpts: BrowserLaunchOptions | undefined;
     try {
-      const assoc = oauthRuntimeBridge.getBrowserProfileAssociation(
-        'codex',
-        requestBucket,
-      );
+      const assoc = this.getBrowserProfileAssociation('codex', requestBucket);
       if (assoc) {
         browserOpts = {
           browser: assoc.browser,
@@ -673,12 +699,13 @@ export class CodexOAuthProvider implements OAuthProvider {
       return this.addItem;
     }
 
-    const urlDelivered = oauthUIBridge.emit(urlHistoryItem);
-    oauthUIBridge.emit(deviceCodeItem);
+    const ui = this.requireUI();
+    const urlDelivered = ui.emit(urlHistoryItem);
+    ui.emit(deviceCodeItem);
 
     if (urlDelivered !== undefined) {
       return (event: OAuthUIEvent, timestamp?: number): number =>
-        oauthUIBridge.emit(event, timestamp) ?? -1;
+        ui.emit(event, timestamp) ?? -1;
     }
 
     process.stdout.write('\nCodex Device Authorization\n');
@@ -762,8 +789,12 @@ export class CodexOAuthProvider implements OAuthProvider {
     }
   }
 
-  async refreshToken(currentToken: OAuthToken): Promise<OAuthToken | null> {
+  async refreshToken(
+    currentToken: OAuthToken,
+    signal?: AbortSignal,
+  ): Promise<OAuthToken | null> {
     await this.ensureInitialized();
+    signal?.throwIfAborted();
 
     const refreshToken =
       typeof currentToken.refresh_token === 'string'
@@ -779,29 +810,35 @@ export class CodexOAuthProvider implements OAuthProvider {
 
     this.logger.debug(() => 'Refreshing token (bucket-aware)');
     try {
-      const refreshedToken = await this.deviceFlow.refreshToken(refreshToken);
-      const merged: CodexOAuthToken & Record<string, unknown> = {
-        ...(currentToken as CodexOAuthToken & Record<string, unknown>),
+      const refreshedToken = await this.deviceFlow.refreshToken(
+        refreshToken,
+        signal,
+      );
+      // A refresh response may omit id_token. The account then comes from the
+      // stored token; without either source the credential has no identity,
+      // so fail closed rather than persisting an account-less Codex token.
+      const accountId =
+        refreshedToken.account_id ??
+        storedStringField(currentToken, 'account_id');
+      if (accountId === undefined) {
+        this.logger.debug(
+          () => 'Token refresh has no account identity; re-auth required',
+        );
+        return null;
+      }
+      const idToken =
+        refreshedToken.id_token ?? storedStringField(currentToken, 'id_token');
+      const merged: CodexOAuthToken = {
+        ...currentToken,
         ...refreshedToken,
         refresh_token: refreshedToken.refresh_token ?? refreshToken,
+        account_id: accountId,
+        id_token: idToken,
       };
-
-      // Preserve account_id/id_token if refresh response omits them.
-      if (!merged.account_id && 'account_id' in currentToken) {
-        const accountId = (currentToken as { account_id?: string }).account_id;
-        if (accountId) {
-          merged.account_id = accountId;
-        }
-      }
-      if (!merged.id_token && 'id_token' in currentToken) {
-        const idToken = (currentToken as { id_token?: string }).id_token;
-        if (idToken) {
-          merged.id_token = idToken;
-        }
-      }
 
       return merged;
     } catch {
+      signal?.throwIfAborted();
       // Token refresh failed — caller will fall back to re-auth
       this.logger.debug(() => `Token refresh failed`);
       return null;

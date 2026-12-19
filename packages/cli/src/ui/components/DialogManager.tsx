@@ -3,24 +3,17 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {
+  type GetActiveProviderNameOperation,
+  useGetActiveProviderName,
+  useSetProvider,
+  useSetActiveModel,
+  useProviderStatus,
+} from '../contexts/RuntimeContext.js';
 
-import type { CliUiRuntime } from '../cliUiRuntime.js';
 import { Box } from 'ink';
 import { useCallback, useMemo } from 'react';
-import { useRuntimeApi } from '../contexts/RuntimeContext.js';
-import type { ContinueTarget } from '@vybestack/llxprt-code-core';
-import { getProjectHash } from '@vybestack/llxprt-code-core';
-import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import { join } from 'node:path';
-import {
-  performResume,
-  type PerformResumeResult,
-  type ResumeContext,
-} from '../../services/performResume.js';
-import {
-  iContentToHistoryItems,
-  resolveEmojiFilterMode,
-} from '../utils/iContentToHistoryItems.js';
+
 // import { LoopDetectionConfirmation } from './LoopDetectionConfirmation.js'; // NOTE: Not yet ported from upstream
 import { SettingsDialog } from './SettingsDialog.js';
 import { PrivacyNotice } from '../privacy/PrivacyNotice.js';
@@ -34,6 +27,7 @@ import { useModelDialogHandler } from './modelDialogHandler.js';
 import {
   type DialogData,
   type StoreDialogRenderContext,
+  type StoreDialogRuntime,
   renderAuthDialog,
   renderCreateProfileDialog,
   renderEarlyStoreDialog,
@@ -69,11 +63,14 @@ import { type UseHistoryManagerReturn } from '../hooks/useHistoryManager.js';
 // import { IdeTrustChangeDialog } from './IdeTrustChangeDialog.js'; // NOTE: Not yet ported from upstream
 
 interface DialogManagerProps {
-  config: CliUiRuntime;
+  readIdeWorkspaceTrust: () => boolean | undefined;
+  subscribeIdeWorkspaceTrust: (
+    listener: (trusted: boolean | undefined) => void,
+  ) => () => void;
+
+  config: StoreDialogRuntime;
   settings: LoadedSettings;
 }
-
-const dialogManagerLogger = new DebugLogger('llxprt:ui:dialogmanager');
 
 function useDialogData(): DialogData {
   const { store } = useSettingsProfileStore();
@@ -146,83 +143,6 @@ function useDialogData(): DialogData {
   };
 }
 
-/**
- * Handler for SessionBrowserDialog selection - performs real session resume.
- * @plan PLAN-20260214-SESSIONBROWSER.P23
- * @requirement REQ-PR-001, REQ-PR-002
- */
-function useSessionBrowserHandler(
-  config: CliUiRuntime,
-  commandContext: {
-    ui: {
-      clear: () => void;
-      addItem: UseHistoryManagerReturn['addItem'];
-      pendingItem: unknown;
-    };
-    recordingSwapCallbacks?: unknown;
-  },
-  addItem: UseHistoryManagerReturn['addItem'],
-  closeDialog: (kind: ListDialogKind) => void,
-) {
-  return useCallback(
-    async (target: ContinueTarget): Promise<PerformResumeResult> => {
-      const recordingSwapCallbacks = commandContext.recordingSwapCallbacks;
-      if (recordingSwapCallbacks == null) {
-        dialogManagerLogger.warn(
-          'Cannot resume session: recording infrastructure not available.',
-        );
-        return {
-          ok: false,
-          error: 'Recording infrastructure not available.',
-        };
-      }
-      const chatsDir = join(config.getProjectTempDir(), 'chats');
-      const projectHash = getProjectHash(config.getProjectRoot());
-      const currentSessionId = config.getSessionId();
-      const currentProvider = config.getProvider() ?? 'unknown';
-      const currentModel = config.getModel();
-      const workspaceDirs = [...config.getWorkspaceContext().getDirectories()];
-      const resumeContext: ResumeContext = {
-        chatsDir,
-        projectHash,
-        currentSessionId,
-        currentProvider,
-        currentModel,
-        workspaceDirs,
-        recordingCallbacks: recordingSwapCallbacks as NonNullable<
-          ResumeContext['recordingCallbacks']
-        >,
-        historyService: config.getAgentClient().getHistoryService(),
-        adoptSessionId: (sessionId) => config.adoptSessionId(sessionId),
-        logger: dialogManagerLogger,
-      };
-      const ref =
-        target.kind === 'session'
-          ? target.session.sessionId
-          : target.checkpointId;
-      const resumeResult = await performResume(ref, resumeContext);
-      if (!resumeResult.ok) {
-        addItem({ type: 'error', text: resumeResult.error });
-        return resumeResult;
-      }
-      for (const warning of resumeResult.warnings) {
-        addItem({ type: 'info', text: `Warning: ${warning}` });
-      }
-      const uiHistory = iContentToHistoryItems(
-        resumeResult.history,
-        resolveEmojiFilterMode(config),
-      );
-      commandContext.ui.clear();
-      uiHistory.forEach((item, index) => {
-        commandContext.ui.addItem(item, index);
-      });
-      closeDialog('sessionBrowser');
-      return resumeResult;
-    },
-    [config, commandContext, addItem, closeDialog],
-  );
-}
-
 /** Terminal-plane values via narrow primitive selectors (hook-legal site). */
 function useTerminalDialogValues() {
   const { store } = useTerminalStore();
@@ -235,9 +155,9 @@ function useTerminalDialogValues() {
 
 function useDialogManagerState(
   addItem: UseHistoryManagerReturn['addItem'],
-  config: CliUiRuntime,
+  config: StoreDialogRuntime,
   uiActions: AppCommands,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeGetActiveProviderName: GetActiveProviderNameOperation,
 ) {
   const { commandContext } = useAppCommandData();
   const staticExtraHeight = 0;
@@ -254,11 +174,11 @@ function useDialogManagerState(
 
   const currentProvider = useMemo(() => {
     try {
-      return runtime.getActiveProviderName() || null;
+      return runtimeGetActiveProviderName() || null;
     } catch {
       return null;
     }
-  }, [runtime]);
+  }, [runtimeGetActiveProviderName]);
 
   const handleAuthSelect = useCallback(
     (method: string | undefined, scope: SettingScope) => {
@@ -282,19 +202,18 @@ function useDialogManagerState(
   );
 
   const handleModelsDialogSelect = useModelDialogHandler(
-    runtime,
+    {
+      setProvider: useSetProvider(),
+      setActiveModel: useSetActiveModel(),
+      providerStatus: useProviderStatus(),
+    },
     addItem,
     dialogStore,
     currentProvider,
-    commandContext,
+    uiActions.recordModelSwitch,
   );
 
-  const handleSessionBrowserSelect = useSessionBrowserHandler(
-    config,
-    commandContext,
-    addItem,
-    dialogStore.commands.closeDialog,
-  );
+  const handleSessionBrowserSelect = uiActions.resumeBrowserTarget;
 
   return {
     terminalWidth,
@@ -363,6 +282,8 @@ function renderPayloadStoreDialog(
     case 'permissions':
       return (
         <PermissionsModifyTrustDialog
+          readIdeWorkspaceTrust={ctx.readIdeWorkspaceTrust}
+          subscribeIdeWorkspaceTrust={ctx.subscribeIdeWorkspaceTrust}
           onExit={() => close('permissions')}
           addItem={addItem}
           config={config}
@@ -378,6 +299,12 @@ function renderPayloadStoreDialog(
     case 'subagent':
       return (
         <SubagentManagerDialog
+          listSubagents={ctx.uiActions.listSubagentDefinitions}
+          loadSubagent={ctx.uiActions.loadSubagentDefinition}
+          saveSubagent={ctx.uiActions.saveSubagentDefinition}
+          deleteSubagent={ctx.uiActions.deleteSubagentDefinition}
+          listProfiles={ctx.uiActions.listSubagentProfiles}
+          generatePrompt={ctx.uiActions.generateSubagentPrompt}
           onClose={() => close('subagent')}
           initialView={active.payload.initialView ?? SubagentView.MENU}
           initialSubagentName={active.payload.initialName}
@@ -466,7 +393,12 @@ function renderUtilityStoreDialog(
   const close = state.closeStoreDialog;
   switch (active.kind) {
     case 'privacy':
-      return <PrivacyNotice onExit={() => close('privacy')} config={config} />;
+      return (
+        <PrivacyNotice
+          onExit={() => close('privacy')}
+          provider={state.currentProvider}
+        />
+      );
     case 'models':
       return renderModelsDialog(
         active.payload,
@@ -480,6 +412,8 @@ function renderUtilityStoreDialog(
         state.commandContext,
         state.handleSessionBrowserSelect,
         () => close('sessionBrowser'),
+        ctx.uiActions.readBrowserCatalog,
+        ctx.uiActions.deleteBrowserTarget,
       );
     case 'modelConfig':
       return (
@@ -490,7 +424,7 @@ function renderUtilityStoreDialog(
     case 'policies':
       return (
         <PoliciesDialog
-          config={config}
+          readPolicyRules={ctx.uiActions.readPolicyRules}
           addItem={addItem}
           onExit={() => close('policies')}
         />
@@ -537,26 +471,57 @@ function renderDialogBody(
   uiState: DialogData,
   uiActions: AppCommands,
   settings: LoadedSettings,
-  config: CliUiRuntime,
+  config: StoreDialogRuntime,
   addItem: UseHistoryManagerReturn['addItem'],
   state: ReturnType<typeof useDialogManagerState>,
+  readIdeWorkspaceTrust: () => boolean | undefined,
+  subscribeIdeWorkspaceTrust: (
+    listener: (trusted: boolean | undefined) => void,
+  ) => () => void,
 ) {
   return renderStoreBackedDialog(
     state.activeStoreDialog,
-    { uiState, uiActions, settings, config, addItem },
+    {
+      uiState,
+      uiActions,
+      settings,
+      config,
+      addItem,
+      readIdeWorkspaceTrust,
+      subscribeIdeWorkspaceTrust,
+    },
     state,
   );
 }
 
 // Props for DialogManager
-export const DialogManager = ({ config, settings }: DialogManagerProps) => {
+export const DialogManager = ({
+  config,
+  settings,
+  readIdeWorkspaceTrust,
+  subscribeIdeWorkspaceTrust,
+}: DialogManagerProps) => {
   const uiState = useDialogData();
   const uiActions = useAppCommands();
-  const runtime = useRuntimeApi();
+  const runtimeGetActiveProviderName = useGetActiveProviderName();
   const { addItem } = useTurnStore().commands;
 
-  const state = useDialogManagerState(addItem, config, uiActions, runtime);
+  const state = useDialogManagerState(
+    addItem,
+    config,
+    uiActions,
+    runtimeGetActiveProviderName,
+  );
 
   // NOTE: IdeTrustChangeDialog not yet ported from upstream
-  return renderDialogBody(uiState, uiActions, settings, config, addItem, state);
+  return renderDialogBody(
+    uiState,
+    uiActions,
+    settings,
+    config,
+    addItem,
+    state,
+    readIdeWorkspaceTrust,
+    subscribeIdeWorkspaceTrust,
+  );
 };

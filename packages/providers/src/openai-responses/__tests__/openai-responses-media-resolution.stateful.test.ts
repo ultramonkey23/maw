@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { bindProviderMedia } from '@vybestack/llxprt-code-core/runtime/bindProviderMedia.js';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { chmod, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,6 +30,10 @@ import {
   SocketHarness,
 } from './openAIResponsesWebSocketTransport.test-helpers.js';
 import { buildCodexOAuthManager } from './codexStateful.test-helpers.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 describe('openai-responses-media-resolution', () => {
   const OPENAI_BASE_URL = 'https://api.openai.com/v1';
@@ -38,7 +43,7 @@ describe('openai-responses-media-resolution', () => {
   class SocketCodexProvider extends OpenAIResponsesProvider {
     constructor(private readonly harness: SocketHarness) {
       super(
-        'codex-api-key',
+        'codex-token',
         CODEX_BASE_URL,
         undefined,
         buildCodexOAuthManager(),
@@ -157,15 +162,13 @@ describe('openai-responses-media-resolution', () => {
     settings.setProviderSetting(provider.name, 'model', 'gpt-5.6');
     const config = createRuntimeConfigStub(settings);
     const runtime = createProviderRuntimeContext({
-      settingsService: settings,
-      config,
       runtimeId: 'responses-media-stateful',
-      mediaResolver: resolver,
-      requestMediaBudgetBytes: budget,
     });
     const invocation = createRuntimeInvocationContext({
-      runtime,
-      settings,
+      fetch: requestFetch,
+      runtimeId: runtime.runtimeId,
+      runtimeMetadata: runtime.metadata,
+
       providerName: provider.name,
       ephemeralsSnapshot: { 'responses-stateful': stateful },
     });
@@ -179,7 +182,11 @@ describe('openai-responses-media-resolution', () => {
       ephemerals: { 'responses-stateful': stateful },
     });
 
-    for await (const _content of provider.generateChatCompletion(options)) {
+    for await (const _content of bindProviderMedia(
+      provider,
+      resolver,
+      budget,
+    ).generateChatCompletion(options)) {
       // Drain the real transport parser.
     }
   }

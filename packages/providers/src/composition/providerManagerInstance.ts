@@ -9,29 +9,34 @@
  * @requirement:REQ-API-001
  * @pseudocode consumer-migration.md lines 10-15
  */
+import type { RuntimeTokenizerFactory } from '@vybestack/llxprt-code-core';
+import type { RuntimeSettingsState } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { SessionAuthPolicy } from '../auth/types.js';
 
+import type {
+  IOAuthSettingsProvider,
+  OAuthUICallback,
+} from '@vybestack/llxprt-code-auth';
 import {
+  DebugLogger,
   type Config,
+  type ContentGenerator,
   type MessageBus,
   type RuntimeContentGeneratorFactory,
-  type ContentGenerator,
   type RuntimeProviderManager,
-  type ProviderRuntimeContext,
 } from '@vybestack/llxprt-code-core';
-import { DebugLogger } from '@vybestack/llxprt-code-core';
 import { UNCONFIGURED_PROVIDER } from '@vybestack/llxprt-code-core/config/models.js';
-import { ProviderManager } from '../ProviderManager.js';
+import { Storage } from '@vybestack/llxprt-code-settings';
+import stripJsonComments from 'strip-json-comments';
+import { OAuthManager } from '../auth/index.js';
+import { createOwnerAuthCacheInvalidator } from '../auth/owner-cache-invalidation.js';
+import type { TokenStore } from '../auth/types.js';
 import { FakeProvider } from '../fake/FakeProvider.js';
 import { ProviderContentGenerator } from '../ProviderContentGenerator.js';
-import { createRuntimeTokenizerFactory } from './runtimeTokenizerFactory.js';
-import { type IFileSystem, NodeFileSystem } from './IFileSystem.js';
-import stripJsonComments from 'strip-json-comments';
-import { Storage } from '@vybestack/llxprt-code-settings';
-import { OAuthManager, createTokenStore } from '../auth/index.js';
-import type { OAuthManagerRuntimeMessageBusDeps } from '../auth/index.js';
-import type { IOAuthSettingsProvider } from '@vybestack/llxprt-code-auth';
+import { ProviderManager } from '../ProviderManager.js';
+import type { IFileSystem } from './IFileSystem.js';
 import { registerStandardOAuthProviders } from './oauth-provider-registration.js';
-import type { OAuthUICallback } from '@vybestack/llxprt-code-auth';
+import { createRuntimeTokenizerFactory } from './runtimeTokenizerFactory.js';
 
 import { type IProviderConfig } from '../types/IProviderConfig.js';
 import {
@@ -40,8 +45,8 @@ import {
 } from './providerAliases.js';
 
 import {
-  sanitizeApiKey,
   registerAliasProviders,
+  sanitizeApiKey,
 } from './aliasProviderFactory.js';
 import type { ProviderContributionRegistry } from './runtimePlugins/types.js';
 
@@ -50,95 +55,20 @@ export { createRuntimeTokenizerFactory } from './runtimeTokenizerFactory.js';
 
 const logger = new DebugLogger('llxprt:provider:manager:instance');
 
-let fileSystemInstance: IFileSystem | null = null;
-let singletonManager: ProviderManager | null = null;
-let singletonOAuthManager: OAuthManager | null = null;
-let openAIContexts = new WeakMap<ProviderManager, OpenAIRegistrationContext>();
-
-interface ProviderManagerFactoryOptions {
-  config?: Config;
-  allowBrowserEnvironment?: boolean;
-  activateConfiguredProvider?: boolean;
-  /**
-   * OAuth settings surface injected by the composition root (CLI). Supplies
-   * OAuth enablement read/write with full fidelity (comment-preserving writes
-   * live in the CLI's settings layer). When omitted, the OAuth manager runs
-   * without a settings provider — matching the prior behavior when no user
-   * settings file was present.
-   */
-  oauthSettings?: IOAuthSettingsProvider;
-  addItem?: OAuthUICallback;
-  runtimeMessageBus?: MessageBus;
-  /**
-   * The provider contribution registry alias construction dispatches through.
-   * The composition root (CLI) loads the configured runtime plugins once at
-   * startup and passes the resulting local immutable registry here. When
-   * omitted, alias construction uses the built-ins-only registry.
-   */
-  providerContributions?: ProviderContributionRegistry;
-}
-
-type RuntimeContextShape = ProviderRuntimeContext;
-
-interface OpenAIRegistrationContext {
-  apiKey?: string;
-  baseUrl?: string;
-  providerConfig: IProviderConfig;
-  oauthManager: OAuthManager;
-  config?: Config;
-  authOnlyEnabled: boolean;
-  /**
-   * The registry alias construction used for this manager. Stored so
-   * {@link refreshAliasProviders} re-registers through the SAME registry
-   * instance rather than re-importing plugins.
-   */
-  providerContributions?: ProviderContributionRegistry;
-}
-
-function createRuntimeContentGeneratorFactory(
-  config: Config,
-): RuntimeContentGeneratorFactory<ContentGenerator> {
+export function createRuntimeContentGeneratorFactory(): RuntimeContentGeneratorFactory<ContentGenerator> {
   return {
-    createContentGenerator(manager: RuntimeProviderManager) {
-      return new ProviderContentGenerator(manager, {
-        model: config.getModel(),
-        providerManager: manager,
-        proxy: config.getProxy(),
-      });
-    },
+    createContentGenerator: () => new ProviderContentGenerator(),
   };
 }
 
-/**
- * @plan:PLAN-20260603-ISSUE1584.P16a
- * @requirement:REQ-DEP-001
- */
-export function configureProviderRuntimeFactories(
-  config: Config,
+export function configureProviderTokenizer(
   manager: RuntimeProviderManager,
-): void {
-  config.setProviderManager(manager);
-  const configWithFactories = config as Config & Record<string, unknown>;
-  const setContentGeneratorFactory =
-    configWithFactories['setContentGeneratorFactory'];
-  if (typeof setContentGeneratorFactory === 'function') {
-    setContentGeneratorFactory.call(
-      config,
-      createRuntimeContentGeneratorFactory(config),
-    );
-  }
-  const setTokenizerFactory = configWithFactories['setTokenizerFactory'];
-  const getTokenizerFactory = configWithFactories['getTokenizerFactory'];
-  const existingTokenizerFactory =
-    typeof getTokenizerFactory === 'function'
-      ? getTokenizerFactory.call(config)
-      : undefined;
-  if (
-    typeof setTokenizerFactory === 'function' &&
-    existingTokenizerFactory === undefined
-  ) {
-    setTokenizerFactory.call(config, createRuntimeTokenizerFactory());
-  }
+  supplied: RuntimeTokenizerFactory | undefined = undefined,
+): RuntimeTokenizerFactory {
+  const installed = manager.getTokenizerFactory?.();
+  const selected = supplied ?? installed ?? createRuntimeTokenizerFactory();
+  if (selected !== installed) manager.setTokenizerFactory?.(selected);
+  return selected;
 }
 
 /**
@@ -176,7 +106,7 @@ function normalizeExplicitProvider(value: unknown): string | undefined {
  */
 function resolveExplicitProvider(
   config: Config | undefined,
-  context: RuntimeContextShape,
+  settings: Pick<RuntimeSettingsState, 'get'>,
   userSettings: UserSettingsView | undefined,
 ): string | undefined {
   // 1. Config provider (set by CLI --provider, --profile-load, or
@@ -191,7 +121,7 @@ function resolveExplicitProvider(
 
   // 2. SettingsService activeProvider (ephemeral runtime state, not
   // persisted — set by a prior switchActiveProvider or from profile load).
-  const settingsActiveProvider = context.settingsService.get('activeProvider');
+  const settingsActiveProvider = settings.get('activeProvider');
   const resolvedSettings = normalizeExplicitProvider(settingsActiveProvider);
   if (resolvedSettings !== undefined) {
     return resolvedSettings;
@@ -212,21 +142,6 @@ function resolveExplicitProvider(
   }
 
   return undefined;
-}
-
-/**
- * Set a custom file system implementation (mainly for testing).
- */
-export function setFileSystem(fs: IFileSystem): void {
-  fileSystemInstance = fs;
-}
-
-/**
- * Get the file system implementation to use.
- */
-function getFileSystem(): IFileSystem {
-  fileSystemInstance ??= new NodeFileSystem();
-  return fileSystemInstance;
 }
 
 /**
@@ -344,19 +259,11 @@ function resolveOpenaiBaseUrl(
 }
 
 function resolveAuthOnlyFlag(
-  settingsService: RuntimeContextShape['settingsService'],
-  config?: Config,
+  settingsService: Pick<RuntimeSettingsState, 'get'>,
   userSettings?: UserSettingsView,
 ): boolean {
-  if (config && typeof config.getEphemeralSettings === 'function') {
-    const authOnlyValue = config.getEphemeralSettings().authOnly;
-    if (authOnlyValue !== undefined) {
-      const coerced = coerceAuthOnly(authOnlyValue);
-      if (typeof coerced === 'boolean') {
-        return coerced;
-      }
-    }
-  }
+  const sessionAuthOnly = coerceAuthOnly(settingsService.get('authOnly'));
+  if (typeof sessionAuthOnly === 'boolean') return sessionAuthOnly;
 
   if (userSettings) {
     const mergedAuthOnly = userSettings.authOnly;
@@ -381,18 +288,9 @@ function resolveAuthOnlyFlag(
   return false;
 }
 
-/** Registers OAuth providers for authentication support. */
-function registerOAuthProviders(
-  oauthManager: OAuthManager,
-  tokenStore: ReturnType<typeof createTokenStore>,
-  addItem: ProviderManagerFactoryOptions['addItem'],
-): void {
-  registerStandardOAuthProviders(oauthManager, tokenStore, addItem);
-}
-
 /** Resolves OpenAI-specific settings from user settings and ephemeral overrides. */
 function resolveOpenaiSettings(
-  config: Config | undefined,
+  settings: Pick<RuntimeSettingsState, 'get'>,
   userSettings: UserSettingsView | undefined,
   authOnlyEnabled: boolean,
   allowBrowserEnvironment: boolean,
@@ -402,7 +300,17 @@ function resolveOpenaiSettings(
   openaiProviderConfig: IProviderConfig;
 } {
   const settingsData: Record<string, unknown> = userSettings ?? {};
-  const ephemeralSettings = config?.getEphemeralSettings() ?? {};
+  const readConnectionPolicy = () => ({
+    'auth-key': settings.get('auth-key'),
+    'base-url': settings.get('base-url'),
+    'custom-headers': settings.get('custom-headers'),
+    'user-agent': settings.get('user-agent'),
+    'socket-timeout': settings.get('socket-timeout'),
+    'socket-keepalive': settings.get('socket-keepalive'),
+    'socket-nodelay': settings.get('socket-nodelay'),
+    openaiResponsesEnabled: settings.get('openaiResponsesEnabled'),
+  });
+  const ephemeralSettings = readConnectionPolicy();
   // Apply the same schema defaults the CLI's merged-settings layer supplied for
   // these keys (enableTextToolCallParsing/textToolCallModels/
   // openaiResponsesEnabled/providerToolFormatOverrides). Reading the raw user
@@ -438,6 +346,20 @@ function resolveOpenaiSettings(
   const openaiBaseUrl = resolveOpenaiBaseUrl(ephemeralBaseUrl, providerBaseUrl);
 
   const openaiProviderConfig: IProviderConfig = {
+    googleAuthDefaults: Object.freeze({
+      GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+      GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
+      GOOGLE_GENAI_USE_VERTEXAI: process.env.GOOGLE_GENAI_USE_VERTEXAI,
+      GOOGLE_APPLICATION_CREDENTIALS:
+        process.env.GOOGLE_APPLICATION_CREDENTIALS,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+      HOME: process.env.HOME,
+      APPDATA: process.env.APPDATA,
+      GCE_METADATA_IP: process.env.GCE_METADATA_IP,
+      GCE_METADATA_HOST: process.env.GCE_METADATA_HOST,
+      METADATA_SERVER_DETECTION: process.env.METADATA_SERVER_DETECTION,
+      GOOGLE_CLOUD_QUOTA_PROJECT: process.env.GOOGLE_CLOUD_QUOTA_PROJECT,
+    }),
     enableTextToolCallParsing:
       (settingsData.enableTextToolCallParsing as boolean | undefined) ?? false,
     textToolCallModels:
@@ -448,9 +370,7 @@ function resolveOpenaiSettings(
         | undefined) ?? {},
     openaiResponsesEnabled: effectiveOpenaiResponsesEnabled,
     allowBrowserEnvironment,
-    getEphemeralSettings: config
-      ? () => config.getEphemeralSettings()
-      : undefined,
+    readConnectionPolicy,
   };
 
   return { openaiApiKey, openaiBaseUrl, openaiProviderConfig };
@@ -464,11 +384,12 @@ function registerAllProviders(
   openaiBaseUrl: string | undefined,
   openaiProviderConfig: IProviderConfig,
   oauthManager: OAuthManager,
-  tokenStore: ReturnType<typeof createTokenStore>,
+  tokenStore: TokenStore,
   config: Config | undefined,
   authOnlyEnabled: boolean,
-  addItem: ProviderManagerFactoryOptions['addItem'],
+  addItem: OAuthUICallback | undefined,
   providerContributions: ProviderContributionRegistry | undefined,
+  readSessionAuthPolicy: () => SessionAuthPolicy,
 ): void {
   registerAliasProviders(
     manager,
@@ -479,10 +400,15 @@ function registerAllProviders(
     oauthManager,
     config,
     authOnlyEnabled,
-    { providerContributions },
+    { providerContributions, readSessionAuthPolicy },
   );
 
-  registerOAuthProviders(oauthManager, tokenStore, addItem);
+  registerStandardOAuthProviders(
+    oauthManager,
+    manager.fetchNetwork,
+    tokenStore,
+    addItem,
+  );
 }
 
 /**
@@ -500,12 +426,12 @@ function registerAllProviders(
 function activateExplicitProvider(
   manager: ProviderManager,
   config: Config | undefined,
-  context: RuntimeContextShape,
+  settings: Pick<RuntimeSettingsState, 'get'>,
   userSettings: UserSettingsView | undefined,
 ): void {
   const explicitProvider = resolveExplicitProvider(
     config,
-    context,
+    settings,
     userSettings,
   );
   if (explicitProvider === undefined) {
@@ -530,14 +456,14 @@ function activateExplicitProvider(
 function tryActivateFakeProvider(
   manager: ProviderManager,
   config: Config | undefined,
-): { manager: ProviderManager } | null {
-  const fakeResponsesPath = process.env.LLXPRT_FAKE_RESPONSES;
+  fakeResponsesPath: string | undefined,
+): boolean {
   if (!fakeResponsesPath) {
-    return null;
+    return false;
   }
   if (config) {
     manager.setConfig(config);
-    configureProviderRuntimeFactories(config, manager);
+    configureProviderTokenizer(manager);
   }
   const fakeProvider = new FakeProvider(fakeResponsesPath, process.cwd());
   manager.registerProvider(fakeProvider);
@@ -545,174 +471,231 @@ function tryActivateFakeProvider(
   logger.debug(
     () => `FakeProvider active — replaying from ${fakeResponsesPath}`,
   );
-  return { manager };
+  return true;
 }
 
-export function createProviderManager(
-  context: RuntimeContextShape,
-  options: ProviderManagerFactoryOptions = {},
-): { manager: ProviderManager; oauthManager: OAuthManager } {
-  const fs = getFileSystem();
-  const userSettings = resolveUserSettings(fs);
-  const manager = new ProviderManager(context);
-
-  // @plan:PLAN-20250214-CREDPROXY.P33
-  const tokenStore = createTokenStore();
-  /**
-   * @plan PLAN-20260309-MESSAGEBUS-DI-REMEDIATION.P11
-   * @requirement REQ-D01-002
-   * @requirement REQ-D01-003
-   * @pseudocode lines 122-133
-   */
-  const oauthRuntimeDeps: OAuthManagerRuntimeMessageBusDeps = {
-    messageBus: options.runtimeMessageBus,
-    config: options.config,
+function readOwnerAuthPolicy(
+  settings: Pick<RuntimeSettingsState, 'get'>,
+): SessionAuthPolicy {
+  const baseUrl = settings.get('base-url');
+  const profile = settings.get('currentProfile');
+  return {
+    profileName: typeof profile === 'string' ? profile : null,
+    baseUrl: typeof baseUrl === 'string' ? baseUrl : undefined,
+    bucketPrompt: settings.get('auth-bucket-prompt'),
+    bucketDelay: settings.get('auth-bucket-delay'),
+    interactiveTimeoutMs: settings.get('auth.interactiveTimeoutMs'),
+    noBrowser: settings.get('auth.noBrowser') === true,
+    authOnly: settings.get('authOnly') === true,
   };
-  const oauthManager = new OAuthManager(
+}
+
+export function createOwnedOAuthManager(
+  tokenStore: TokenStore,
+  settings: IOAuthSettingsProvider | undefined,
+  messageBus: MessageBus | undefined,
+  config: Config | undefined,
+  manager: ProviderManager,
+  runtimeSettings: RuntimeSettingsState,
+): OAuthManager {
+  return new OAuthManager(
     tokenStore,
-    options.oauthSettings,
-    oauthRuntimeDeps,
-  );
-
-  const {
-    config,
-    allowBrowserEnvironment = false,
-    activateConfiguredProvider = true,
-    addItem,
-    providerContributions,
-  } = options;
-
-  const fakeResult = tryActivateFakeProvider(manager, config);
-  if (fakeResult) {
-    return { manager: fakeResult.manager, oauthManager };
-  }
-
-  logger.debug('createProviderManager config check', {
-    hasConfig: config !== undefined,
-    configType: config?.constructor.name,
-  });
-
-  if (config) {
-    manager.setConfig(config);
-    configureProviderRuntimeFactories(config, manager);
-  }
-
-  const authOnlyEnabled = resolveAuthOnlyFlag(
-    context.settingsService,
-    config,
-    userSettings,
-  );
-  const { openaiApiKey, openaiBaseUrl, openaiProviderConfig } =
-    resolveOpenaiSettings(
+    settings,
+    {
+      messageBus,
       config,
-      userSettings,
-      authOnlyEnabled,
-      allowBrowserEnvironment,
-    );
+      readAuthIdentity: () => manager.getAuthIdentity(),
+      readSessionAuthPolicy: () => readOwnerAuthPolicy(runtimeSettings),
+      invalidateAuthCaches: createOwnerAuthCacheInvalidator((name) =>
+        manager.getProviderByName(name),
+      ),
+    },
+    'owned',
+  );
+}
 
-  const aliasEntries = loadProviderAliasEntries();
-  registerAllProviders(
-    manager,
-    aliasEntries,
+interface ProviderRegistrationOptions {
+  readonly config: Config | undefined;
+  readonly providerContributions: ProviderContributionRegistry | undefined;
+  readonly addItem: OAuthUICallback | undefined;
+  readonly authOnlyEnabled: boolean;
+  readonly openaiApiKey: string | undefined;
+  readonly openaiBaseUrl: string | undefined;
+  readonly openaiProviderConfig: IProviderConfig;
+  readonly readSessionAuthPolicy: () => SessionAuthPolicy;
+}
+
+interface ProviderPopulationTarget {
+  bindRetryOperations(): void;
+  activateReplay(config: Config | undefined, path: string | undefined): boolean;
+  configure(config: Config): void;
+  registerProviders(options: ProviderRegistrationOptions): void;
+  activateConfigured(
+    config: Config | undefined,
+    settings: Pick<RuntimeSettingsState, 'get'>,
+    user: UserSettingsView | undefined,
+  ): void;
+  attachMessages(callback: OAuthUICallback | undefined): void;
+  bindAliasRefresh(options: ProviderRegistrationOptions): void;
+}
+
+export function createProviderPopulationTarget(
+  manager: ProviderManager,
+  oauth: OAuthManager,
+  tokens: TokenStore,
+): ProviderPopulationTarget {
+  return {
+    bindRetryOperations: () => manager.bindOAuthRetryOperations(oauth),
+    activateReplay: (config, path) =>
+      tryActivateFakeProvider(manager, config, path),
+    configure: (config) => {
+      manager.setConfig(config);
+      configureProviderTokenizer(manager);
+    },
+    registerProviders: (options) =>
+      registerAllProviders(
+        manager,
+        loadProviderAliasEntries(),
+        options.openaiApiKey,
+        options.openaiBaseUrl,
+        options.openaiProviderConfig,
+        oauth,
+        tokens,
+        options.config,
+        options.authOnlyEnabled,
+        options.addItem,
+        options.providerContributions,
+        options.readSessionAuthPolicy,
+      ),
+    activateConfigured: (config, settings, user) =>
+      activateExplicitProvider(manager, config, settings, user),
+    attachMessages: (callback) =>
+      attachAddItemToOAuthProviders(oauth, callback),
+    bindAliasRefresh: (options) =>
+      registerAliasRefresher(
+        manager,
+        options.openaiApiKey,
+        options.openaiBaseUrl,
+        options.openaiProviderConfig,
+        oauth,
+        options.config,
+        options.authOnlyEnabled,
+        options.providerContributions,
+        options.readSessionAuthPolicy,
+      ),
+  };
+}
+
+export interface ProviderPopulationInput {
+  readonly target: ProviderPopulationTarget;
+  readonly readSetting: RuntimeSettingsState['get'];
+  readonly fileSystem: IFileSystem;
+  readonly configuration:
+    | { readonly kind: 'pre-config' }
+    | { readonly kind: 'configured'; readonly config: Config };
+  readonly contributions:
+    | { readonly kind: 'none' }
+    | {
+        readonly kind: 'supplied';
+        readonly registry: ProviderContributionRegistry;
+      };
+  readonly messages:
+    | { readonly kind: 'none' }
+    | { readonly kind: 'attached'; readonly callback: OAuthUICallback };
+  readonly allowBrowser: boolean;
+  readonly activateConfiguredProvider: boolean;
+  readonly fakeResponses:
+    | { readonly kind: 'disabled' }
+    | { readonly kind: 'replay'; readonly path: string };
+}
+
+export function populateProviderManager(input: ProviderPopulationInput): void {
+  const {
+    target,
+    readSetting,
+    fileSystem,
+    allowBrowser,
+    activateConfiguredProvider,
+  } = input;
+  const config =
+    input.configuration.kind === 'configured'
+      ? input.configuration.config
+      : undefined;
+  const providerContributions =
+    input.contributions.kind === 'supplied'
+      ? input.contributions.registry
+      : undefined;
+  const addItem =
+    input.messages.kind === 'attached' ? input.messages.callback : undefined;
+  const fakeResponsesPath =
+    input.fakeResponses.kind === 'replay'
+      ? input.fakeResponses.path
+      : undefined;
+  const settings = { get: readSetting };
+  const user = resolveUserSettings(fileSystem);
+  target.bindRetryOperations();
+  if (target.activateReplay(config, fakeResponsesPath)) return;
+  if (config) target.configure(config);
+
+  const authOnlyEnabled = resolveAuthOnlyFlag(settings, user);
+  const { openaiApiKey, openaiBaseUrl, openaiProviderConfig } =
+    resolveOpenaiSettings(settings, user, authOnlyEnabled, allowBrowser);
+
+  const registration: ProviderRegistrationOptions = {
+    config,
+    providerContributions,
+    addItem,
+    authOnlyEnabled,
     openaiApiKey,
     openaiBaseUrl,
     openaiProviderConfig,
-    oauthManager,
-    tokenStore,
-    config,
-    authOnlyEnabled,
-    addItem,
-    providerContributions,
-  );
-
-  if (activateConfiguredProvider) {
-    activateExplicitProvider(manager, config, context, userSettings);
-  }
-  attachAddItemToOAuthProviders(oauthManager, addItem);
-
-  const openAIContext: OpenAIRegistrationContext = {
-    apiKey: openaiApiKey ?? undefined,
-    baseUrl: openaiBaseUrl ?? undefined,
-    providerConfig: openaiProviderConfig,
-    oauthManager,
-    config,
-    authOnlyEnabled,
-    providerContributions,
+    readSessionAuthPolicy: () => ({
+      profileName: null,
+      baseUrl: undefined,
+      bucketPrompt: undefined,
+      bucketDelay: undefined,
+      interactiveTimeoutMs: undefined,
+      noBrowser: readSetting('auth.noBrowser') === true,
+      authOnly: readSetting('authOnly') === true,
+    }),
   };
-  openAIContexts.set(manager, openAIContext);
-
-  return { manager, oauthManager };
+  target.registerProviders(registration);
+  if (activateConfiguredProvider)
+    target.activateConfigured(config, settings, user);
+  target.attachMessages(addItem);
+  target.bindAliasRefresh(registration);
 }
 
-/**
- * @plan PLAN-20260309-MESSAGEBUS-DI-REMEDIATION.P08
- * @requirement REQ-D01-003.3
- * @requirement REQ-D01-004.3
- * @requirement REQ-D01-001.4
- * @pseudocode lines 92-102
- */
-export function registerProviderManagerSingleton(
+function registerAliasRefresher(
   manager: ProviderManager,
+  apiKey: string | undefined,
+  baseUrl: string | undefined,
+  providerConfig: IProviderConfig,
   oauthManager: OAuthManager,
+  config: Config | undefined,
+  authOnlyEnabled: boolean,
+  providerContributions: ProviderContributionRegistry | undefined,
+  readSessionAuthPolicy: () => SessionAuthPolicy,
 ): void {
-  singletonManager = manager;
-  singletonOAuthManager = oauthManager;
-}
-
-export function getProviderManager(
-  config?: Config,
-  allowBrowserEnvironment = false,
-  oauthSettings?: IOAuthSettingsProvider,
-  addItem?: OAuthUICallback,
-): ProviderManager {
-  void config;
-  void allowBrowserEnvironment;
-  void oauthSettings;
-  if (singletonManager && addItem && singletonOAuthManager) {
-    attachAddItemToOAuthProviders(singletonOAuthManager, addItem);
-  }
-
-  if (!singletonManager) {
-    throw new Error(
-      'ProviderManager singleton has not been registered. Initialize provider infrastructure at the composition root before requesting it.',
+  manager.registerAliasRefresher(() => {
+    registerAliasProviders(
+      manager,
+      loadProviderAliasEntries(),
+      apiKey,
+      baseUrl,
+      providerConfig,
+      oauthManager,
+      config,
+      authOnlyEnabled,
+      { providerContributions, readSessionAuthPolicy },
     );
+  });
+}
+
+export function refreshAliasProviders(manager: RuntimeProviderManager): void {
+  if (!(manager instanceof ProviderManager)) {
+    throw new Error('Alias refresh requires a ProviderManager owner.');
   }
 
-  return singletonManager;
+  manager.refreshAliases();
 }
-
-export function resetProviderManager(): void {
-  singletonManager = null;
-  singletonOAuthManager = null;
-  openAIContexts = new WeakMap();
-}
-
-export function getOAuthManager(): OAuthManager | null {
-  return singletonOAuthManager;
-}
-
-export function refreshAliasProviders(): void {
-  if (!singletonManager) {
-    return;
-  }
-
-  const context = openAIContexts.get(singletonManager);
-  if (!context) {
-    return;
-  }
-
-  const aliasEntries = loadProviderAliasEntries();
-  registerAliasProviders(
-    singletonManager,
-    aliasEntries,
-    context.apiKey,
-    context.baseUrl,
-    context.providerConfig,
-    context.oauthManager,
-    context.config,
-    context.authOnlyEnabled,
-    { providerContributions: context.providerContributions },
-  );
-}
-
-export { getProviderManager as providerManager };

@@ -57,8 +57,14 @@ export interface ISecureStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   delete(key: string): Promise<boolean>;
-  list(): Promise<string[]>;
+  list(options?: { readonly strict?: boolean }): Promise<string[]>;
   has(key: string): Promise<boolean>;
+  /**
+   * Rejects with a LOCKED store error when the OS keychain is locked to this
+   * session, so an absent credential is not mistaken for "never logged in"
+   * (issue #4162). Resolves when the keychain is reachable or not in use.
+   */
+  assertKeychainReachable?(): Promise<void>;
 }
 
 /**
@@ -77,5 +83,33 @@ export function isRuntimeReplacedStoreError(
     error !== null &&
     'code' in error &&
     error.code === 'RUNTIME_REPLACED'
+  );
+}
+
+const CREDENTIAL_STORE_OUTAGE_CODES: ReadonlySet<string> = new Set([
+  'UNAVAILABLE',
+  'LOCKED',
+  'DENIED',
+  'TIMEOUT',
+  'RUNTIME_REPLACED',
+]);
+
+/**
+ * Structural guard for a credential-store infrastructure failure: the secure
+ * store reported that it could not be used (locked, denied, timed out,
+ * unavailable, or its runtime was replaced). Like `isRuntimeReplacedStoreError`
+ * it is duck-typed on `code`, so it survives duplicated package copies.
+ *
+ * A missing or corrupt credential is deliberately NOT an outage: those mean
+ * there is nothing usable to read and login is the correct remediation.
+ * Errors without a recognized structural code are never classified here.
+ */
+export function isCredentialStoreOutageError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+  return (
+    typeof error.code === 'string' &&
+    CREDENTIAL_STORE_OUTAGE_CODES.has(error.code)
   );
 }

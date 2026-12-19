@@ -1,3 +1,4 @@
+import type { ProviderInvocationData } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,6 +6,7 @@
  * @plan PLAN-20250909-TOKTRACK.P08
  */
 
+import type { ProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import {
   type IProvider,
   type IModel,
@@ -18,7 +20,7 @@ import { ProviderPerformanceTracker } from './logging/ProviderPerformanceTracker
 import type { ProviderPerformanceMetrics } from './types.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
 import type { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { RuntimeKind } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import {
   ConfigBasedRedactor,
   type ConversationDataRedactor,
@@ -73,16 +75,18 @@ export type { ConversationDataRedactor };
  * In stateless hardening mode (P08), this wrapper:
  * - Drops constructor-captured config/settings
  * - Relies on per-call runtime metadata
- * - Implements runtime context push/pop (via runtimeContextResolver)
+ * - Captures immutable admission data per invocation
  * - Guards against missing runtime with MissingProviderRuntimeError
  */
 export class LoggingProviderWrapper implements IProvider {
+  private readonly readRequestDiagnostics?: () => ProviderRequestDiagnostics;
   private conversationId: string;
   private turnNumber: number = 0;
   private redactor: ConversationDataRedactor | null = null;
   private readonly injectedRedactor: ConversationDataRedactor | null = null;
   private performanceTracker: ProviderPerformanceTracker;
-  private runtimeContextResolver?: () => ProviderRuntimeContext;
+  private readInvocationData?: (providerName: string) => ProviderInvocationData;
+  private readRuntimeKind?: () => RuntimeKind | undefined;
   private statelessRuntimeMetadata: Record<string, unknown> | null = null;
   private debug: DebugLogger;
   private optionsNormalizer:
@@ -101,7 +105,9 @@ export class LoggingProviderWrapper implements IProvider {
     private readonly wrapped: IProvider,
     configOrRedactor?: Config | ConversationDataRedactor | null,
     injectedRedactor?: ConversationDataRedactor,
+    readDiagnostics?: () => ProviderRequestDiagnostics,
   ) {
+    this.readRequestDiagnostics = readDiagnostics;
     this.conversationId = this.generateConversationId();
 
     // Constructor accepts either an explicit redactor or a config-derived redactor.
@@ -114,6 +120,7 @@ export class LoggingProviderWrapper implements IProvider {
       'getConversationLoggingEnabled' in configOrRedactor
     ) {
       const config = configOrRedactor;
+      this.readRequestDiagnostics = readDiagnostics;
       this.redactor = new ConfigBasedRedactor(config.getRedactionConfig());
     }
 
@@ -149,10 +156,16 @@ export class LoggingProviderWrapper implements IProvider {
    * @plan:PLAN-20251023-STATELESS-HARDENING.P05
    * @requirement:REQ-SP4-001
    * @pseudocode provider-runtime-handling.md lines 10-15
-   * Registers a resolver so runtime context is injected per invocation.
+   * Registers a reader for immutable invocation data.
    */
-  setRuntimeContextResolver(resolver: () => ProviderRuntimeContext): void {
-    this.runtimeContextResolver = resolver;
+  setInvocationDataReader(
+    reader: (providerName: string) => ProviderInvocationData,
+  ): void {
+    this.readInvocationData = reader;
+  }
+
+  setRuntimeKindReader(reader: () => RuntimeKind | undefined): void {
+    this.readRuntimeKind = reader;
   }
 
   /**
@@ -174,6 +187,10 @@ export class LoggingProviderWrapper implements IProvider {
    * @requirement REQ-SP3-003
    * Access to the wrapped provider for unwrapping if needed.
    */
+  get transportAttemptOwnership(): IProvider['transportAttemptOwnership'] {
+    return this.wrapped.transportAttemptOwnership;
+  }
+
   get wrappedProvider(): IProvider {
     return this.wrapped;
   }
@@ -301,7 +318,7 @@ export class LoggingProviderWrapper implements IProvider {
     }
     this.debug.log(() => `Wrapped provider call completed, processing stream`);
 
-    if (!activeConfig.getConversationLoggingEnabled()) {
+    if (!activeConfig.conversationLoggingEnabled) {
       yield* this.processStreamWithRecorder(
         activeConfig,
         stream,
@@ -334,7 +351,8 @@ export class LoggingProviderWrapper implements IProvider {
     maybeTools: ProviderToolset | undefined,
   ): GenerateChatOptions {
     return normalizeChatCompletionOptions(contentOrOptions, maybeTools, {
-      runtimeContextResolver: this.runtimeContextResolver,
+      readInvocationData: this.readInvocationData,
+      readRuntimeKind: this.readRuntimeKind,
       statelessRuntimeMetadata: this.statelessRuntimeMetadata,
       optionsNormalizer: this.optionsNormalizer,
       providerName: this.wrapped.name,
@@ -349,14 +367,18 @@ export class LoggingProviderWrapper implements IProvider {
   /** Resolve config and validate it has required prototype methods. */
   private resolveAndValidateConfig(
     normalizedOptions: GenerateChatOptions,
-  ): Config {
-    return resolveAndValidateConfig(normalizedOptions, this.debug);
+  ): ProviderRequestDiagnostics {
+    return resolveAndValidateConfig(
+      normalizedOptions.requestDiagnostics ?? this.readRequestDiagnostics?.(),
+      normalizedOptions.invocation?.runtimeId,
+      this.debug,
+    );
   }
 
   /** Set up per-call redactor and check conversation logging flag. */
   private setupRedactorAndLogging(
     normalizedOptions: GenerateChatOptions,
-    activeConfig: Config,
+    activeConfig: ProviderRequestDiagnostics,
   ): void {
     this.redactor = setupRedactor(normalizedOptions, activeConfig, {
       providerName: this.wrapped.name,
@@ -370,13 +392,15 @@ export class LoggingProviderWrapper implements IProvider {
   }
 
   /** Check whether conversation logging is enabled, re-throwing on failure. */
-  private checkConversationLoggingEnabled(activeConfig: Config): boolean {
+  private checkConversationLoggingEnabled(
+    activeConfig: ProviderRequestDiagnostics,
+  ): boolean {
     return checkConversationLoggingEnabled(activeConfig, this.debug);
   }
 
   /** Log the request if conversation logging is enabled. */
   private async logRequestIfEnabled(
-    activeConfig: Config,
+    activeConfig: ProviderRequestDiagnostics,
     normalizedOptions: GenerateChatOptions,
     promptId: string,
   ): Promise<void> {
@@ -399,7 +423,7 @@ export class LoggingProviderWrapper implements IProvider {
 
   /** Log API request telemetry event. */
   private logApiRequestTelemetry(
-    activeConfig: Config,
+    activeConfig: ProviderRequestDiagnostics,
     normalizedOptions: GenerateChatOptions,
     promptId: string,
   ): void {
@@ -414,7 +438,7 @@ export class LoggingProviderWrapper implements IProvider {
 
   /** Write a conversation response log entry to telemetry and disk (fail-open). */
   private async writeResponseLog(
-    config: Config,
+    config: ProviderRequestDiagnostics,
     content: string,
     promptId: string,
     duration: number,
@@ -441,7 +465,7 @@ export class LoggingProviderWrapper implements IProvider {
   }
 
   private async *processStreamWithRecorder(
-    config: Config | undefined,
+    config: ProviderRequestDiagnostics | undefined,
     stream: AsyncIterableIterator<IContent>,
     modelName: string,
     promptId: string,
@@ -462,7 +486,7 @@ export class LoggingProviderWrapper implements IProvider {
   }
 
   private async *logResponseStreamWithRecorder(
-    config: Config,
+    config: ProviderRequestDiagnostics,
     stream: AsyncIterableIterator<IContent>,
     promptId: string,
     modelName: string,

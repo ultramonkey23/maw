@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { CompressionContext } from '@vybestack/llxprt-code-core/core/compression/types.js';
+import type { CompressionHandlerRuntime } from '../core/chatSessionPorts.js';
+import type {
+  CompressionContext,
+  CompressionStrategyRuntime,
+} from '@vybestack/llxprt-code-core/core/compression/types.js';
 import type { CompressionProviderResult } from '@vybestack/llxprt-code-core/core/compression/types.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 import { PromptResolver } from '@vybestack/llxprt-code-core/prompt-config/prompt-resolver.js';
 import { Storage } from '@vybestack/llxprt-code-settings/storage/Storage.js';
 import path from 'node:path';
@@ -27,7 +32,8 @@ import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
  */
 export async function buildCompressionContext(
   promptId: string,
-  runtimeContext: AgentRuntimeContext,
+  runtimeContext: CompressionHandlerRuntime,
+  config: Config | undefined,
   historyService: HistoryService,
   providerResolver: (
     profileName?: string,
@@ -35,29 +41,27 @@ export async function buildCompressionContext(
   activeTodosProvider: (() => Promise<string | undefined>) | undefined,
   transcriptPathProvider: (() => string | undefined) | undefined,
   logger: DebugLogger,
-  options?: { targetTokenCount?: number },
+  options?: {
+    targetTokenCount?: number;
+    modelParameters?: AdmittedModelParameters;
+  },
 ): Promise<CompressionContext> {
+  const modelParameters = runtimeContext.ephemerals.compressionProfile()
+    ? undefined
+    : options?.modelParameters;
   const promptResolver = new PromptResolver();
   const promptBaseDir = path.join(Storage.getGlobalConfigDir(), 'prompts');
 
-  let activeTodos: string | undefined;
-  if (activeTodosProvider) {
-    try {
-      activeTodos = await activeTodosProvider();
-    } catch (error) {
-      logger.debug('Failed to fetch active todos for compression', error);
-    }
-  }
+  const activeTodos = await resolveActiveTodos(activeTodosProvider, logger);
 
   // Resolved on every build so a recording service that is enabled, disabled,
   // or swapped mid-session (resume) is reflected at the next compression.
   const transcriptPath = transcriptPathProvider?.();
 
-  const config = runtimeContext.providerRuntime.config;
-
   return {
     history: historyService.getCurated(),
-    runtimeContext,
+    ...(modelParameters ? { modelParameters } : {}),
+    runtimeContext: strategyRuntime(runtimeContext),
     runtimeState: runtimeContext.state,
     estimateTokens: (contents) =>
       historyService.estimateTokensForContents(contents as IContent[]),
@@ -66,12 +70,35 @@ export async function buildCompressionContext(
       ? { targetTokenCount: options.targetTokenCount }
       : {}),
     logger,
-    resolveProvider: providerResolver,
+    resolveProvider: (profileName) => {
+      const route = modelParameters?.route;
+      if (route && !profileName) {
+        return Promise.resolve({
+          provider: route.provider,
+          runtime: runtimeContext.providerRuntime,
+          config,
+          invocation: runtimeContext.prepareProviderInvocation(
+            route.provider.name,
+            modelParameters,
+          ),
+          ...(route.provider.name === 'load-balancer'
+            ? {}
+            : {
+                resolved: {
+                  model: route.model,
+                  ...(route.baseURL ? { baseURL: route.baseURL } : {}),
+                },
+              }),
+        });
+      }
+      return providerResolver(profileName);
+    },
     promptResolver,
     promptBaseDir,
     promptContext: {
-      provider: runtimeContext.state.provider,
-      model: runtimeContext.state.model,
+      provider:
+        modelParameters?.route?.provider.name ?? runtimeContext.state.provider,
+      model: modelParameters?.route?.model ?? runtimeContext.state.model,
     },
     promptId,
     ...(activeTodos ? { activeTodos } : {}),
@@ -81,4 +108,33 @@ export async function buildCompressionContext(
     ...(config ? { config } : {}),
     cacheAnchorSeq: historyService.getCacheAnchorSeq(),
   };
+}
+
+/**
+ * Project the handler runtime onto the members a strategy resolves for its
+ * own split: the compression ephemerals and the provider runtime snapshot.
+ */
+function strategyRuntime(
+  runtimeContext: CompressionHandlerRuntime,
+): CompressionStrategyRuntime {
+  return {
+    ephemerals: runtimeContext.ephemerals,
+    providerRuntime: runtimeContext.providerRuntime,
+  };
+}
+
+async function resolveActiveTodos(
+  activeTodosProvider: (() => Promise<string | undefined>) | undefined,
+  logger: DebugLogger,
+): Promise<string | undefined> {
+  let activeTodos: string | undefined;
+  if (activeTodosProvider) {
+    try {
+      activeTodos = await activeTodosProvider();
+    } catch (error) {
+      logger.debug('Failed to fetch active todos for compression', error);
+    }
+  }
+
+  return activeTodos;
 }

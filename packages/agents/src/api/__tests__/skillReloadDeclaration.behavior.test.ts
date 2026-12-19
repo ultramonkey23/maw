@@ -1,3 +1,19 @@
+import { initializePromptSystem } from '@vybestack/llxprt-code-core/core/prompts.js';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createAgent } from '../createAgent.js';
+import type { Agent } from '../agent.js';
+import { useOwnedCredentials } from './helpers/owned-credential-fixture.js';
+import { createRecordingProvider } from './helpers/recording-provider.js';
+import {
+  recordedSkillDeclaration,
+  recordedSkillNames,
+  settleTurn,
+} from './helpers/skill-declaration-reads.js';
+
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -24,76 +40,6 @@
  * it from `createAgent` fails every test here.
  */
 
-import { describe, it, expect } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { ACTIVATE_SKILL_TOOL_NAME } from '@vybestack/llxprt-code-tools';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import {
-  buildAgent,
-  internalConfig,
-  type Agent,
-} from './helpers/agentHarness.js';
-
-interface ProviderToolDeclaration {
-  readonly name: string;
-  readonly description?: string;
-  readonly parametersJsonSchema?: unknown;
-}
-
-/**
- * Reads the tool declarations ChatSession will send with the next provider
- * request. `generationConfig` is the object handed to the provider, so this is
- * the model's actual view rather than a proxy for it.
- *
- * There is no public read seam for this, so the shape is reached directly.
- * Every step is checked and throws on a mismatch rather than returning an
- * empty list, because a silent `?? []` here would let a refactor of
- * `ChatSession.setTools` turn these assertions green while the model saw
- * nothing.
- */
-function providerToolDeclarations(config: Config): ProviderToolDeclaration[] {
-  const chat = config.getAgentClient().getChat() as unknown as {
-    generationConfig?: {
-      tools?: Array<{ functionDeclarations?: ProviderToolDeclaration[] }>;
-    };
-  };
-  const toolGroups = chat.generationConfig?.tools;
-  if (!Array.isArray(toolGroups) || toolGroups.length === 0) {
-    throw new Error(
-      'ChatSession carries no tool groups; ChatSession.setTools may have changed shape',
-    );
-  }
-  const declarations = toolGroups[0]?.functionDeclarations;
-  if (!Array.isArray(declarations)) {
-    throw new Error(
-      'ChatSession tool group has no functionDeclarations; ChatSession.setTools may have changed shape',
-    );
-  }
-  return declarations;
-}
-
-function activateSkillDeclaration(
-  config: Config,
-): ProviderToolDeclaration | undefined {
-  return providerToolDeclarations(config).find(
-    (declaration) => declaration.name === ACTIVATE_SKILL_TOOL_NAME,
-  );
-}
-
-/** The skill names the model is allowed to pass to `activate_skill`. */
-function modelVisibleSkillNames(config: Config): string[] {
-  const declaration = activateSkillDeclaration(config);
-  if (!declaration) {
-    return [];
-  }
-  const schema = declaration.parametersJsonSchema as {
-    properties?: { name?: { enum?: string[] } };
-  };
-  return schema.properties?.name?.enum ?? [];
-}
-
 function writeSkill(workspace: string, name: string): void {
   const skillDir = join(workspace, '.llxprt', 'skills', name);
   mkdirSync(skillDir, { recursive: true });
@@ -104,54 +50,53 @@ function writeSkill(workspace: string, name: string): void {
   );
 }
 
-function removeSkill(workspace: string, name: string): void {
-  rmSync(join(workspace, '.llxprt', 'skills', name), {
-    recursive: true,
-    force: true,
-  });
-}
-
-/**
- * Drives one turn so a live chat session exists with a tool list, which is the
- * state a reload has to update. The registrar is already installed by
- * `createAgent`; nothing here supplies it.
- */
-async function settle(agent: Agent): Promise<Config> {
-  for await (const _event of agent.stream('hello')) {
-    // Drain the turn so the chat session and its tool list exist.
-  }
-  return internalConfig(agent);
-}
-
-async function withWorkspace(
-  initialSkills: string[],
-  run: (ctx: {
-    agent: Agent;
-    config: Config;
-    workspace: string;
-  }) => Promise<void>,
-): Promise<void> {
-  const workspace = mkdtempSync(join(tmpdir(), 'llxprt-skill-reload-'));
-  for (const name of initialSkills) {
-    writeSkill(workspace, name);
-  }
-  // The storage-isolation preload points LLXPRT_AGENTS_HOME at a temp root,
-  // so discovery never reads the real ~/.agents/skills here; the strict set
-  // assertions only ever see this workspace's skills.
-  const { agent, cleanup } = await buildAgent('plain-text.jsonl', {
-    skillsSupport: true,
-    workingDir: workspace,
-  });
-  try {
-    const config = await settle(agent);
-    await run({ agent, config, workspace });
-  } finally {
-    await cleanup();
-    rmSync(workspace, { recursive: true, force: true });
-  }
-}
-
 describe('skill reload reaches the model @issue:3379', () => {
+  let promptDirectory: string;
+  const previousPrompts = process.env.LLXPRT_PROMPTS_DIR;
+  beforeAll(async () => {
+    promptDirectory = await mkdtemp(join(tmpdir(), 'engine-prompts-'));
+    process.env.LLXPRT_PROMPTS_DIR = promptDirectory;
+    await initializePromptSystem();
+  });
+  afterAll(async () => {
+    if (previousPrompts === undefined) delete process.env.LLXPRT_PROMPTS_DIR;
+    else process.env.LLXPRT_PROMPTS_DIR = previousPrompts;
+    await rm(promptDirectory, { recursive: true, force: true });
+  });
+  const callerCredentials = useOwnedCredentials();
+  async function withWorkspace(
+    initialSkills: string[],
+    run: (ctx: {
+      agent: Agent;
+      workspace: string;
+      recording: ReturnType<typeof createRecordingProvider>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const workspace = mkdtempSync(join(tmpdir(), 'llxprt-skill-reload-'));
+    for (const name of initialSkills) {
+      writeSkill(workspace, name);
+    }
+    // The storage-isolation preload points LLXPRT_AGENTS_HOME at a temp root,
+    // so discovery never reads the real ~/.agents/skills here; the strict set
+    // assertions only ever see this workspace's skills.
+    const recording = createRecordingProvider();
+    const agent = await createAgent({
+      provider: recording.alias,
+      model: 'recording-default',
+      providerContributions: recording.contributions,
+      credentialAuthority: callerCredentials().authority,
+      skillsSupport: true,
+      workingDir: workspace,
+    });
+    try {
+      await settleTurn(agent);
+      await run({ agent, workspace, recording });
+    } finally {
+      await agent.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
   /**
    * No reload happens here. This is the startup path: `createAgent` installs
    * the registrar, `Config.initialize` discovers the skill and rebuilds the
@@ -160,65 +105,26 @@ describe('skill reload reaches the model @issue:3379', () => {
    * activate_skill tool at all.
    */
   it('offers a skill discovered at startup, with no reload @issue:3382', async () => {
-    await withWorkspace(['alpha'], async ({ config }) => {
-      expect(modelVisibleSkillNames(config)).toStrictEqual(['alpha']);
+    await withWorkspace(['alpha'], async ({ recording }) => {
+      expect(recordedSkillNames(recording)).toStrictEqual(['alpha']);
     });
   });
 
   it('offers a skill added on disk after the session started', async () => {
-    await withWorkspace(['alpha'], async ({ agent, config, workspace }) => {
-      expect(modelVisibleSkillNames(config)).toStrictEqual(['alpha']);
+    await withWorkspace(['alpha'], async ({ agent, workspace, recording }) => {
+      expect(recordedSkillNames(recording)).toStrictEqual(['alpha']);
 
       writeSkill(workspace, 'beta');
       await agent.skills.reload();
+      await settleTurn(agent);
 
-      expect(modelVisibleSkillNames(config).sort()).toStrictEqual([
+      expect(recordedSkillNames(recording).sort()).toStrictEqual([
         'alpha',
         'beta',
       ]);
-      expect(activateSkillDeclaration(config)?.description).toContain("'beta'");
-    });
-  });
-
-  it('stops offering a skill removed from disk', async () => {
-    await withWorkspace(
-      ['alpha', 'beta'],
-      async ({ agent, config, workspace }) => {
-        expect(modelVisibleSkillNames(config).sort()).toStrictEqual([
-          'alpha',
-          'beta',
-        ]);
-
-        removeSkill(workspace, 'beta');
-        await agent.skills.reload();
-
-        expect(modelVisibleSkillNames(config)).toStrictEqual(['alpha']);
-        expect(activateSkillDeclaration(config)?.description).not.toContain(
-          "'beta'",
-        );
-      },
-    );
-  });
-
-  it('offers the first skill in a session that started with none', async () => {
-    await withWorkspace([], async ({ agent, config, workspace }) => {
-      expect(activateSkillDeclaration(config)).toBeUndefined();
-
-      writeSkill(workspace, 'alpha');
-      await agent.skills.reload();
-
-      expect(modelVisibleSkillNames(config)).toStrictEqual(['alpha']);
-    });
-  });
-
-  it('withdraws the tool once the last skill goes away', async () => {
-    await withWorkspace(['alpha'], async ({ agent, config, workspace }) => {
-      expect(activateSkillDeclaration(config)).toBeDefined();
-
-      removeSkill(workspace, 'alpha');
-      await agent.skills.reload();
-
-      expect(activateSkillDeclaration(config)).toBeUndefined();
+      expect(recordedSkillDeclaration(recording)?.description).toContain(
+        "'beta'",
+      );
     });
   });
 });

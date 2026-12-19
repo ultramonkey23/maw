@@ -4,17 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
   open,
   readFile,
+  realpath,
   rename,
   unlink,
   utimes,
 } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { startMediaQueueWaitWarning } from './local-media-store-queue-diagnostics.js';
 import {
   isMediaReferenceBlock,
   type MediaReferenceBlock,
@@ -57,6 +60,15 @@ const DEFAULT_RESERVATION_LEASE_MS = 30_000;
 const DEFAULT_QUOTA_SCAN_MAX_ENTRIES = 10_000;
 const LOCK_RETRY_MS = 10;
 
+interface StoreQueueTurn {
+  readonly root: string;
+  active: boolean;
+}
+
+const storeQueueContext = new AsyncLocalStorage<readonly StoreQueueTurn[]>();
+const storeQueueTails = new Map<string, Promise<void>>();
+let storeQueueRegistration = Promise.resolve();
+
 function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
@@ -73,6 +85,8 @@ export class LocalMediaStorePersistence extends LocalMediaStoreReservations {
   private readonly staleLockMs: number;
   protected override readonly reservationLeaseMs: number;
   private readonly quotaScanMaxEntries: number;
+  private readonly operations = new Set<Promise<unknown>>();
+  private closing: Promise<void> | undefined;
 
   constructor(options: LocalMediaStoreOptions) {
     super();
@@ -99,7 +113,99 @@ export class LocalMediaStorePersistence extends LocalMediaStoreReservations {
     this.quotaScanMaxEntries = quotaScanMaxEntries;
   }
 
+  override close(): Promise<void> {
+    this.closing ??= this.joinAndClose();
+    return this.closing;
+  }
+
+  private async joinAndClose(): Promise<void> {
+    await Promise.allSettled([...this.operations]);
+    await super.close();
+  }
+
   async runExclusive<T>(
+    operation: string,
+    contentId: string | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    this.assertAccepting(operation, contentId);
+    return this.trackOperation(
+      this.enqueueExclusive(operation, contentId, work),
+    );
+  }
+
+  private assertAccepting(operation: string, contentId?: string): void {
+    if (this.closing !== undefined) {
+      throw new MediaStoreError(
+        operation,
+        contentId,
+        new Error('Local media store is closed'),
+      );
+    }
+    this.assertOpen(operation, contentId);
+  }
+
+  // close() joins everything registered here, so in-flight work finishes first.
+  private trackOperation<T>(pending: Promise<T>): Promise<T> {
+    this.operations.add(pending);
+    return pending.finally(() => this.operations.delete(pending));
+  }
+
+  private enqueueExclusive<T>(
+    operation: string,
+    contentId: string | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const registered = storeQueueRegistration.then(async () => {
+      await this.files.ensureDirectory(
+        this.rootDirectory,
+        contentId,
+        'initialize directories',
+      );
+      const root = await realpath(this.rootDirectory);
+      const ancestors = storeQueueContext.getStore() ?? [];
+      if (ancestors.some((turn) => turn.active && turn.root === root)) {
+        throw new MediaStoreError(
+          operation,
+          contentId,
+          new Error(
+            'Cannot run reentrant exclusive work on the same media root',
+          ),
+        );
+      }
+      const previous = storeQueueTails.get(root);
+      const stopWaitWarning = previous
+        ? startMediaQueueWaitWarning(root, operation)
+        : undefined;
+      const pending = (previous ?? Promise.resolve()).then(async () => {
+        stopWaitWarning?.();
+        const turn: StoreQueueTurn = { root, active: true };
+        try {
+          return await storeQueueContext.run([...ancestors, turn], () =>
+            this.executeExclusive(operation, contentId, work),
+          );
+        } finally {
+          turn.active = false;
+        }
+      });
+      const settled = pending.then(
+        () => {},
+        () => {},
+      );
+      storeQueueTails.set(root, settled);
+      void settled.then(() => {
+        if (storeQueueTails.get(root) === settled) storeQueueTails.delete(root);
+      });
+      return { pending };
+    });
+    storeQueueRegistration = registered.then(
+      () => {},
+      () => {},
+    );
+    return registered.then(({ pending }) => pending);
+  }
+
+  private async executeExclusive<T>(
     operation: string,
     contentId: string | undefined,
     work: () => Promise<T>,
@@ -131,8 +237,19 @@ export class LocalMediaStorePersistence extends LocalMediaStoreReservations {
     return outcome.value;
   }
 
+  /**
+   * Reads and verifies an object without taking the store lock, the queue or
+   * the instance-lease check. Objects are immutable and content-addressed, and
+   * every read re-verifies type, length and digest, so a concurrent unlink
+   * yields either the complete bytes or a typed missing-object error. A read
+   * may observe an object published by a transaction that later rolls back, so
+   * success proves the bytes, not that the object is committed or reserved; use
+   * `reserveAndReadVerified` when the object must stay available. The read is
+   * still registered so `close()` joins it.
+   */
   async readObjectVerified(reference: MediaStoredObject): Promise<Uint8Array> {
-    return this.runExclusive('read verified', reference.contentId, () =>
+    this.assertAccepting('read verified', reference.contentId);
+    return this.trackOperation(
       this.readObjectVerifiedUnlocked(reference, 'read verified'),
     );
   }
@@ -232,14 +349,19 @@ export class LocalMediaStorePersistence extends LocalMediaStoreReservations {
 
   async rollbackStagedObjects(
     published: readonly PublishedMediaObjectPath[],
+    readProtected?: () => Promise<ReadonlySet<string>>,
   ): Promise<void> {
     await this.runExclusive(
       'rollback staged object batch',
       undefined,
       async () => {
+        const protectedIds = (await readProtected?.()) ?? new Set<string>();
         const removable: string[] = [];
         for (const entry of published) {
-          if (!(await this.hasReservationsUnlocked(entry.contentId))) {
+          if (
+            !protectedIds.has(entry.contentId) &&
+            !(await this.hasReservationsUnlocked(entry.contentId))
+          ) {
             removable.push(entry.path);
           }
         }
@@ -634,7 +756,7 @@ export class LocalMediaStorePersistence extends LocalMediaStoreReservations {
     throw error;
   }
 
-  private async reserveUnlocked(
+  async reserveUnlocked(
     reference: MediaReferenceBlock,
     ownerId: string,
   ): Promise<Uint8Array> {

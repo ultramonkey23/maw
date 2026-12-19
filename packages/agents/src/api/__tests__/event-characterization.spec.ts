@@ -31,6 +31,7 @@ import {
   streamNotice,
   streamCompressed,
   streamRetry,
+  streamAttemptBoundary,
   streamInvalid,
   streamIdleTimeout,
   streamError,
@@ -64,6 +65,7 @@ import {
   isCompressionEvent,
   isContextWarningEvent,
   isRetryEvent,
+  isAttemptBoundaryEvent,
   isCitationEvent,
   isLoopDetectedEvent,
   isIdleTimeoutEvent,
@@ -185,6 +187,21 @@ describe('Event characterization — adapter-characterization @plan:PLAN-2026061
     expect(events.filter(isRetryEvent)).toHaveLength(1);
   });
 
+  it('AttemptBoundary → attempt-boundary [adapter-characterization] @issue:3840', async () => {
+    const events = await runAdapterStatic([
+      wrapStream(streamContent('attempt1')),
+      wrapStream(streamAttemptBoundary()),
+      wrapStream(streamContent('attempt2')),
+    ]);
+    expect(events.map((e) => e.type)).toStrictEqual([
+      'text',
+      'attempt-boundary',
+      'text',
+      'done',
+    ]);
+    expect(events.filter(isAttemptBoundaryEvent)).toHaveLength(1);
+  });
+
   it('InvalidStream → invalid-stream [adapter-characterization] @plan:PLAN-20260617-COREAPI.P10 @requirement:REQ-003', async () => {
     const events = await runAdapterStatic([wrapStream(streamInvalid())]);
     expect(events.filter(isInvalidStreamEvent)).toHaveLength(1);
@@ -238,6 +255,25 @@ describe('Event characterization — adapter-characterization @plan:PLAN-2026061
     expect(done[0].reason).toBe('refusal');
     expect(done[0].finished?.stopReason).toBe('refusal');
     expect(done[0].finished?.reason).toBe('stop');
+  });
+
+  it('Finished with canonical reason refusal and no stopReason → done{refusal} @issue:4036', async () => {
+    const events = await runAdapterStatic([
+      wrapStream(streamFinished('refusal')),
+    ]);
+    const done = doneEvents(events);
+    expect(done).toHaveLength(1);
+    expect(done[0].reason).toBe('refusal');
+    expect(done[0].finished?.reason).toBe('refusal');
+  });
+
+  it('Finished with canonical reason refusal and a different raw stopReason → done{refusal} @issue:4036', async () => {
+    const events = await runAdapterStatic([
+      wrapStream(streamFinished('refusal', 'content_policy')),
+    ]);
+    const done = doneEvents(events);
+    expect(done).toHaveLength(1);
+    expect(done[0].reason).toBe('refusal');
   });
 
   it('Finished with a non-refusal stopReason → done{stop} @issue:2329', async () => {
@@ -554,6 +590,7 @@ describe('Event characterization — invariant/decision-table @plan:PLAN-2026061
     'compression',
     'context-warning',
     'retry',
+    'attempt-boundary',
     'citation',
     'loop-detected',
     'idle-timeout',

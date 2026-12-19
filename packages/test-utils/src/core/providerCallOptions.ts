@@ -4,20 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  SettingsService,
-  SETTINGS_REGISTRY,
-} from '@vybestack/llxprt-code-settings';
-const PROVIDER_CONFIG_KEYS = new Set(
-  SETTINGS_REGISTRY.filter((entry) => entry.category === 'provider-config').map(
-    (entry) => entry.key,
-  ),
-);
+import { readInvocationPolicyRecord } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 import type {
   RuntimeGenerateChatOptions as GenerateChatOptions,
   RuntimeProviderToolset as ProviderToolset,
 } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
 import {
   createProviderRuntimeContext,
   type ProviderRuntimeContext,
@@ -26,11 +20,15 @@ import {
   createRuntimeInvocationContext,
   type RuntimeInvocationContext,
 } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
-import { createRuntimeConfigStub } from './runtime.js';
 
 const DEFAULT_RUNTIME_SOURCE = 'test-utils#createProviderCallOptions';
 
 let runtimeSequence = 0;
+
+// Resolved at call time so tests that stub globalThis.fetch to capture requests
+// still observe them through the invocation's explicit transport.
+const globalTestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 interface SettingsOverrides {
   global?: Record<string, unknown>;
@@ -53,6 +51,7 @@ export interface ProviderCallOptionsInit {
   runtimeId?: string;
   runtimeMetadata?: Record<string, unknown>;
   invocation?: RuntimeInvocationContext;
+  fetch?: NetworkFetch;
   ephemerals?: Record<string, unknown>;
 }
 
@@ -85,61 +84,22 @@ function buildEphemeralsSnapshot(
 ): Record<string, unknown> {
   // @plan PLAN-20260126-SETTINGS-SEPARATION.P09
   // Filter out provider-config settings from global level (same as ProviderManager)
-  const globalSettings = settings.getAllGlobalSettings();
-  const snapshot: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(globalSettings)) {
-    if (!PROVIDER_CONFIG_KEYS.has(key)) {
-      snapshot[key] = value;
-    }
-  }
+  const global = settings.getAllGlobalSettings();
+  const snapshot: Record<string, unknown> = { ...global };
   if (overrides) {
     Object.assign(snapshot, overrides);
   }
 
   snapshot[providerName] = {
+    ...readInvocationPolicyRecord(global[providerName]),
     ...settings.getProviderSettings(providerName),
   };
 
   return snapshot;
 }
 
-function ensureConfig(
-  providerName: string,
-  settings: SettingsService,
-  explicitConfig?: Config,
-  overrides?: Partial<Record<string, unknown>>,
-): Config {
-  if (explicitConfig) {
-    return explicitConfig;
-  }
-
-  const defaultOverrides: Partial<Record<string, unknown>> = {
-    getProvider: () => providerName,
-    getProviderSettings: () => settings.getProviderSettings(providerName),
-    getEphemeralSettings: () => ({
-      ...settings.getAllGlobalSettings(),
-      ...settings.getProviderSettings(providerName),
-    }),
-    getEphemeralSetting: (key: string) => {
-      const providerSettings = settings.getProviderSettings(providerName);
-      if (key in providerSettings) {
-        return providerSettings[key];
-      }
-      return settings.get(key);
-    },
-    getSettingsService: () => settings,
-  };
-
-  return createRuntimeConfigStub(settings, {
-    ...defaultOverrides,
-    ...(overrides ?? {}),
-  });
-}
-
 function ensureRuntime(
   providerName: string,
-  settings: SettingsService,
-  config: Config,
   init: ProviderCallOptionsInit,
 ): ProviderRuntimeContext {
   const resolvedRuntimeId =
@@ -157,16 +117,13 @@ function ensureRuntime(
   if (init.runtime) {
     return {
       ...init.runtime,
-      settingsService: settings,
-      config: init.runtime.config ?? config,
+
       runtimeId: resolvedRuntimeId,
       metadata: runtimeMetadata,
     };
   }
 
   return createProviderRuntimeContext({
-    settingsService: settings,
-    config,
     runtimeId: resolvedRuntimeId,
     metadata: runtimeMetadata,
   });
@@ -198,8 +155,10 @@ function ensureInvocation(
       : undefined;
 
   return createRuntimeInvocationContext({
-    runtime,
-    settings,
+    runtimeId: runtime.runtimeId,
+    fetch: init.fetch ?? globalTestFetch,
+    runtimeMetadata: runtime.metadata,
+
     providerName,
     metadata,
     ephemeralsSnapshot,
@@ -217,9 +176,6 @@ function ensureInvocation(
 export function createProviderCallOptions(
   init: ProviderCallOptionsInit,
 ): GenerateChatOptions & {
-  settings: SettingsService;
-  config: Config;
-  runtime: ProviderRuntimeContext;
   invocation: RuntimeInvocationContext;
 } {
   if (!init.providerName) {
@@ -231,14 +187,7 @@ export function createProviderCallOptions(
   const settings = init.settings ?? new SettingsService();
   applySettingsOverrides(init.providerName, settings, init.settingsOverrides);
 
-  const config = ensureConfig(
-    init.providerName,
-    settings,
-    init.config,
-    init.configOverrides,
-  );
-
-  const runtime = ensureRuntime(init.providerName, settings, config, init);
+  const runtime = ensureRuntime(init.providerName, init);
 
   const mergedMetadata: Record<string, unknown> = {
     ...(runtime.metadata ?? {}),
@@ -257,11 +206,31 @@ export function createProviderCallOptions(
     contents: init.contents ?? [],
     tools: init.tools,
     metadata: mergedMetadata,
-    settings,
-    config,
-    runtime,
     invocation,
-    resolved: init.resolved,
+    resolved: {
+      model:
+        stringValue(settings.getProviderSettings(init.providerName).model) ??
+        stringValue(settings.get('model')),
+      baseURL:
+        stringValue(
+          settings.getProviderSettings(init.providerName)['base-url'],
+        ) ?? stringValue(settings.get('base-url')),
+      ...(hasInlineAuthentication(settings, init.providerName)
+        ? {
+            authToken: {
+              provide: () =>
+                stringValue(
+                  settings.getProviderSettings(init.providerName)['auth-key'],
+                ) ??
+                stringValue(settings.get('auth-key')) ??
+                stringValue(
+                  settings.getProviderSettings(init.providerName).apiKey,
+                ),
+            },
+          }
+        : {}),
+      ...init.resolved,
+    },
     userMemory: init.userMemory,
     // Issue #3136: providers require a non-empty systemInstruction on real
     // chat completions. Defaulting here lets existing tests that previously
@@ -277,4 +246,18 @@ export function createProviderCallOptions(
         ? init.systemInstruction
         : 'test system prompt',
   };
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function hasInlineAuthentication(
+  settings: SettingsService,
+  providerName: string,
+): boolean {
+  const provider = settings.getProviderSettings(providerName);
+  return [provider['auth-key'], settings.get('auth-key'), provider.apiKey].some(
+    (value) => typeof value === 'string' && value.trim() !== '',
+  );
 }

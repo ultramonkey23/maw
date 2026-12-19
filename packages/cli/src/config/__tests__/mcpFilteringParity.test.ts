@@ -19,6 +19,7 @@
  *   - argv.allowedMcpServerNames (overrides settings-level filtering)
  */
 
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
 import { restoreEnv, setEnv } from '@vybestack/llxprt-code-test-utils';
 import {
   describe,
@@ -32,23 +33,18 @@ import {
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as ServerConfig from '@vybestack/llxprt-code-core';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import type { ProviderManager } from '@vybestack/llxprt-code-providers';
-import { loadCliConfig } from '../config.js';
 import { parseArguments } from '../cliArgParser.js';
 import type { Settings } from '../settings.js';
 import { ExtensionStorage } from '../extension.js';
 import { ExtensionEnablementManager } from '../extensions/extensionEnablement.js';
+import { loadCliConfigWithPreflight } from '../../__tests__/load-cli-config-fixture.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
 const realTrustedFoldersModule = { ...(await import('../trustedFolders.js')) };
-const realProfileBootstrapModule = {
-  ...(await import('../profileBootstrap.js')),
-};
-const realLlxprtCodeSettingsModule = {
-  ...(await import('@vybestack/llxprt-code-settings')),
-};
 const realLlxprtCodeCoreModule = {
   ...(await import('@vybestack/llxprt-code-core')),
 };
@@ -106,32 +102,6 @@ void vi.mock('read-package-up', () => ({
   ),
 }));
 
-void vi.mock('../profileBootstrap.js', () => {
-  const actual = realProfileBootstrapModule;
-  const { SettingsService: RealSettingsService } = realLlxprtCodeSettingsModule;
-  return {
-    ...actual,
-    prepareRuntimeForProfile: vi.fn(async () => ({
-      runtime: {
-        settingsService: new RealSettingsService(),
-        config: null,
-        runtimeId: 'mock-runtime',
-        metadata: {},
-      },
-      runtimeMessageBus: undefined,
-      providerManager: {
-        listProviders: vi.fn(() => []),
-        getActiveProviderName: vi.fn(() => null),
-        setActiveProvider: vi.fn(),
-        getActiveProvider: vi.fn(() => undefined),
-        getAvailableModels: vi.fn(async () => []),
-        getProviderByName: vi.fn(() => undefined),
-      },
-      oauthManager: undefined,
-    })),
-  };
-});
-
 const runtimeSettingsState = {
   context: null as {
     settingsService: SettingsService;
@@ -142,127 +112,6 @@ const runtimeSettingsState = {
   providerManager: null as ProviderManager | null,
   oauthManager: null as unknown,
 };
-
-void vi.mock('@vybestack/llxprt-code-providers/runtime.js', () => {
-  const getProviderManager = () =>
-    runtimeSettingsState.providerManager ??
-    ({
-      listProviders: vi.fn(() => []),
-      getActiveProviderName: vi.fn(() => null),
-      setActiveProvider: vi.fn(),
-      getActiveProvider: vi.fn(() => undefined),
-      getAvailableModels: vi.fn(async () => []),
-      getProviderByName: vi.fn(() => undefined),
-    } as unknown as ProviderManager);
-
-  return {
-    ephemeralSettingHelp: {},
-    parseEphemeralSettingValue: vi.fn((_key: string, rawValue: string) => ({
-      success: true,
-      value: rawValue,
-    })),
-    applyCliSetArguments: vi.fn(() => ({ modelParams: {} })),
-    applyProfileSnapshot: vi.fn(async () => ({
-      providerName: '',
-      modelName: '',
-      warnings: [],
-    })),
-    getCliRuntimeContext: vi.fn(() => runtimeSettingsState.context),
-    setCliRuntimeContext: vi.fn(
-      (
-        svc: SettingsService,
-        cfg?: ServerConfig.Config,
-        opts: { metadata?: Record<string, unknown>; runtimeId?: string } = {},
-      ) => {
-        runtimeSettingsState.context = {
-          settingsService: svc,
-          config: cfg ?? null,
-          runtimeId: opts.runtimeId ?? 'mock-runtime',
-          metadata: opts.metadata ?? {},
-        };
-      },
-    ),
-    switchActiveProvider: vi.fn(async () => ({
-      changed: true,
-      previousProvider: null,
-      nextProvider: 'gemini',
-      infoMessages: [],
-    })),
-    registerCliProviderInfrastructure: vi.fn(
-      (mgr: ProviderManager, oauth: unknown) => {
-        runtimeSettingsState.providerManager = mgr;
-        runtimeSettingsState.oauthManager = oauth ?? null;
-      },
-    ),
-    applyCliArgumentOverrides: vi.fn(async () => {}),
-    getCliRuntimeConfig: vi.fn(
-      () => runtimeSettingsState.context?.config ?? null,
-    ),
-    getCliRuntimeServices: vi.fn(() => ({
-      config: runtimeSettingsState.context?.config ?? null,
-      settingsService:
-        runtimeSettingsState.context?.settingsService ?? new SettingsService(),
-      providerManager: getProviderManager(),
-    })),
-    getCliProviderManager: vi.fn(() => runtimeSettingsState.providerManager),
-    getCliOAuthManager: vi.fn(() => {
-      if (runtimeSettingsState.oauthManager === null) {
-        throw new Error('OAuthManager missing from runtime registration');
-      }
-      return runtimeSettingsState.oauthManager;
-    }),
-    getActiveProviderStatus: vi.fn(() => ({ name: null })),
-    listProviders: vi.fn(() => []),
-    getActiveProviderName: vi.fn(() => null),
-    setActiveModel: vi.fn(async () => ({
-      changed: false,
-      previousModel: null,
-      nextModel: null,
-      infoMessages: [],
-    })),
-    listAvailableModels: vi.fn(async () => []),
-    getActiveModelName: vi.fn(() => null),
-    getActiveProfileName: vi.fn(() => null),
-    getActiveModelParams: vi.fn(() => ({})),
-    getEphemeralSettings: vi.fn(() => ({})),
-    getEphemeralSetting: vi.fn(() => undefined),
-    setEphemeralSetting: vi.fn(),
-    setActiveModelParam: vi.fn(),
-    clearActiveModelParam: vi.fn(),
-    saveProfileSnapshot: vi.fn(async () => undefined),
-    saveLoadBalancerProfile: vi.fn(async () => undefined),
-    loadProfileByName: vi.fn(async () => undefined),
-    deleteProfileByName: vi.fn(async () => undefined),
-    listSavedProfiles: vi.fn(() => []),
-    getProfileByName: vi.fn(() => undefined),
-    setDefaultProfileName: vi.fn(),
-    updateActiveProviderBaseUrl: vi.fn(async () => undefined),
-    updateActiveProviderApiKey: vi.fn(async () => undefined),
-    getRuntimeDiagnosticsSnapshot: vi.fn(() => ({})),
-    getActiveToolFormatState: vi.fn(() => ({})),
-    setActiveToolFormatOverride: vi.fn(),
-    getActiveProviderMetrics: vi.fn(() => undefined),
-    getSessionTokenUsage: vi.fn(() => undefined),
-    assembleCliProviderRuntime: vi.fn(
-      (input: {
-        settingsService: unknown;
-        config: unknown;
-        runtimeId: string;
-        metadata?: Record<string, unknown>;
-      }) => ({
-        runtime: {
-          settingsService: input.settingsService,
-          config: input.config,
-          runtimeId: input.runtimeId,
-          metadata: input.metadata,
-        },
-        runtimeMessageBus: { kind: 'session-bus' },
-        providerManager: getProviderManager(),
-        oauthManager: { id: 'oauth-manager' },
-      }),
-    ),
-  };
-});
 
 void vi.mock('@vybestack/llxprt-code-core', () => {
   const actual = realLlxprtCodeCoreModule;
@@ -313,19 +162,21 @@ function settingsWithMcpServers(servers: McpServerMap): Settings {
 async function loadMcpConfig(
   settings: Settings,
   cliArgs: string[] = [],
+  sessionSettingsOwner?: SessionSettingsOwner,
+  runtimeSettingsService = new SettingsService(),
 ): Promise<ServerConfig.Config> {
   process.argv = ['node', 'script.js', ...cliArgs];
   const argv = await parseArguments(settings);
-  const runtimeSettingsService = new SettingsService();
-  return loadCliConfig(
+  return loadCliConfigWithPreflight({
     settings,
-    [],
-    makeExtMgr(),
-    'test-session',
+    extensions: [],
+    extensionEnablementManager: makeExtMgr(),
+    sessionId: 'test-session',
     argv,
-    undefined,
-    { settingsService: runtimeSettingsService },
-  );
+    settingsService: runtimeSettingsService,
+    settingsOwner: sessionSettingsOwner,
+    authority: new CredentialAuthority(),
+  });
 }
 
 async function getMcpServers(
@@ -343,15 +194,15 @@ async function getBlockedMcpServers(
   process.argv = ['node', 'script.js', ...cliArgs];
   const argv = await parseArguments(settings);
   const runtimeSettingsService = new SettingsService();
-  const config = await loadCliConfig(
+  const config = await loadCliConfigWithPreflight({
     settings,
-    [],
-    makeExtMgr(),
-    'test-session',
+    extensions: [],
+    extensionEnablementManager: makeExtMgr(),
+    sessionId: 'test-session',
     argv,
-    undefined,
-    { settingsService: runtimeSettingsService },
-  );
+    settingsService: runtimeSettingsService,
+    authority: new CredentialAuthority(),
+  });
   return config.getBlockedMcpServers() ?? [];
 }
 
@@ -361,7 +212,7 @@ describe('mcpFilteringParity: MCP server filtering', () => {
   const originalArgv = process.argv;
 
   beforeEach(() => {
-    vi.resetAllMocks();
+    vi.clearAllMocks();
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue(
       path.resolve(path.sep, 'mock', 'home', 'user'),
     );
@@ -549,8 +400,13 @@ describe('mcpFilteringParity: MCP server filtering', () => {
   });
 
   it('reloads persisted MCP servers and reapplies settings filtering', async () => {
+    const settingsService = new SettingsService();
+    const settingsOwner = new SessionSettingsOwner(settingsService);
     const config = await loadMcpConfig(
       settingsWithMcpServers({ stale: { command: 'stale' } }),
+      [],
+      settingsOwner,
+      settingsService,
     );
     reloadSettingsState.current = {
       ...settingsWithMcpServers({
@@ -560,44 +416,70 @@ describe('mcpFilteringParity: MCP server filtering', () => {
       allowMCPServers: ['allowed'],
     };
 
-    await config.reloadMcpServers();
+    const binding = settingsOwner.readMcpSettingsBinding();
+    if (binding === undefined)
+      throw new Error('Missing settings selection binding');
+    const reloaded = await binding.reload();
 
-    expect(Object.keys(config.getMcpServers()!)).toStrictEqual(['allowed']);
-    expect(config.getBlockedMcpServers()).toStrictEqual([
+    expect(Object.keys(reloaded.mcpServers)).toStrictEqual(['allowed']);
+    expect(reloaded.blockedMcpServers).toStrictEqual([
       { name: 'blocked', extensionName: '' },
     ]);
+    expect(config.getMcpServers()).not.toBe(reloaded.mcpServers);
+    await settingsOwner.dispose();
   });
 
   it('retains the startup CLI allow-list when persisted settings reload', async () => {
+    const settingsService = new SettingsService();
+    const settingsOwner = new SessionSettingsOwner(settingsService);
     const config = await loadMcpConfig(
       settingsWithMcpServers({ allowed: { command: 'initial' } }),
       ['--allowed-mcp-server-names', 'allowed'],
+      settingsOwner,
+      settingsService,
     );
     reloadSettingsState.current = settingsWithMcpServers({
       allowed: { command: 'updated' },
       rejected: { command: 'rejected' },
     });
 
-    await config.reloadMcpServers();
+    const binding = settingsOwner.readMcpSettingsBinding();
+    if (binding === undefined)
+      throw new Error('Missing settings selection binding');
+    const reloaded = await binding.reload();
 
-    expect(config.getMcpServers()).toStrictEqual({
+    expect(reloaded.mcpServers).toStrictEqual({
       allowed: { command: 'updated' },
     });
+    expect(config.getMcpServers()).not.toStrictEqual(reloaded.mcpServers);
+    await settingsOwner.dispose();
   });
 
   it('keeps MCP reload disabled when administrative policy disabled it at startup', async () => {
-    const config = await loadMcpConfig({
-      ...settingsWithMcpServers({ initial: { command: 'initial' } }),
-      admin: { mcp: { enabled: false } },
-    });
+    const settingsService = new SettingsService();
+    const settingsOwner = new SessionSettingsOwner(settingsService);
+    const config = await loadMcpConfig(
+      {
+        ...settingsWithMcpServers({ initial: { command: 'initial' } }),
+        admin: { mcp: { enabled: false } },
+      },
+      [],
+      settingsOwner,
+      settingsService,
+    );
     reloadSettingsState.current = settingsWithMcpServers({
       added: { command: 'added' },
     });
 
-    await config.reloadMcpServers();
+    const binding = settingsOwner.readMcpSettingsBinding();
+    if (binding === undefined)
+      throw new Error('Missing settings selection binding');
+    const reloaded = await binding.reload();
 
-    expect(config.getMcpServers()).toStrictEqual({});
-    expect(config.getBlockedMcpServers()).toStrictEqual([]);
+    expect(reloaded.mcpServers).toStrictEqual({});
+    expect(reloaded.blockedMcpServers).toStrictEqual([]);
+    expect(config.getMcpServers()).not.toBe(reloaded.mcpServers);
+    await settingsOwner.dispose();
   });
 
   it('blockedMcpServers includes servers filtered by settings.excludeMCPServers', async () => {

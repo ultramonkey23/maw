@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { describe, it, expect } from 'bun:test';
 import {
   normalizeToolCallArguments,
@@ -30,18 +31,21 @@ import type {
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
 import type OpenAI from 'openai';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const createMockOptions = (
   settingsMap: Record<string, unknown> = {},
 ): NormalizedGenerateChatOptions =>
   ({
-    settings: {
-      get: (key: string) => settingsMap[key],
-    },
-    invocation: {
-      requestId: 'test-request',
-      timestamp: Date.now(),
-    },
+    invocation: createRuntimeInvocationContext({
+      fetch: requestFetch,
+      runtimeId: 'test-request',
+      providerName: 'openai',
+      ephemeralsSnapshot: settingsMap,
+    }),
     resolved: {
       model: 'gpt-4',
       authToken: { token: 'test-token', type: 'api-key' },

@@ -3,6 +3,10 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeHook } from '../../__tests__/workspace-runtime-fixture.js';
+const useFixtureRuntime = installWorkspaceRuntimeHook();
 
 /**
  * Phase 3 TDD Tests - Tab Completion Extension Filtering
@@ -17,14 +21,14 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'bun:test';
 import { renderHook, waitFor } from '../../__tests__/render.js';
 import { useSlashCompletion } from './useSlashCompletion.js';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import type { SlashCommand } from '../commands/types.js';
 import { CommandKind } from '../commands/types.js';
 import type { Config } from '@vybestack/llxprt-code-core';
 import { useTextBuffer } from '../components/shared/text-buffer.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 
 describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
-  let mockCommandContext: CommandContext;
+  let mockCommandContext: CommandOwnerFixture;
   let mockConfig: Config;
   const testDirs: string[] = ['/test/project'];
   const testRootDir = '/test/project';
@@ -44,7 +48,9 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
     vi.clearAllMocks();
     mockCommandContext = createMockCommandContext();
     mockConfig = {
+      getMcpServers: () => undefined,
       getEnablePromptCompletion: () => false,
+      isExtensionEnabled: () => true,
       getUtilityModel: () => undefined,
     } as unknown as Config;
   });
@@ -78,8 +84,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...builtinCommands, ...extensionCommands];
 
       // Mock the extension as enabled
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: (name: string) => name === 'my-ext',
       } as unknown as Config;
 
@@ -88,13 +94,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -134,8 +141,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...builtinCommands, ...extensionCommands];
 
       // Mock the extension as disabled
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: (_name: string) => false,
       } as unknown as Config;
 
@@ -144,13 +151,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -202,13 +210,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
           return {
             textBuffer,
             completion: useSlashCompletion(
+              true,
               textBuffer,
               testDirs,
               testRootDir,
               commands,
               mockCommandContext,
               false,
-              mockConfig,
+              useFixtureRuntime(mockConfig),
             ),
           };
         },
@@ -264,8 +273,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...builtinCommands, ...extensionCommands];
 
       // All extensions disabled
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: () => false,
       } as unknown as Config;
 
@@ -274,13 +283,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -333,13 +343,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
           return {
             textBuffer,
             completion: useSlashCompletion(
+              true,
               textBuffer,
               testDirs,
               testRootDir,
               commands,
               mockCommandContext,
               false,
-              mockConfig,
+              useFixtureRuntime(mockConfig),
             ),
           };
         },
@@ -407,8 +418,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...builtinCommands, ...extensionCommands];
 
       // Extension disabled
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: () => false,
       } as unknown as Config;
 
@@ -417,13 +428,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -474,8 +486,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...builtinCommands, ...extensionCommands];
 
       // Enable only ext-1
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: (name: string) => name === 'ext-1',
       } as unknown as Config;
 
@@ -484,13 +496,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -520,8 +533,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
       const allCommands = [...extensionCommands];
 
       // Extension disabled
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: () => false,
       } as unknown as Config;
 
@@ -530,13 +543,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });
@@ -571,8 +585,8 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
 
       const allCommands = [...builtinCommands, ...extensionCommands];
 
-      mockCommandContext.services.config = {
-        ...mockCommandContext.services.config,
+      mockConfig = {
+        ...mockConfig,
         isExtensionEnabled: () => true,
       } as unknown as Config;
 
@@ -581,13 +595,14 @@ describe('Tab Completion Extension Filtering (Phase 3 TDD)', () => {
         return {
           textBuffer,
           completion: useSlashCompletion(
+            true,
             textBuffer,
             testDirs,
             testRootDir,
             allCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            useFixtureRuntime(mockConfig),
           ),
         };
       });

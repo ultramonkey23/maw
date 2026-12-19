@@ -26,6 +26,7 @@
  * @pseudocode replay-engine.md lines 10-198
  */
 
+import { hydrateRecordedMedia } from '../storage/recorded-media-transfer.js';
 import * as fs from 'node:fs';
 import * as readline from 'node:readline';
 import {
@@ -34,7 +35,14 @@ import {
 } from './replayCheckpointMetadata.js';
 export { foldCheckpointMetadata } from './replayCheckpointMetadata.js';
 import { readBoundedFirstLine } from './boundedHeaderReader.js';
+import { RecordedSummaryBlocksSchema } from './compressedSummaryPayload.js';
+import { RefusalPayloadSchema } from './refusalPayload.js';
+import { RefusalRewritePayloadSchema } from './refusalRewritePayload.js';
 import { formatReplayDiagnostic } from './replayErrorFormatting.js';
+import {
+  INVALID_SESSION_START_MESSAGE,
+  isSessionStartHeader,
+} from './sessionStartHeader.js';
 import {
   isRecordWithNonNegativeIntegerPair,
   isSemanticMediaPurgeFrontierWithinHistory,
@@ -55,6 +63,7 @@ import {
   invalidateResponsesStatefulChain,
   type IContent,
 } from '../services/history/IContent.js';
+import { tagRecordedCompressionSummary } from '../services/history/compressionSummaryScratchpad.js';
 import type { LocalMediaStore } from '../storage/local-media-store.js';
 import { MediaAdmissionService } from '../storage/media-admission-service.js';
 import { verifyHistoryMedia } from '../storage/media-reference-lifecycle.js';
@@ -174,25 +183,14 @@ function handleSessionStart(
     acc.warnings.push(`session_start at line ${lineNumber} (expected line 1)`);
     return undefined;
   }
-  const startPayload = payload as unknown as SessionStartPayload;
-  const requiredStrings = [
-    startPayload.sessionId,
-    startPayload.projectHash,
-    startPayload.provider,
-    startPayload.model,
-    startPayload.startTime,
-  ];
-  if (
-    requiredStrings.some(
-      (value) => typeof value !== 'string' || value.length === 0,
-    )
-  ) {
+  if (!isSessionStartHeader(payload)) {
     return {
       ok: false,
-      error: 'Invalid session_start: missing or malformed required fields',
+      error: INVALID_SESSION_START_MESSAGE,
       warnings: acc.warnings,
     };
   }
+  const startPayload = payload;
   if (startPayload.projectHash !== expectedProjectHash) {
     return {
       ok: false,
@@ -250,8 +248,12 @@ function handleCompressed(
 ): void {
   const summary = payload.summary;
   const itemsCompressed = payload.itemsCompressed;
-  if (isSpeakerContent(summary) && itemsCompressed !== undefined) {
-    acc.history = [summary];
+  if (
+    isSpeakerContent(summary) &&
+    RecordedSummaryBlocksSchema.safeParse(summary.blocks).success &&
+    itemsCompressed !== undefined
+  ) {
+    acc.history = [tagRecordedCompressionSummary(summary)];
   } else {
     acc.malformedCount++;
     acc.warnings.push(
@@ -474,6 +476,45 @@ function handleSemanticMediaPurge(
   };
 }
 
+/**
+ * issue #4036: refusal is an audit-only record. It is validated so a corrupt
+ * line is reported, but it never touches history.
+ */
+function handleRefusal(
+  payload: Record<string, unknown>,
+  acc: ReplayAccumulators,
+  lineNumber: number,
+): void {
+  if (!RefusalPayloadSchema.safeParse(payload).success) {
+    acc.malformedCount++;
+    acc.warnings.push(`Line ${lineNumber}: malformed refusal event, skipping`);
+  }
+}
+
+/**
+ * issue #4036: a refusal rewrite installs the recorded resulting history. The
+ * original text of the changed entries stays in the record, outside history.
+ */
+function handleRefusalRewrite(
+  payload: Record<string, unknown>,
+  acc: ReplayAccumulators,
+  lineNumber: number,
+): void {
+  const history = payload['resultingHistory'];
+  if (
+    !RefusalRewritePayloadSchema.safeParse(payload).success ||
+    !Array.isArray(history) ||
+    !history.every(isSpeakerContent)
+  ) {
+    acc.malformedCount++;
+    acc.warnings.push(
+      `Line ${lineNumber}: malformed refusal_rewrite event, skipping`,
+    );
+    return;
+  }
+  acc.history = [...history];
+}
+
 function applyParsedEvent(
   parsed: Record<string, unknown> | null,
   acc: ReplayAccumulators,
@@ -627,6 +668,12 @@ function dispatchEvent(
       break;
     case 'semantic_media_purge':
       handleSemanticMediaPurge(payload, acc, lineNumber);
+      break;
+    case 'refusal':
+      handleRefusal(payload, acc, lineNumber);
+      break;
+    case 'refusal_rewrite':
+      handleRefusalRewrite(payload, acc, lineNumber);
       break;
     case 'directories_changed':
       handleDirectoriesChanged(payload, acc, lineNumber);
@@ -889,6 +936,7 @@ async function verifyReplayMedia(
     return replay;
   }
   try {
+    await hydrateRecordedMedia(options.mediaStore, replay.history);
     const admissionContext = {
       turnId: 'session-replay',
       source: 'session-replay',

@@ -10,19 +10,28 @@
  * attempts, not SDK-internal ones).
  */
 
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { describe, it, expect } from 'bun:test';
 import { resolveModelCallParams } from './vercelRequestParams.js';
 import type {
   BaseProvider,
   NormalizedGenerateChatOptions,
 } from '../BaseProvider.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 function makeOptions(
   ephemerals: Record<string, unknown>,
 ): NormalizedGenerateChatOptions {
   return {
-    invocation: { modelParams: {}, ephemerals },
-    settings: { get: () => undefined },
+    invocation: createRuntimeInvocationContext({
+      fetch: requestFetch,
+      runtimeId: 'params-test',
+      providerName: 'openaivercel',
+      ephemeralsSnapshot: ephemerals,
+    }),
   } as unknown as NormalizedGenerateChatOptions;
 }
 

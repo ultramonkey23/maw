@@ -52,6 +52,14 @@ export const FinishedValueSchema = z.object({
   // @issue:2329 — the raw provider stop reason (e.g. 'refusal') so consumers
   // can surface a refusal-specific notice distinct from a normal completion.
   stopReason: z.string().optional(),
+  stopDetails: z
+    .object({
+      type: z.string(),
+      category: z.string().nullable(),
+      explanation: z.string().nullable(),
+      recommendedModel: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const AgentStopInfoSchema = z.object({
@@ -126,7 +134,11 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('tool-status'), update: ToolUpdateSchema }),
   z.object({ type: z.literal('usage'), usage: UsageMetadataValueSchema }),
   z.object({ type: z.literal('model-info'), info: ModelInfoSchema }),
-  z.object({ type: z.literal('notice'), message: z.string() }),
+  z.object({
+    type: z.literal('notice'),
+    message: z.string(),
+    source: z.enum(['refusal-recovery', 'stream-timeout-retry']).optional(),
+  }),
   z.object({
     type: z.literal('compression'),
     info: ChatCompressionInfoSchema.nullable(),
@@ -137,6 +149,7 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     remainingTokenCount: z.number(),
   }),
   z.object({ type: z.literal('retry') }),
+  z.object({ type: z.literal('attempt-boundary') }),
   z.object({ type: z.literal('citation'), citation: z.string() }),
   z.object({ type: z.literal('loop-detected') }),
   z.object({ type: z.literal('idle-timeout'), error: StructuredErrorSchema }),

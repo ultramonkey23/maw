@@ -68,6 +68,7 @@ interface HookHarness {
   setIsTodoPanelCollapsed: ReturnType<typeof vi.fn>;
   setIsQueuedMessagesPanelCollapsed: ReturnType<typeof vi.fn>;
   setConstrainHeight: ReturnType<typeof vi.fn>;
+  toggleTranscriptViewMode: ReturnType<typeof vi.fn>;
   refreshStatic: ReturnType<typeof vi.fn>;
   addItem: ReturnType<typeof vi.fn>;
   handleSlashCommand: ReturnType<typeof vi.fn>;
@@ -83,13 +84,29 @@ const CTRL_BRACKET_KEY: Key = {
   sequence: ']',
 };
 
-const CTRL_Q_KEY: Key = {
+const F10_KEY: Key = {
+  ctrl: false,
+  meta: false,
+  shift: false,
+  name: 'f10',
+  sequence: '\u001b[21~',
+};
+
+const F6_KEY: Key = {
+  ctrl: false,
+  meta: false,
+  shift: false,
+  name: 'f6',
+  sequence: '\u001b[17~',
+};
+
+const ctrlKey = (name: string, sequence = name): Key => ({
   ctrl: true,
   meta: false,
   shift: false,
-  name: 'q',
-  sequence: 'q',
-};
+  name,
+  sequence,
+});
 
 const createHarness = (): HookHarness => ({
   requestCtrlCExit: vi.fn(),
@@ -101,6 +118,7 @@ const createHarness = (): HookHarness => ({
   setIsTodoPanelCollapsed: vi.fn(),
   setIsQueuedMessagesPanelCollapsed: vi.fn(),
   setConstrainHeight: vi.fn(),
+  toggleTranscriptViewMode: vi.fn(),
   refreshStatic: vi.fn(),
   addItem: vi.fn().mockReturnValue(1),
   handleSlashCommand: vi.fn().mockResolvedValue({ type: 'handled' }),
@@ -127,6 +145,8 @@ const buildDisplay = (
   setIsQueuedMessagesPanelCollapsed: harness.setIsQueuedMessagesPanelCollapsed,
   constrainHeight: true,
   setConstrainHeight: harness.setConstrainHeight,
+  transcriptViewMode: 'model',
+  toggleTranscriptViewMode: harness.toggleTranscriptViewMode,
   refreshStatic: harness.refreshStatic,
   addItem: harness.addItem,
   handleSlashCommand: harness.handleSlashCommand,
@@ -208,7 +228,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'c' } as Key);
+      handler(ctrlKey('c'));
     });
 
     expect(harness.setCopyModeEnabled).toHaveBeenCalledWith(false);
@@ -225,7 +245,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'c' } as Key);
+      handler(ctrlKey('c'));
     });
 
     expect(harness.cancelOngoingRequest).toHaveBeenCalledTimes(1);
@@ -248,7 +268,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'd' } as Key);
+      handler(ctrlKey('d'));
     });
 
     expect(harness.requestCtrlDExit).not.toHaveBeenCalled();
@@ -295,7 +315,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 't' } as Key);
+      handler(ctrlKey('t'));
     });
 
     expect(harness.setShowToolDescriptions).toHaveBeenCalledWith(true);
@@ -363,7 +383,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'f' } as Key);
+      handler(ctrlKey('f'));
     });
 
     expect(harness.setEmbeddedShellFocused).toHaveBeenCalledWith(
@@ -387,7 +407,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'f' } as Key);
+      handler(ctrlKey('f'));
     });
 
     expect(harness.setEmbeddedShellFocused).not.toHaveBeenCalled();
@@ -409,7 +429,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'f' } as Key);
+      handler(ctrlKey('f'));
     });
 
     expect(harness.setEmbeddedShellFocused).toHaveBeenCalledWith(
@@ -433,7 +453,7 @@ describe('useKeybindings', () => {
     const handler = getRegisteredHandler();
 
     act(() => {
-      handler({ ctrl: true, name: 'f' } as Key);
+      handler(ctrlKey('f'));
     });
 
     expect(harness.setEmbeddedShellFocused).not.toHaveBeenCalled();
@@ -536,7 +556,7 @@ describe('useKeybindings', () => {
       expect(harness.setIsTodoPanelCollapsed).not.toHaveBeenCalled();
     });
 
-    it('Ctrl+] does not interfere with Ctrl+q (toggle todo panel)', () => {
+    it('F10 toggles todo panel', () => {
       const harness = createHarness();
 
       renderUseKeybindings(harness);
@@ -544,11 +564,42 @@ describe('useKeybindings', () => {
       const handler = getRegisteredHandler();
 
       act(() => {
-        handler(CTRL_Q_KEY);
+        handler(F10_KEY);
       });
 
       expect(harness.setIsTodoPanelCollapsed).toHaveBeenCalledWith(true);
       expect(harness.setIsQueuedMessagesPanelCollapsed).not.toHaveBeenCalled();
+    });
+
+    it('F6 toggles transcript view mode in the alternate buffer', () => {
+      const harness = createHarness();
+
+      renderUseKeybindings(harness, {
+        copyMode: {
+          copyModeEnabled: false,
+          setCopyModeEnabled: harness.setCopyModeEnabled,
+          useAlternateBuffer: true,
+        },
+      });
+
+      const handler = getRegisteredHandler();
+
+      act(() => {
+        handler(F6_KEY);
+      });
+
+      expect(harness.toggleTranscriptViewMode).toHaveBeenCalledTimes(1);
+      expect(harness.setIsTodoPanelCollapsed).not.toHaveBeenCalled();
+      expect(harness.setIsQueuedMessagesPanelCollapsed).not.toHaveBeenCalled();
+    });
+
+    it('leaves the transcript unchanged on F6 in the standard buffer', () => {
+      const harness = createHarness();
+      renderUseKeybindings(harness);
+
+      act(() => getRegisteredHandler()(F6_KEY));
+
+      expect(harness.toggleTranscriptViewMode).not.toHaveBeenCalled();
     });
   });
 });

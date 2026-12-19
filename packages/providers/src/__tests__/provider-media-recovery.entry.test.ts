@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { bindProviderMedia } from '@vybestack/llxprt-code-core/runtime/bindProviderMedia.js';
 import { assertDefined } from '@vybestack/llxprt-code-test-utils';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { chmod, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
@@ -23,6 +24,10 @@ import { RequestMediaResolver } from '@vybestack/llxprt-code-core/storage/reques
 import type { IProvider } from '../IProvider.js';
 import { AnthropicProvider } from '../anthropic/AnthropicProvider.js';
 import { OpenAIProvider } from '../openai/OpenAIProvider.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 describe('provider-media-recovery', () => {
   const originalFetch = globalThis.fetch;
@@ -174,22 +179,23 @@ describe('provider-media-recovery', () => {
     resolver: RequestMediaResolver,
     budget: number,
     signal?: AbortSignal,
-  ): ReturnType<typeof createProviderCallOptions> {
+  ): {
+    provider: IProvider;
+    options: ReturnType<typeof createProviderCallOptions>;
+  } {
     const settings = new SettingsService();
     settings.setProviderSetting(provider.name, 'model', providerCase.model);
     settings.setProviderSetting(provider.name, 'streaming', 'disabled');
     settings.setProviderSetting(provider.name, 'prompt-caching', 'off');
     const config = createRuntimeConfigStub(settings);
     const runtime = createProviderRuntimeContext({
-      settingsService: settings,
-      config,
       runtimeId: `${providerCase.kind}-media-entry`,
-      mediaResolver: resolver,
-      requestMediaBudgetBytes: budget,
     });
     const invocation = createRuntimeInvocationContext({
-      runtime,
-      settings,
+      fetch: requestFetch,
+      runtimeId: runtime.runtimeId,
+      runtimeMetadata: runtime.metadata,
+
       providerName: provider.name,
       ephemeralsSnapshot: {
         streaming: 'disabled',
@@ -199,26 +205,31 @@ describe('provider-media-recovery', () => {
       },
       ...(signal === undefined ? {} : { signal }),
     });
-    return createProviderCallOptions({
-      providerName: provider.name,
-      contents,
-      settings,
-      config,
-      runtime,
-      invocation,
-      resolved: {
-        model: providerCase.model,
-        baseURL: providerCase.baseURL,
-        authToken: 'test-key',
-      },
-    });
+    return {
+      provider: bindProviderMedia(provider, resolver, budget),
+      options: createProviderCallOptions({
+        providerName: provider.name,
+        contents,
+        settings,
+        config,
+        runtime,
+        invocation,
+        resolved: {
+          model: providerCase.model,
+          baseURL: providerCase.baseURL,
+          authToken: 'test-key',
+        },
+      }),
+    };
   }
 
   async function drain(
-    provider: IProvider,
-    options: ReturnType<typeof callOptions>,
+    _provider: IProvider,
+    prepared: ReturnType<typeof callOptions>,
   ): Promise<void> {
-    for await (const _content of provider.generateChatCompletion(options)) {
+    for await (const _content of prepared.provider.generateChatCompletion(
+      prepared.options,
+    )) {
       // Drain the real provider parser.
     }
   }

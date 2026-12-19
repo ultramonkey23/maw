@@ -19,10 +19,32 @@ import { KeyringTokenStore } from '@vybestack/llxprt-code-core';
 import { type KeyringAdapter } from '@vybestack/llxprt-code-storage';
 import { SecureStore } from '@vybestack/llxprt-code-storage';
 
+function createRefreshCancellationGate(): {
+  promise: Promise<void>;
+  resolve: () => void;
+} {
+  let resolve = (): void => {};
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 function isFulfilledOAuthToken(
   result: PromiseSettledResult<OAuthToken | null>,
 ): result is PromiseFulfilledResult<OAuthToken> {
   return result.status === 'fulfilled' && result.value !== null;
+}
+
+function createRefreshGate(): {
+  promise: Promise<void>;
+  resolve: () => void;
+} {
+  let release: (() => void) | undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, resolve: (): void => release?.() };
 }
 
 function createMockKeyring(): KeyringAdapter & { store: Map<string, string> } {
@@ -55,6 +77,7 @@ describe('OAuthManager - Token Refresh Race Condition (Issue #1159)', () => {
   let tempDir: string;
   let tokenStore: TokenStore;
   let oauthManager: OAuthManager;
+  let cleanupOwner: OAuthManager | undefined;
   let mockProvider: OAuthProvider;
   let refreshCallCount: number;
 
@@ -79,6 +102,7 @@ describe('OAuthManager - Token Refresh Race Condition (Issue #1159)', () => {
       lockDir: join(tempDir, 'locks'),
     });
     oauthManager = new OAuthManager(tokenStore);
+    cleanupOwner = oauthManager;
 
     // Reset refresh call counter
     refreshCallCount = 0;
@@ -107,11 +131,15 @@ describe('OAuthManager - Token Refresh Race Condition (Issue #1159)', () => {
   });
 
   afterEach(async () => {
-    // Clean up temporary directory
     try {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors
+      await cleanupOwner?.dispose();
+    } finally {
+      // Clean up temporary directory
+      try {
+        await fs.rm(tempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   });
 
@@ -178,6 +206,205 @@ describe('OAuthManager - Token Refresh Race Condition (Issue #1159)', () => {
       expect(releaseLockSpy).toHaveBeenCalledWith('test-provider', undefined);
     });
 
+    it.each(['empty result', 'error'])(
+      'stops waiting when the refresh owner releases its lock after an %s',
+      async (failure) => {
+        const expiredToken = createToken('expired-token', -10);
+        await tokenStore.saveToken('test-provider', expiredToken);
+        const refreshStarted = createRefreshCancellationGate();
+        const refreshGate = createRefreshCancellationGate();
+        mockProvider.refreshToken = async (): Promise<OAuthToken | null> => {
+          refreshCallCount++;
+          refreshStarted.resolve();
+          await refreshGate.promise;
+          if (failure === 'error') throw new Error('Refresh unavailable');
+          return null;
+        };
+        const controller = new AbortController();
+        const work = oauthManager.createProfileOAuthWork(controller.signal);
+        const owner = oauthManager.getOAuthToken('test-provider', 'default');
+        const contender = refreshStarted.promise.then(() =>
+          work.getToken({
+            providerName: 'test-provider',
+            buckets: ['default'],
+            signal: controller.signal,
+          }),
+        );
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await refreshStarted.promise;
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          refreshGate.resolve();
+          await owner;
+          const result = await Promise.race([
+            contender,
+            new Promise<'still waiting'>((resolve) => {
+              deadlineTimer = setTimeout(() => resolve('still waiting'), 500);
+            }),
+          ]);
+          expect(result).toBeNull();
+          expect(refreshCallCount).toBe(1);
+          expect(await tokenStore.getToken('test-provider')).toStrictEqual(
+            expiredToken,
+          );
+          expect(await tokenStore.acquireRefreshLock('test-provider')).toBe(
+            true,
+          );
+          await tokenStore.releaseRefreshLock('test-provider');
+        } finally {
+          clearTimeout(deadlineTimer);
+          refreshGate.resolve();
+          controller.abort();
+          await Promise.allSettled([owner, contender]);
+          await work.cancelAndJoin();
+        }
+      },
+    );
+
+    it('continues to authentication when foreground provider refresh is unavailable', async () => {
+      await tokenStore.saveToken(
+        'test-provider',
+        createToken('expired-token', -10),
+      );
+      mockProvider.refreshToken = async (): Promise<OAuthToken | null> => {
+        throw new Error('Refresh unavailable');
+      };
+      const accessToken = await oauthManager.getToken(
+        'test-provider',
+        'default',
+      );
+      const storedToken = await tokenStore.getToken('test-provider', 'default');
+      expect(storedToken).not.toBeNull();
+      if (storedToken === null) throw new Error('Expected authenticated token');
+      expect(accessToken).toBe(storedToken.access_token);
+      expect(accessToken).not.toBe('expired-token');
+      expect(storedToken.expiry).toBeGreaterThan(Date.now() / 1000 + 30);
+    });
+
+    it.each([
+      { forced: false, cancelled: false },
+      { forced: true, cancelled: false },
+      { forced: false, cancelled: true },
+      { forced: true, cancelled: true },
+    ])(
+      'joins real locked refresh, preserves the caller error identity and does not re-report it from dispose (%j)',
+      async ({ forced, cancelled }) => {
+        const expiredToken = createToken('expired-token', -10);
+        await tokenStore.saveToken('test-provider', expiredToken);
+        const entered = createRefreshCancellationGate();
+        const held = createRefreshCancellationGate();
+        const providerError = new Error(
+          'independent provider failure during retirement',
+        );
+        let operationSignal: AbortSignal | undefined;
+        mockProvider.refreshToken = async (
+          _token,
+          signal,
+        ): Promise<OAuthToken | null> => {
+          operationSignal = signal;
+          entered.resolve();
+          await held.promise;
+          if (cancelled) signal?.throwIfAborted();
+          throw providerError;
+        };
+        const pending = (
+          forced
+            ? oauthManager.forceRefreshToken(
+                'test-provider',
+                expiredToken.access_token,
+              )
+            : oauthManager.getOAuthToken('test-provider')
+        ).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        await entered.promise;
+        let disposed = false;
+        const retirement = oauthManager.dispose().then(
+          () => {
+            disposed = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            disposed = true;
+            return error;
+          },
+        );
+        try {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(operationSignal?.aborted).toBe(true);
+          expect(disposed).toBe(false);
+          expect(await tokenStore.acquireRefreshLock('test-provider')).toBe(
+            false,
+          );
+          held.resolve();
+          const expectedError = cancelled
+            ? operationSignal?.reason
+            : providerError;
+          expect(await pending).toBe(expectedError);
+          expect(await retirement).toBeUndefined();
+          expect(await tokenStore.getToken('test-provider')).toStrictEqual(
+            expiredToken,
+          );
+          expect(await tokenStore.acquireRefreshLock('test-provider')).toBe(
+            true,
+          );
+          await tokenStore.releaseRefreshLock('test-provider');
+        } finally {
+          held.resolve();
+          await pending;
+          await retirement;
+        }
+        cleanupOwner = undefined;
+      },
+    );
+
+    it('returns null when forced provider refresh is unavailable', async () => {
+      const expiredToken = createToken('expired-token', -10);
+      await tokenStore.saveToken('test-provider', expiredToken);
+      mockProvider.refreshToken = async (): Promise<OAuthToken | null> => {
+        throw new Error('Refresh unavailable');
+      };
+      expect(
+        await oauthManager.forceRefreshToken(
+          'test-provider',
+          expiredToken.access_token,
+        ),
+      ).toBeNull();
+      expect(await tokenStore.getToken('test-provider')).toStrictEqual(
+        expiredToken,
+      );
+      expect(await tokenStore.acquireRefreshLock('test-provider')).toBe(true);
+      await tokenStore.releaseRefreshLock('test-provider');
+    });
+
+    it('preserves caller-signaled provider error identity', async () => {
+      await tokenStore.saveToken(
+        'test-provider',
+        createToken('expired-token', -10),
+      );
+      const providerError = new Error('Refresh unavailable');
+      mockProvider.refreshToken = async (): Promise<OAuthToken | null> => {
+        throw providerError;
+      };
+      const controller = new AbortController();
+      const work = oauthManager.createProfileOAuthWork(controller.signal);
+      try {
+        await expect(
+          work.getToken({
+            providerName: 'test-provider',
+            buckets: ['default'],
+            signal: controller.signal,
+          }),
+        ).rejects.toBe(providerError);
+        expect(await tokenStore.acquireRefreshLock('test-provider')).toBe(true);
+        await tokenStore.releaseRefreshLock('test-provider');
+      } finally {
+        controller.abort();
+        await work.cancelAndJoin();
+      }
+    });
+
     it('should prevent concurrent refreshes when multiple requests race', async () => {
       // Given: An expired token
       const expiredToken = createToken('expired-token', -10);
@@ -210,7 +437,149 @@ describe('OAuthManager - Token Refresh Race Condition (Issue #1159)', () => {
       );
       expect(allSame).toBe(true);
     });
+
+    it.each(['reactive', 'proactive'])(
+      'waits for a slow %s refresh owner so every contender receives a fresh token',
+      async (ownerType) => {
+        const expiredToken = createToken('expired-token', -10);
+        await tokenStore.saveToken('test-provider', expiredToken);
+        const refreshStarted = createRefreshGate();
+        const refreshGate = createRefreshGate();
+        mockProvider.refreshToken = async (token): Promise<OAuthToken> => {
+          refreshStarted.resolve();
+          await refreshGate.promise;
+          return createToken(`${token.access_token}-renewed`);
+        };
+
+        const owner =
+          ownerType === 'proactive'
+            ? oauthManager.runProactiveRenewal('test-provider', 'default')
+            : oauthManager.getOAuthToken('test-provider', 'default');
+        const contenders: Array<Promise<OAuthToken | null>> = [];
+        try {
+          await refreshStarted.promise;
+          contenders.push(
+            oauthManager.getOAuthToken('test-provider', 'default'),
+            oauthManager.getOAuthToken('test-provider', 'default'),
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 800));
+          refreshGate.resolve();
+          const tokens = await Promise.all(contenders);
+          for (const token of tokens) {
+            expect(token?.access_token).toBe('expired-token-renewed');
+            expect(token?.expiry).toBeGreaterThan(Date.now() / 1000 + 30);
+          }
+        } finally {
+          refreshGate.resolve();
+          await Promise.allSettled([owner, ...contenders]);
+        }
+      },
+    );
+    it.each(['empty result', 'error'])(
+      'stops waiting when the refresh owner releases its lock after an %s',
+      async (failure) => {
+        await tokenStore.saveToken(
+          'test-provider',
+          createToken('expired-token', -10),
+        );
+        const refreshStarted = createRefreshGate();
+        const refreshGate = createRefreshGate();
+        mockProvider.refreshToken = async (): Promise<OAuthToken | null> => {
+          refreshStarted.resolve();
+          await refreshGate.promise;
+          if (failure === 'error') throw new Error('Refresh unavailable');
+          return null;
+        };
+        const controller = new AbortController();
+        const work = oauthManager.createProfileOAuthWork(controller.signal);
+        const owner = oauthManager.getOAuthToken('test-provider', 'default');
+        const contender = refreshStarted.promise.then(() =>
+          work.getToken({
+            providerName: 'test-provider',
+            buckets: ['default'],
+            signal: controller.signal,
+          }),
+        );
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await refreshStarted.promise;
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          refreshGate.resolve();
+          await owner;
+          const result = await Promise.race([
+            contender,
+            new Promise<'still waiting'>((resolve) => {
+              deadlineTimer = setTimeout(() => resolve('still waiting'), 500);
+            }),
+          ]);
+          expect(result).toBeNull();
+        } finally {
+          clearTimeout(deadlineTimer);
+          refreshGate.resolve();
+          controller.abort();
+          await Promise.allSettled([owner, contender]);
+          await work.cancelAndJoin();
+        }
+      },
+    );
   });
+
+  it.each(['expired', 'expires while waiting'])(
+    'cancels profile polling without another read when the disk token %s',
+    async (diskTokenState) => {
+      await tokenStore.saveToken(
+        'test-provider',
+        createToken('expired-token', -10),
+      );
+      await tokenStore.acquireRefreshLock('test-provider', {
+        bucket: 'default',
+      });
+      const controller = new AbortController();
+      const reason = new DOMException('cancelled', 'AbortError');
+      const work = oauthManager.createProfileOAuthWork(controller.signal);
+      const originalGetToken = tokenStore.getToken.bind(tokenStore);
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now');
+      let readCount = 0;
+      let readsAfterAbort = 0;
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
+      const getTokenSpy = vi.spyOn(tokenStore, 'getToken');
+      getTokenSpy.mockImplementation(async (provider, bucket) => {
+        if (controller.signal.aborted) readsAfterAbort += 1;
+        readCount += 1;
+        if (readCount === 2) {
+          if (diskTokenState === 'expires while waiting') {
+            await tokenStore.saveToken(
+              provider,
+              createToken('nearly-expired', 31),
+              bucket,
+            );
+            clock.mockReturnValue(now + 31_000);
+          }
+          abortTimer = setTimeout(() => controller.abort(reason), 0);
+        }
+        return originalGetToken(provider, bucket);
+      });
+
+      try {
+        await expect(
+          work.getToken({
+            providerName: 'test-provider',
+            buckets: ['default'],
+            signal: controller.signal,
+          }),
+        ).rejects.toBe(reason);
+        expect(readsAfterAbort).toBe(0);
+      } finally {
+        clearTimeout(abortTimer);
+        controller.abort(reason);
+        await work.cancelAndJoin();
+        getTokenSpy.mockRestore();
+        clock.mockRestore();
+        await tokenStore.releaseRefreshLock('test-provider', 'default');
+      }
+    },
+  );
 
   describe('Proactive renewal path (runProactiveRenewal)', () => {
     it('should use lock for proactive renewal', async () => {

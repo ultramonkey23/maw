@@ -1,8 +1,19 @@
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
+import { createSessionSettingsFixture } from '../../api/__tests__/helpers/session-settings-fixture.js';
+import { createTestChildOrchestrator } from './child-launch-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { emptyInstructionReads } from '@vybestack/llxprt-code-test-utils/core/instructions.js';
+import { fixtureToolSelection } from './subagentOrchestrator-test-helpers.js';
+
+import { installTestWorkspacePaths } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const fixturePaths = installTestWorkspacePaths({
+  targetDir: process.cwd(),
+  isTrusted: () => true,
+});
 
 /**
  * Runtime assembly tests extracted from the original monolithic
@@ -11,18 +22,19 @@
  * subagentOrchestrator-runtime.test.ts to stay under the max-lines limit.
  */
 
-import { describe, expect, it, vi } from 'bun:test';
 import type { SubagentManager } from '@vybestack/llxprt-code-core/config/subagentManager.js';
-import type { Profile, ProfileManager } from '@vybestack/llxprt-code-settings';
 import type { SubagentConfig } from '@vybestack/llxprt-code-core/config/types.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import type { SubAgentScope } from '../subagent.js';
-import { type SubAgentScope as SubAgentScopeInstance } from '../subagent.js';
-import { SubagentOrchestrator } from '../subagentOrchestrator.js';
+import type { Profile, ProfileManager } from '@vybestack/llxprt-code-settings';
+import { describe, expect, it, vi } from 'bun:test';
+import type { SubAgentScopeFactory } from '../subagent.js';
 import {
-  makeForegroundConfig,
   createRuntimeBundle,
+  fakeChildScope,
+  makeForegroundConfig,
 } from './subagentOrchestrator-test-helpers.js';
+
+const parentSignal = new AbortController().signal;
 
 describe('SubagentOrchestrator - Runtime Assembly (load balancer profiles)', () => {
   it('preserves load balancer profile as effective profile for failover (Issue #2410)', async () => {
@@ -88,29 +100,42 @@ describe('SubagentOrchestrator - Runtime Assembly (load balancer profiles)', () 
     const config = makeForegroundConfig();
     const runtimeBundle = createRuntimeBundle('load-balancer');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
-    const scope = {
-      runtimeContext: runtimeBundle.runtimeContext,
+    const scope = fakeChildScope({
       getAgentId: () => 'typescript-helper-1',
-    } as unknown as SubAgentScopeInstance;
-    const scopeFactory = vi
-      .fn<typeof SubAgentScope.create>()
-      .mockResolvedValue(scope);
+    });
+    const scopeFactory = vi.fn<SubAgentScopeFactory>().mockResolvedValue(scope);
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundConfig1 = config;
+    const foregroundSettings1 = createSessionSettingsFixture(foregroundConfig1);
+    const settingsService =
+      foregroundSettings1.settingsOwner.createChildStore();
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings1.workspaceTrust,
+      createChildSettings: () => settingsService,
+      readRunPolicy: () =>
+        foregroundSettings1.settingsOwner.readSubagentRunPolicy(),
+
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager: { loadSubagent } as unknown as SubagentManager,
       profileManager: { loadProfile } as unknown as ProfileManager,
-      foregroundConfig: config,
+      foregroundConfig: foregroundConfig1,
       scopeFactory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    const result = await orchestrator.launch({
-      name: loadBalancerSubagent.name,
-    });
+    const result = await orchestrator.launch(
+      {
+        name: loadBalancerSubagent.name,
+      },
+      parentSignal,
+    );
 
     const loaderArgs = runtimeLoader.mock.calls[0][0];
-    const settingsService = loaderArgs.profile.providerRuntime.settingsService;
 
     // The load-balancer profile is preserved and activated as a real
     // load-balancer provider, not collapsed to profiles[0].
@@ -138,8 +163,8 @@ describe('SubagentOrchestrator - Runtime Assembly (load balancer profiles)', () 
       'load-balancer',
     );
     expect(loaderArgs.profile.contentGeneratorConfig.apiKey).toBeUndefined();
-    expect(loaderArgs.profile.contentGeneratorConfig.providerManager).toBe(
-      loaderArgs.profile.providerManager,
+    expect(loaderArgs.profile.contentGeneratorConfig).not.toHaveProperty(
+      'providerManager',
     );
     expect(loaderArgs.profile.providerManager).toBeDefined();
     expect(settingsService.getCurrentProfileName()).toBe(
@@ -173,19 +198,35 @@ describe('SubagentOrchestrator - Runtime Assembly (load balancer profiles)', () 
     const loadSubagent = vi.fn().mockResolvedValue(emptyLoadBalancerSubagent);
     const loadProfile = vi.fn().mockResolvedValue(emptyLoadBalancerProfile);
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
-    const scopeFactory = vi.fn<typeof SubAgentScope.create>();
+    const scopeFactory = vi.fn<SubAgentScopeFactory>();
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundConfig2 = makeForegroundConfig();
+    const foregroundSettings2 = createSessionSettingsFixture(foregroundConfig2);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings2.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings2.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings2.settingsOwner.readSubagentRunPolicy(),
+
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager: { loadSubagent } as unknown as SubagentManager,
       profileManager: { loadProfile } as unknown as ProfileManager,
-      foregroundConfig: makeForegroundConfig(),
+      foregroundConfig: foregroundConfig2,
       scopeFactory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
     await expect(
-      orchestrator.launch({ name: emptyLoadBalancerSubagent.name }),
+      orchestrator.launch(
+        { name: emptyLoadBalancerSubagent.name },
+        parentSignal,
+      ),
     ).rejects.toThrow(/must reference at least one profile/);
     expect(runtimeLoader).not.toHaveBeenCalled();
     expect(scopeFactory).not.toHaveBeenCalled();
@@ -231,19 +272,35 @@ describe('SubagentOrchestrator - Runtime Assembly (load balancer profiles)', () 
       throw new Error(`unexpected profile ${profileName}`);
     });
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
-    const scopeFactory = vi.fn<typeof SubAgentScope.create>();
+    const scopeFactory = vi.fn<SubAgentScopeFactory>();
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundConfig3 = makeForegroundConfig();
+    const foregroundSettings3 = createSessionSettingsFixture(foregroundConfig3);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings3.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings3.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings3.settingsOwner.readSubagentRunPolicy(),
+
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager: { loadSubagent } as unknown as SubagentManager,
       profileManager: { loadProfile } as unknown as ProfileManager,
-      foregroundConfig: makeForegroundConfig(),
+      foregroundConfig: foregroundConfig3,
       scopeFactory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
     await expect(
-      orchestrator.launch({ name: nestedLoadBalancerSubagent.name }),
+      orchestrator.launch(
+        { name: nestedLoadBalancerSubagent.name },
+        parentSignal,
+      ),
     ).rejects.toThrow(/cannot use nested load balancer profile 'inner-lb'/);
     expect(runtimeLoader).not.toHaveBeenCalled();
     expect(scopeFactory).not.toHaveBeenCalled();

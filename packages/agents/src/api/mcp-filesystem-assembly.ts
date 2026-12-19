@@ -1,0 +1,41 @@
+/**
+ * @license
+ * Copyright 2026 Vybestack LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type { FileSystemService } from '@vybestack/llxprt-code-core/services/fileSystemService.js';
+
+import type { WorkspaceTrustControlPort } from '@vybestack/llxprt-code-core';
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import { WorkspaceFilesystemOwner } from '@vybestack/llxprt-code-core/services/workspace-filesystem-owner.js';
+import type { McpConstructionResources } from './mcp-construction-resources.js';
+import {
+  handoffOwner,
+  type McpOwnerHandoff,
+} from './mcp-runtime-construction.js';
+
+export function assembleMcpFilesystem(
+  config: Config,
+  handoff: McpOwnerHandoff<WorkspaceFilesystemOwner>,
+  resources: McpConstructionResources,
+  trust: WorkspaceTrustControlPort,
+  service: FileSystemService | undefined,
+): { filesystem: WorkspaceFilesystemOwner; unsubscribe: () => void } {
+  const filesystem =
+    handoffOwner(handoff) ??
+    new WorkspaceFilesystemOwner({
+      targetDir: config.getTargetDir(),
+      customExcludes: config.customExcludes,
+      includeDirectories: config.getConfiguredIncludeDirectories(),
+      isTrusted: () => trust.isTrustedFolder(),
+      fileSystem:
+        service === undefined ? undefined : { service, ownership: 'caller' },
+    });
+  if (handoff.kind === 'none') resources.retain(() => filesystem.dispose());
+  const unsubscribe = trust.subscribeTrustChange(() =>
+    filesystem.notifyTrustChanged(),
+  );
+  resources.retain(unsubscribe);
+  return { filesystem, unsubscribe };
+}

@@ -152,8 +152,8 @@ In addition to a project settings file, a project's `.llxprt` directory can cont
 #### `streamFirstResponseTimeoutMs`
 
 - **`streamFirstResponseTimeoutMs`** (number):
-  - **Description:** First-response (time-to-first-content) watchdog in milliseconds. Enabled by default (300000 = 5 minutes). A provider liveness signal (e.g. response.created) disarms it even before semantic content arrives. Set to 0 or a negative number to disable.
-  - **Default:** `300000`
+  - **Description:** First-response (time-to-first-content) watchdog in milliseconds. Disabled by default (-1 = no limit). Set a positive number of milliseconds to arm it. A provider liveness signal (e.g. response.created) disarms it even before semantic content arrives. 0 or a negative number disables it.
+  - **Default:** `-1`
   - **Requires restart:** No
 
 #### `useExternalAuth`
@@ -226,6 +226,26 @@ In addition to a project settings file, a project's `.llxprt` directory can cont
   - **Default:** `undefined`
   - **Requires restart:** Yes
 
+#### `dumpcontext`
+
+- **`dumpcontext`** (enum):
+  - **Description:** Default context dump mode for new sessions. Dumps can contain prompt content and are stored in the LLxprt cache directory.
+  - **Default:** `"off"`
+  - **Values:** `"off"`, `"error"`, `"on"`
+  - **Requires restart:** Yes
+
+#### `dumpRetention`
+
+- **`dumpRetention.maxBytes`** (number):
+  - **Description:** Maximum total size of managed dump files.
+  - **Default:** `2147483648`
+  - **Requires restart:** Yes
+
+- **`dumpRetention.maxAgeDays`** (number):
+  - **Description:** Maximum age of managed dump files in days.
+  - **Default:** `14`
+  - **Requires restart:** Yes
+
 #### `sessionRetention`
 
 - **`sessionRetention.enabled`** (boolean):
@@ -238,8 +258,13 @@ In addition to a project settings file, a project's `.llxprt` directory can cont
   - **Default:** `4096`
   - **Requires restart:** No
 
+- **`sessionRetention.tokenUsageMaxTotalSizeMB`** (number):
+  - **Description:** Machine-wide size limit for per-session token-usage logs (token-usage/\*.jsonl), in MiB. The oldest inactive logs are deleted first when the total exceeds it.
+  - **Default:** `1024`
+  - **Requires restart:** No
+
 - **`sessionRetention.maxAge`** (string):
-  - **Description:** Maximum age of sessions to keep (e.g. "30d", "7d", "24h"). No default age limit.
+  - **Description:** Maximum age of sessions and token-usage logs to keep (e.g. "30d", "7d", "24h"). No default age limit.
   - **Default:** `undefined`
   - **Requires restart:** No
 
@@ -829,7 +854,7 @@ In addition to a project settings file, a project's `.llxprt` directory can cont
   - **Requires restart:** Yes
 
 - **`experimental.jitContext`** (boolean):
-  - **Description:** Enable just-in-time context memory loading via ContextManager instead of eager loading at startup.
+  - **Description:** Enable just-in-time loading of workspace instruction files.
   - **Default:** `true`
   - **Requires restart:** Yes
 

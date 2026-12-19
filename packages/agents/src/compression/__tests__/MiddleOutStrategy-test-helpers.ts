@@ -1,3 +1,4 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -12,6 +13,7 @@
  * disable is needed.
  */
 
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 import type {
   IContent,
   MediaBlock,
@@ -27,6 +29,10 @@ import type { AgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/Agen
 import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
 import type { PromptResolver } from '@vybestack/llxprt-code-core/prompt-config/prompt-resolver.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 // ---------------------------------------------------------------------------
 // IContent factories
@@ -160,12 +166,6 @@ export const noopLogger = {
 } as unknown as DebugLogger;
 
 export const testProviderRuntime = {
-  settingsService: {
-    get: () => undefined,
-    set: () => {},
-    getProviderSettings: () => ({}),
-  },
-  config: undefined,
   runtimeId: 'test-provider-runtime',
   metadata: { source: 'test' },
 };
@@ -176,11 +176,6 @@ export const testProviderRuntime = {
 
 function createStubProviderRuntime(): ProviderRuntimeContext {
   return {
-    settingsService: {
-      get: () => undefined,
-      set: () => {},
-      getProviderSettings: () => ({}),
-    },
     config: undefined,
     runtimeId: 'test-provider-runtime',
     metadata: { source: 'test' },
@@ -239,12 +234,29 @@ export function buildContext(
     currentTokenCount: number;
   }> = {},
 ): CompressionContext {
-  const resolveProvider =
+  const resolveProvider: (profileName?: string) => CompressionProviderResult =
     overrides.resolveProvider ??
-    (() => ({
-      provider: createFakeProvider('default-provider'),
-      runtime: createStubProviderRuntime(),
-    }));
+    (() => {
+      const provider = createFakeProvider('default-provider');
+      const settingsService = new SettingsService();
+      const runtime = createStubProviderRuntime();
+      return {
+        provider,
+        runtime,
+        invocation: captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: runtime.runtimeId,
+            metadata: runtime.metadata,
+            globalSettings: settingsService.getAllGlobalSettings(),
+            providerSettings: settingsService.getProviderSettings(
+              provider.name,
+            ),
+          },
+          provider.name,
+        ),
+      };
+    });
 
   const runtimeState: AgentRuntimeState = {
     runtimeId: 'test-runtime',
@@ -264,7 +276,10 @@ export function buildContext(
       contents.length * 100,
     currentTokenCount: overrides.currentTokenCount ?? 5000,
     logger: noopLogger,
-    resolveProvider,
+    resolveProvider: (profileName) => {
+      const resolved = resolveProvider(profileName);
+      return resolved;
+    },
     promptResolver: createStubPromptResolver(),
     promptBaseDir: '/tmp/test-prompts',
     promptContext: {

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { resolveRuntimeAuthToken } from '../utils/authToken.js';
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,15 +20,19 @@ import type { ProviderKeyStorageLike } from '@vybestack/llxprt-code-storage';
 import type { IProviderKeyStorage } from '@vybestack/llxprt-code-auth';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { createRuntimeConfigStub } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import {
   BaseProvider,
   type BaseProviderConfig,
   type NormalizedGenerateChatOptions,
 } from '../BaseProvider.js';
+import { CredentialAuthority } from '../auth/proxy/credential-store-factory.js';
 import { CredentialProxyServer } from '../auth/proxy/credential-proxy-server.js';
-import { resetFactorySingletons } from '../auth/proxy/credential-store-factory.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const userMessage = (text: string): IContent => ({
   speaker: 'human',
@@ -159,25 +165,32 @@ class ProxyAwareProvider extends BaseProvider {
     return false;
   }
 
-  protected generateChatCompletionWithOptions(
+  protected async *generateChatCompletionWithOptions(
     options: NormalizedGenerateChatOptions,
   ): AsyncIterableIterator<IContent> {
     this.capturedAuthToken =
-      typeof options.resolved.authToken === 'string'
-        ? options.resolved.authToken
-        : '';
-    return (async function* () {})();
+      (await resolveRuntimeAuthToken(options.resolved.authToken)) ?? '';
+    yield { speaker: 'ai', blocks: [] };
   }
 }
 
 function buildChatOptions(settings: SettingsService) {
-  const config = createRuntimeConfigStub(settings);
   const runtime = createProviderRuntimeContext({
     runtimeId: `proxy-aware.${Math.random().toString(36).slice(2, 10)}`,
-    settingsService: settings,
-    config,
   });
-  return { contents: [userMessage('hi')], settings, config, runtime };
+  return {
+    contents: [userMessage('hi')],
+    invocation: captureProviderInvocation(
+      {
+        fetch: requestFetch,
+        runtimeId: runtime.runtimeId,
+        metadata: runtime.metadata,
+        globalSettings: settings.getAllGlobalSettings(),
+        providerSettings: settings.getProviderSettings('proxy-aware'),
+      },
+      'proxy-aware',
+    ),
+  };
 }
 
 const PROXY_SERVED_KEY = 'proxy-served-secret-key-2946';
@@ -192,7 +205,6 @@ describe('#2946 BaseProvider proxy-aware key storage', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bpp-'));
     priorSocketEnv = process.env.LLXPRT_CREDENTIAL_SOCKET;
     delete process.env.LLXPRT_CREDENTIAL_SOCKET;
-    resetFactorySingletons();
   });
 
   afterEach(async () => {
@@ -201,7 +213,6 @@ describe('#2946 BaseProvider proxy-aware key storage', () => {
     } else {
       process.env.LLXPRT_CREDENTIAL_SOCKET = priorSocketEnv;
     }
-    resetFactorySingletons();
     if (server !== undefined) {
       // No catch: each test starts the server exactly once and never stops it,
       // so a failure here is a real teardown defect (an unreleased Unix socket
@@ -227,7 +238,10 @@ describe('#2946 BaseProvider proxy-aware key storage', () => {
     const socketPath = await startServerWithNamedKey();
     process.env.LLXPRT_CREDENTIAL_SOCKET = socketPath;
 
-    const provider = new ProxyAwareProvider();
+    const storage = new CredentialAuthority(
+      socketPath,
+    ).createProviderKeyStorage();
+    const provider = new ProxyAwareProvider(storage);
     const settings = new SettingsService();
     settings.set('activeProvider', 'proxy-aware');
     settings.set('auth-key-name', NAMED_KEY);
@@ -236,6 +250,7 @@ describe('#2946 BaseProvider proxy-aware key storage', () => {
     await provider.generateChatCompletion(buildChatOptions(settings)).next();
 
     expect(provider.capturedAuthToken).toBe(PROXY_SERVED_KEY);
+    storage.close();
   });
 
   it('honours an explicitly injected config.providerKeyStorage over the factory default, even with a proxy socket set', async () => {

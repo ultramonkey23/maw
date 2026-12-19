@@ -29,20 +29,21 @@
  * Exit code is 0 when every file passes and 1 when any file fails.
  */
 
-import { spawn } from 'node:child_process';
 import {
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+  resolveRunnerTimeouts,
+  classifyAttempt,
+  runTimeoutRetry,
+  killTimedOutChild,
+  renderJUnitReport,
+  formatAgentsFailureReason,
+} from '../../scripts/lib/bun-test-retry.js';
+import { spawn } from 'node:child_process';
+import { writeReportFile } from '../../scripts/lib/junit-report-writer.js';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   DEFAULT_PER_FILE_TIMEOUT_MS,
-  DEFAULT_PER_TEST_TIMEOUT_MS,
   envPerFileTimeoutMs,
   MAX_TEST_CONCURRENCY,
   resolveTestConcurrency,
@@ -50,11 +51,15 @@ import {
 import {
   assertRunnerActive,
   createBespokeRunnerIsolation,
-  killRunnerChild,
   throwWorkerFailures,
   installRunnerSignalHandlers,
   trackRunnerChild,
 } from '../../scripts/lib/bespoke-runner-isolation.js';
+import {
+  describeTaskkillProbe,
+  describeTimedOutChild,
+  type ChildExitObservation,
+} from './runner-timeout-diagnostics.js';
 
 process.env.LLXPRT_RUNNING_TESTS = 'true';
 
@@ -107,7 +112,10 @@ const CONCURRENCY = resolveTestConcurrency({
  * by the per-file budget below, which is what should happen - a raised per-test
  * bound must not turn a hang into a longer hang.
  */
-const PER_TEST_TIMEOUT_MS = DEFAULT_PER_TEST_TIMEOUT_MS;
+const PER_TEST_TIMEOUT_MS = resolveRunnerTimeouts({
+  runner: 'agents',
+  env: {},
+}).perTestMs;
 
 /**
  * Directories that are pruned during discovery.
@@ -192,24 +200,27 @@ export async function runTestFileWithTimeoutRetry<
   runAttempt: () => Promise<T>,
   logRetry: (message: string) => void = (message) => console.log(message),
 ): Promise<T> {
-  const firstAttempt = await runAttempt();
-  if (!firstAttempt.timedOut) {
-    return firstAttempt;
-  }
-
-  logRetry(`RETRY (2/2): ${file} after per-file timeout`);
-  return runAttempt();
+  return runTimeoutRetry(file, runAttempt, logRetry);
 }
 
+/**
+ * `cwd` is where the child `bun test` starts, and Bun reads `bunfig.toml`
+ * (and its preloads) from there. It defaults to the workspace so real runs get
+ * the storage-isolation preload; tests of runner mechanics pass a scratch
+ * directory so a trivial child is not charged for the preload graph.
+ */
 export function runTestFile(
   file: string,
   reportPath: string,
   env: NodeJS.ProcessEnv = process.env,
+  cwd: string = WORKSPACE_ROOT,
 ): Promise<TestResult> {
   assertRunnerActive();
-  const timeoutMs =
-    envPerFileTimeoutMs(process.env, 'LLXPRT_TEST_FILE_TIMEOUT_MS') ??
-    DEFAULT_PER_FILE_TIMEOUT_MS;
+  const runnerEnv = process.env;
+  const timeoutMs = resolveRunnerTimeouts({
+    runner: 'agents',
+    env: runnerEnv,
+  }).perFileMs;
   rmSync(reportPath, { force: true });
   return new Promise((resolve) => {
     let settled = false;
@@ -232,7 +243,7 @@ export function runTestFile(
         file,
       ],
       {
-        cwd: WORKSPACE_ROOT,
+        cwd,
         stdio: 'inherit',
         env,
         detached: process.platform !== 'win32',
@@ -247,23 +258,55 @@ export function runTestFile(
     // concurrency cap exactly when the machine is already struggling.
     let killedByTimeout = false;
 
+    // `exit` is recorded separately from `close`. On Windows `close` waits for
+    // every process holding the child's inherited stdio, so a file whose
+    // assertions all passed can still time out; knowing whether `exit` fired
+    // tells a hung child apart from a surviving descendant.
+    let exitObservation: ChildExitObservation | null = null;
+    child.on('exit', (code, signal) => {
+      exitObservation = { code, signal };
+    });
+
+    const reportTimeoutBeforeKill = (): void => {
+      if (process.platform !== 'win32' || child.pid === undefined) return;
+      console.error(
+        describeTimedOutChild({
+          file,
+          rootPid: child.pid,
+          exit: exitObservation,
+        }),
+      );
+    };
+
+    const reportTimeoutAfterKill = (): void => {
+      if (process.platform !== 'win32' || child.pid === undefined) return;
+      console.error(describeTaskkillProbe(child.pid));
+    };
+
     const timer = setTimeout(() => {
       killedByTimeout = true;
+      reportTimeoutBeforeKill();
       try {
-        killRunnerChild(child);
+        killTimedOutChild({ runner: 'agents', child });
       } catch (error) {
         console.error(
           `Failed to kill timed-out test child ${child.pid}: ${String(error)}`,
         );
       }
+      reportTimeoutAfterKill();
     }, timeoutMs);
 
-    // `close` rather than `exit`: it fires once the child's stdio has been
-    // released, so a slot is not reused while the process is still tearing down.
+    // `close` rather than `exit` settles the result: it fires once the child's
+    // stdio has been released, so a slot is not reused while the process is
+    // still tearing down.
     child.on('close', (code, signal) => {
       settleOnce({
         file,
-        passed: !killedByTimeout && code === 0,
+        passed: classifyAttempt({
+          runner: 'agents',
+          killedByTimer: killedByTimeout,
+          exitCode: code,
+        }).passed,
         exitCode: code,
         signal,
         timedOut: killedByTimeout,
@@ -285,37 +328,11 @@ export function runTestFile(
   });
 }
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function describeFailure(result: TestResult): string {
-  if (result.timedOut) {
-    return `TIMEOUT after ${result.timeoutMs}ms`;
-  }
-  if (result.signal !== null) {
-    // Distinguishes an external kill (typically the OOM killer on a small CI
-    // runner) from a genuine test failure, which would report an exit code.
-    return `killed by signal ${result.signal}`;
-  }
-  return `exit code ${result.exitCode ?? -1}`;
+  return formatAgentsFailureReason(result);
 }
 
 /** Totals scraped from the root `<testsuites>` element of a Bun JUnit report. */
-interface ReportTotals {
-  readonly tests: number;
-  readonly failures: number;
-  readonly skipped: number;
-}
-
-function readIntAttribute(element: string, name: string): number {
-  const match = new RegExp(`\\b${name}="([0-9]+)"`).exec(element);
-  return match === null ? 0 : Number.parseInt(match[1], 10);
-}
 
 /**
  * Extracts the suite body and totals from one child's JUnit report.
@@ -329,83 +346,25 @@ function readIntAttribute(element: string, name: string): number {
  * Returns `undefined` when the child produced no usable report, i.e. it crashed
  * or was killed before writing one.
  */
-function extractReportBody(
-  xml: string,
-): { body: string; totals: ReportTotals } | undefined {
-  const openMatch = /<testsuites\b[^>]*>/.exec(xml);
-  const closeIndex = xml.lastIndexOf('</testsuites>');
-  if (openMatch === null || closeIndex < 0) {
-    return undefined;
-  }
-  const bodyStart = openMatch.index + openMatch[0].length;
-  if (closeIndex < bodyStart) {
-    return undefined;
-  }
-  return {
-    body: xml.slice(bodyStart, closeIndex).replace(/^\n+|\n+$/g, ''),
-    totals: {
-      tests: readIntAttribute(openMatch[0], 'tests'),
-      failures: readIntAttribute(openMatch[0], 'failures'),
-      skipped: readIntAttribute(openMatch[0], 'skipped'),
-    },
-  };
-}
 
 /**
  * Synthesised suite for a file whose process died without writing a report, so
  * that a crash or a wall-clock kill still shows up as a failure instead of
  * silently contributing zero tests to the report.
  */
-function unreportedSuite(result: TestResult): string {
-  const name = escapeXml(result.file);
-  const reason = escapeXml(describeFailure(result));
-  return [
-    `  <testsuite name="${name}" file="${name}" tests="1" failures="1" skipped="0" time="0">`,
-    `    <testcase name="${name} (no test report produced)" classname="${name}" time="0">`,
-    `      <failure message="${reason}">The bun test process produced no JUnit report.</failure>`,
-    '    </testcase>',
-    '  </testsuite>',
-  ].join('\n');
-}
 
 function generateJUnit(
   results: readonly TestResult[],
   reportPathFor: (file: string) => string,
 ): string {
-  const bodies: string[] = [];
-  let tests = 0;
-  let failures = 0;
-  let skipped = 0;
-
-  for (const result of results) {
-    let report: string | undefined;
-    try {
-      report = readFileSync(reportPathFor(result.file), 'utf-8');
-    } catch {
-      report = undefined;
-    }
-    const extracted =
-      report === undefined ? undefined : extractReportBody(report);
-    if (extracted === undefined) {
-      bodies.push(unreportedSuite(result));
-      tests += 1;
-      failures += 1;
-      continue;
-    }
-    bodies.push(extracted.body);
-    tests += extracted.totals.tests;
-    failures += extracted.totals.failures;
-    skipped += extracted.totals.skipped;
-  }
-
-  return (
-    [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      `<testsuites name="agents" tests="${tests}" failures="${failures}" skipped="${skipped}">`,
-      ...bodies,
-      '</testsuites>',
-    ].join('\n') + '\n'
-  );
+  return renderJUnitReport({
+    kind: 'agents-detail',
+    files: results.map((result) => ({
+      file: result.file,
+      failureReason: describeFailure(result),
+      reportPath: reportPathFor(result.file),
+    })),
+  });
 }
 
 async function main(): Promise<void> {
@@ -500,7 +459,7 @@ async function main(): Promise<void> {
         (failed.length > 0 ? ` (${failed.length} failed)` : ''),
     );
 
-    writeFileSync(JUNIT_PATH, generateJUnit(results, reportPathFor));
+    writeReportFile(JUNIT_PATH, generateJUnit(results, reportPathFor));
     rmSync(reportDir, { recursive: true, force: true });
 
     exitCode = failed.length > 0 ? 1 : 0;

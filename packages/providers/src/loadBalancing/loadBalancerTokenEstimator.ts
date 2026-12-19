@@ -38,6 +38,7 @@ export interface EstimationResult {
   tokens: number;
   source: string;
   transportToken?: object;
+  maxOutputTokens?: number;
 }
 
 export interface LoadBalancerEstimatorDeps {
@@ -80,7 +81,6 @@ export async function estimateRequestTokens(
   try {
     tokenizer = deps.tokenizerFactory?.getTokenizer(providerName, modelName);
   } catch (error) {
-    tokenizerFailureModel = modelName;
     logger.debug(
       () =>
         `Tokenizer retrieval failed, using generic fallback: ${String(error)}`,

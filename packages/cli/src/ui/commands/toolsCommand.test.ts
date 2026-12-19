@@ -3,11 +3,13 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import { describe, it, expect, vi, type Mock } from 'bun:test';
-import { toolsCommand } from './toolsCommand.ts';
+import { createToolsCommand } from './toolsCommand.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import { MessageType } from '../types.js';
+
 import type { Agent, ToolInfo } from '@vybestack/llxprt-code-agents';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 
@@ -38,12 +40,35 @@ const mockTools: readonly ToolInfo[] = [
 
 // Partial Agent mock: /tools only reads agent.tools.list(). The single
 // `as unknown as Agent` cast lives here so call sites stay strongly typed.
-function createMockAgent(tools: readonly ToolInfo[] = mockTools): Agent {
+function createMockAgent(
+  tools: readonly ToolInfo[] = mockTools,
+  setTools: () => Promise<void> = async () => {},
+  settings: SettingsService = new SettingsService(),
+): Agent {
   return {
+    agentClient: { setTools },
+    getEphemeralSetting: (key: string) => settings.get(key),
+    setEphemeralSetting: (key: string, value: unknown) =>
+      settings.set(key, value),
     tools: {
       list: () => tools,
     },
   } as unknown as Agent;
+}
+
+function createCommand(context: CommandOwnerFixture) {
+  const agent = context.services.agent;
+  return createToolsCommand(
+    agent === null
+      ? null
+      : {
+          listTools: () => agent.tools.list(),
+          readSetting: (key) => agent.getEphemeralSetting(key),
+          writeSetting: (key, value) => agent.setEphemeralSetting(key, value),
+          refreshToolSchema: () => agent.agentClient.setTools(),
+        },
+    context.ui.addItem,
+  );
 }
 
 describe('toolsCommand', () => {
@@ -53,15 +78,11 @@ describe('toolsCommand', () => {
     settings.set('tools.allowed', ['\t']);
     const context = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
     });
 
-    await toolsCommand.action!(context, 'disable "File Reader"');
+    await createCommand(context).action!(context, 'disable "File Reader"');
 
     expect(settings.get('tools.disabled')).toStrictEqual(['', 'file-reader']);
     expect(settings.get('tools.allowed')).toStrictEqual(['']);
@@ -71,14 +92,11 @@ describe('toolsCommand', () => {
     const mockContext = createMockCommandContext({
       services: {
         agent: null,
-        config: {
-          getSettingsService: vi.fn(),
-        },
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'list');
+    await createCommand(mockContext).action!(mockContext, 'list');
 
     expect(mockContext.ui.addItem).toHaveBeenCalledWith(
       {
@@ -95,19 +113,15 @@ describe('toolsCommand', () => {
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({ 'tools.disabled': ['file-reader'] }),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'list');
+    await createCommand(mockContext).action!(mockContext, 'list');
 
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0].text;
     expect(output).toContain('File Reader [disabled]');
     expect(output).toContain('Code Editor [enabled]');
@@ -118,19 +132,15 @@ describe('toolsCommand', () => {
     const settings = new SettingsService();
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'list');
+    await createCommand(mockContext).action!(mockContext, 'list');
 
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0].text;
     expect(output).toContain('File Reader');
     expect(output).not.toContain('MCP Search');
@@ -140,19 +150,15 @@ describe('toolsCommand', () => {
     const settings = new SettingsService();
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'disable mcp-search');
+    await createCommand(mockContext).action!(mockContext, 'disable mcp-search');
 
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0];
     expect(output.type).toBe(MessageType.ERROR);
     expect(output.text).toContain('Tool "mcp-search" not found');
@@ -162,41 +168,38 @@ describe('toolsCommand', () => {
     const settings = new SettingsService();
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'disable "File Reader"');
+    await createCommand(mockContext).action!(
+      mockContext,
+      'disable "File Reader"',
+    );
 
     expect(settings.get('tools.disabled')).toStrictEqual(['file-reader']);
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0].text;
     expect(output).toContain("Disabled tool 'File Reader'");
   });
 
   it('refreshes Gemini tool schema after disabling a tool', async () => {
     const settings = new SettingsService();
-    const setToolsSpy = vi.fn();
+    const setToolsSpy = vi.fn(async () => {});
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-          getAgentClient: () => ({ setTools: setToolsSpy }),
-        },
+        agent: createMockAgent(mockTools, setToolsSpy, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'disable code-editor');
+    await createCommand(mockContext).action!(
+      mockContext,
+      'disable code-editor',
+    );
 
     expect(setToolsSpy).toHaveBeenCalled();
   });
@@ -207,20 +210,16 @@ describe('toolsCommand', () => {
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({ 'tools.disabled': ['code-editor'] }),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'enable code-editor');
+    await createCommand(mockContext).action!(mockContext, 'enable code-editor');
 
     expect(settings.get('tools.disabled')).toStrictEqual([]);
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0].text;
     expect(output).toContain("Enabled tool 'Code Editor'");
   });
@@ -229,19 +228,15 @@ describe('toolsCommand', () => {
     const settings = new SettingsService();
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({}),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'disable missing');
+    await createCommand(mockContext).action!(mockContext, 'disable missing');
 
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0];
     expect(output.type).toBe(MessageType.ERROR);
     expect(output.text).toContain('Tool "missing" not found');
@@ -253,16 +248,12 @@ describe('toolsCommand', () => {
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({ 'tools.disabled': ['code-editor'] }),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'enable code-editor');
+    await createCommand(mockContext).action!(mockContext, 'enable code-editor');
 
     expect(settings.get('tools.disabled')).toStrictEqual([]);
     expect(settings.get('tools.allowed')).toStrictEqual([]);
@@ -275,19 +266,12 @@ describe('toolsCommand', () => {
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({
-            'tools.disabled': ['code-editor'],
-            'tools.allowed': ['file-reader'],
-          }),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'enable code-editor');
+    await createCommand(mockContext).action!(mockContext, 'enable code-editor');
 
     expect(settings.get('tools.disabled')).toStrictEqual([]);
     expect(settings.get('tools.allowed')).toStrictEqual(
@@ -301,22 +285,20 @@ describe('toolsCommand', () => {
 
     const mockContext = createMockCommandContext({
       services: {
-        agent: createMockAgent(),
-        config: {
-          getSettingsService: () => settings,
-          getEphemeralSettings: () => ({ 'tools.disabled': ['file-reader'] }),
-        },
+        agent: createMockAgent(mockTools, undefined, settings),
       },
       ui: { addItem: vi.fn() },
     });
 
-    await toolsCommand.action!(mockContext, 'enable file-reader');
+    await createCommand(mockContext).action!(mockContext, 'enable file-reader');
 
-    (mockContext.ui.addItem as Mock<(...args: never[]) => unknown>).mockClear();
-    await toolsCommand.action!(mockContext, 'list');
+    (
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
+    ).mockClear();
+    await createCommand(mockContext).action!(mockContext, 'list');
 
     const output = (
-      mockContext.ui.addItem as Mock<(...args: never[]) => unknown>
+      mockContext.ui.addItem as Mock<CommandOwnerFixture['ui']['addItem']>
     ).mock.calls[0][0].text;
     expect(output).toContain('File Reader [enabled]');
     expect(output).toContain('Code Editor [enabled]');

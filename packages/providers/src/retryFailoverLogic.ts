@@ -1,17 +1,18 @@
+import type { ProviderRetryOperations } from '@vybestack/llxprt-code-core/runtime/contracts/ProviderRetryOperations.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {
-  BucketFailoverHandler,
-  FailoverContext,
-} from '@vybestack/llxprt-code-core/config/config.js';
+import type { FailoverContext } from '@vybestack/llxprt-code-core/config/config.js';
+import type { GenerateChatOptions } from './IProvider.js';
 import { raceWithAbort } from './utils/abortSignal.js';
 import { resetRetryErrorCounters } from './retryErrorClassification.js';
 import { resolveFailoverReason } from './retryDelayPolicy.js';
+import { getDelayDuration } from './retryAfterHeader.js';
 import { permitsBucketFailover } from './errors.js';
+import { isQuotaExhaustionError } from './utils/quotaExhaustion.js';
 import {
   decodeRetryFailure,
   type RetryFailure,
@@ -21,6 +22,64 @@ import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.
 export type RetryAction =
   | { type: 'throw'; error: unknown }
   | { type: 'continue' };
+
+export function bucketRejectionReason(
+  error: unknown,
+): NonNullable<FailoverContext['triggeringReason']> {
+  const failure = decodeRetryFailure(error);
+  switch (failure.kind) {
+    case 'rate_limit':
+      return isQuotaExhaustionError(failure.cause)
+        ? 'quota-exhausted'
+        : 'rate-limited';
+    case 'auth':
+      return 'auth-rejected';
+    case 'payment':
+      return 'payment';
+    default:
+      return 'provider-failed';
+  }
+}
+
+/**
+ * The rejection is about this credential (its quota, billing or
+ * authorization), not about the provider, so another credential is not
+ * expected to hit it too.
+ */
+export function isCredentialSpecificReason(
+  reason: FailoverContext['triggeringReason'],
+): boolean {
+  return (
+    reason === 'quota-exhausted' ||
+    reason === 'payment' ||
+    reason === 'auth-rejected'
+  );
+}
+
+/**
+ * Backoff before the first send on the slot a failover moved to. A
+ * credential's own rejection (quota, payment, auth) says nothing about the
+ * next credential, so a fresh slot is tried at once (0). A provider-wide error
+ * keeps the #1564 backoff, Retry-After included. Going back to a slot this
+ * request already sent on backs off like a same-slot retry, ignoring the other
+ * slot's Retry-After, and grows the delay for the next revisit.
+ */
+export function consumeSwitchedSendDelay(
+  operations: Pick<ProviderRetryOperations, 'readLastSwitchRevisited'>,
+  state: { currentDelay: number },
+  rejection: { readonly error: unknown; readonly credentialSpecific: boolean },
+  maxDelayMs: number,
+): number {
+  const revisit = operations.readLastSwitchRevisited?.() === true;
+  if (!revisit && rejection.credentialSpecific) return 0;
+  const ms = getDelayDuration(
+    revisit ? undefined : rejection.error,
+    state.currentDelay,
+  );
+  if (revisit)
+    state.currentDelay = Math.min(maxDelayMs, state.currentDelay * 2);
+  return ms;
+}
 
 export interface FailoverState {
   consecutive429s: number;
@@ -33,6 +92,11 @@ export interface FailoverState {
 
 export interface FailoverFlags {
   is429: boolean;
+  /**
+   * The provider's own error body says this account's quota is exhausted
+   * (not merely that it is throttled). A same-slot retry cannot succeed.
+   */
+  isQuotaExhausted: boolean;
   is402: boolean;
   isAuthError: boolean;
   isNetworkError: boolean;
@@ -51,7 +115,9 @@ export function shouldFailoverNow(
   state: FailoverState,
   maxAttempts: number,
   error: unknown,
-  bucketFailoverHandler: BucketFailoverHandler | undefined,
+  bucketFailoverHandler:
+    | Pick<GenerateChatOptions, 'tryBucketFailover' | 'readFailoverBuckets'>
+    | undefined,
   failoverThreshold: number,
 ): boolean {
   if (state.attempt >= maxAttempts) return false;
@@ -83,6 +149,8 @@ export function flagsFromFailure(failure: RetryFailure): FailoverFlags {
       failure.kind === 'rate_limit' ||
       failure.kind === 'overload' ||
       inBandServer,
+    isQuotaExhausted:
+      failure.kind === 'rate_limit' && isQuotaExhaustionError(failure.cause),
     is402: failure.kind === 'payment',
     isAuthError: failure.kind === 'auth',
     isNetworkError: failure.kind === 'network',
@@ -95,18 +163,21 @@ export function flagsFromFailure(failure: RetryFailure): FailoverFlags {
  * consecutive error counts and the failover threshold.
  */
 export function shouldAttemptFailover(
-  bucketFailoverHandler: BucketFailoverHandler | undefined,
+  bucketFailoverHandler:
+    | Pick<GenerateChatOptions, 'tryBucketFailover' | 'readFailoverBuckets'>
+    | undefined,
   flags: FailoverFlags,
   state: FailoverState,
   failoverThreshold: number,
 ): boolean {
-  if (bucketFailoverHandler === undefined) {
+  if (bucketFailoverHandler?.tryBucketFailover === undefined) {
     return false;
   }
+  if (bucketFailoverHandler.readFailoverBuckets?.().length === 0) return false;
   if (flags.is429 && state.consecutive429s > failoverThreshold) {
     return true;
   }
-  if (flags.is402) {
+  if (flags.isQuotaExhausted || flags.is402) {
     return true;
   }
   if (flags.isAuthError && state.consecutiveAuthErrors > 1) {
@@ -133,10 +204,11 @@ export async function attemptBucketFailover(
   isNetworkError: boolean,
   is5xxServerError: boolean,
   state: FailoverState,
-  bucketFailoverHandler: BucketFailoverHandler,
+  bucketFailoverHandler: ProviderRetryOperations,
   authRetryTimeoutMs: number,
   signal: AbortSignal | undefined,
   logger: DebugLogger,
+  triggeringReason?: FailoverContext['triggeringReason'],
 ): Promise<'continue' | 'exhausted'> {
   const failoverReason = resolveFailoverReason(
     is429,
@@ -151,6 +223,7 @@ export async function attemptBucketFailover(
 
   const failoverContext: FailoverContext = {
     triggeringStatus: errorStatus,
+    triggeringReason,
     authRetryTimeoutMs,
     signal,
   };
@@ -158,7 +231,7 @@ export async function attemptBucketFailover(
   let failoverResult: boolean;
   try {
     failoverResult = await raceWithAbort(
-      bucketFailoverHandler.tryFailover(failoverContext),
+      bucketFailoverHandler.tryBucketFailover!(failoverContext),
       signal,
     );
   } catch (failoverError) {

@@ -9,18 +9,13 @@
  * the main wrapper file under the lint line budget.
  */
 
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import {
-  logTokenUsage,
-  logApiResponse,
-  logConversationResponse,
-} from '@vybestack/llxprt-code-telemetry/telemetry/loggers.js';
+import type { ProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
+
 import {
   TokenUsageEvent,
   ApiResponseEvent,
   ConversationResponseEvent,
 } from '@vybestack/llxprt-code-core/telemetry/types.js';
-import { getConversationFileWriter } from '@vybestack/llxprt-code-storage/storage/ConversationFileWriter.js';
 import type { TokenCounts } from './tokenCounts.js';
 
 export type ResponseTokenCounts = TokenCounts & {
@@ -36,11 +31,12 @@ export interface AttemptTelemetryMeta {
   hasUsage: boolean;
   /** Monotonic timestamp (ms) when the attempt started */
   startMs?: number;
+  refusalCategory?: string | null;
 }
 
 /** Emit API response telemetry for local /stats tracking and SDK export. */
 export function emitMetricsTelemetry(
-  config: Config | undefined,
+  config: ProviderRequestDiagnostics | undefined,
   tokenCounts: ResponseTokenCounts,
   modelName: string,
   duration: number,
@@ -85,8 +81,9 @@ export function emitMetricsTelemetry(
       event as ApiResponseEvent & { usage_metadata_present?: boolean }
     ).usage_metadata_present = attemptMeta.hasUsage;
   }
+  event.refusal_category = attemptMeta?.refusalCategory;
   event.provider_owned = true;
-  logApiResponse(config, event);
+  config.recordApiResponse(event);
 }
 
 export interface ResponseTelemetryContext {
@@ -98,7 +95,7 @@ export interface ResponseTelemetryContext {
 
 /** Emit token usage and API response telemetry events. */
 export function emitResponseTelemetry(
-  config: Config,
+  config: ProviderRequestDiagnostics,
   tokenCounts: ResponseTokenCounts,
   modelName: string | undefined,
   promptId: string,
@@ -115,8 +112,7 @@ export function emitResponseTelemetry(
     tokenCounts.thoughts_token_count +
     tokenCounts.tool_token_count;
 
-  logTokenUsage(
-    config,
+  config.recordTokenUsage(
     new TokenUsageEvent(
       ctx.providerName,
       ctx.conversationId,
@@ -166,13 +162,14 @@ export function emitResponseTelemetry(
   if (!success && error != null) {
     apiResponseEvent.error = String(error);
   }
+  apiResponseEvent.refusal_category = attemptMeta?.refusalCategory;
   apiResponseEvent.provider_owned = true;
-  logApiResponse(config, apiResponseEvent);
+  config.recordApiResponse(apiResponseEvent);
 }
 
 /** Write conversation response event to telemetry and disk. */
 export async function writeConversationLog(
-  config: Config,
+  config: ProviderRequestDiagnostics,
   redactedContent: string,
   promptId: string,
   duration: number,
@@ -190,15 +187,18 @@ export async function writeConversationLog(
     success,
     error != null ? String(error) : undefined,
   );
-  logConversationResponse(config, event);
+  config.recordConversationResponse(event);
 
-  const fileWriter = getConversationFileWriter(config.getConversationLogPath());
-  await fileWriter.writeResponse(ctx.providerName, redactedContent, {
-    conversationId: ctx.conversationId,
-    turnNumber: ctx.turnNumber,
-    promptId,
-    duration,
-    success,
-    error: error != null ? String(error) : undefined,
-  });
+  await config.conversationFileWriter.writeResponse(
+    ctx.providerName,
+    redactedContent,
+    {
+      conversationId: ctx.conversationId,
+      turnNumber: ctx.turnNumber,
+      promptId,
+      duration,
+      success,
+      error: error != null ? String(error) : undefined,
+    },
+  );
 }

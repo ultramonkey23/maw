@@ -3,43 +3,21 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type {
+  LoadRegisteredCommands,
+  SubscribeCommandChanges,
+} from '../../services/commandRegistryOperations.js';
 
 import { useShallowMemo } from './useShallowMemo.js';
-import type { CliUiRuntime } from '../cliUiRuntime.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import process from 'node:process';
-import * as path from 'node:path';
-import type { RecordingIntegration, Todo } from '@vybestack/llxprt-code-core';
-import type { Agent } from '@vybestack/llxprt-code-agents';
-import {
-  addMCPStatusChangeListener,
-  removeMCPStatusChangeListener,
-} from '@vybestack/llxprt-code-mcp';
-import {
-  CoreEvent,
-  coreEvents,
-  GitService,
-  IdeClient,
-  Logger,
-  SubagentManager,
-} from '@vybestack/llxprt-code-core';
-import { ProfileManager, Storage } from '@vybestack/llxprt-code-settings';
+import { type Todo } from '@vybestack/llxprt-code-core';
 import type { UseHistoryManagerReturn } from './useHistoryManager.js';
-import type { RecordingSwapCallbacks } from '../../services/performResume.js';
 import type { Message, HistoryItemWithoutId } from '../types.js';
 import { MessageType } from '../types.js';
-import type { LoadedSettings } from '../../config/settings.js';
 import type { CommandContext, SlashCommand } from '../commands/types.js';
-import { CommandService } from '../../services/CommandService.js';
-import { BuiltinCommandLoader } from '../../services/BuiltinCommandLoader.js';
-import { FileCommandLoader } from '../../services/FileCommandLoader.js';
-import { McpPromptLoader } from '../../services/McpPromptLoader.js';
-import type { ICommandLoader } from '../../services/types.js';
+import type { BuiltinCommandOwners } from '../../services/BuiltinCommandLoader.js';
 import type { ExtensionUpdateState } from '../state/extensions.js';
-import {
-  slashCommandLogger,
-  type SlashCommandProcessorActions,
-} from './slashCommandProcessor.js';
+import type { SlashCommandProcessorActions } from './slashCommandProcessor.js';
 
 interface TodoContextValue {
   todos: Todo[];
@@ -48,13 +26,6 @@ interface TodoContextValue {
 }
 
 interface CommandContextInputs {
-  config: CliUiRuntime | null;
-  agent: Agent | null;
-  settings: LoadedSettings;
-  gitService: GitService | undefined;
-  logger: Logger;
-  profileManager: ProfileManager | undefined;
-  subagentManager: SubagentManager | undefined;
   addItem: UseHistoryManagerReturn['addItem'];
   clearItems: UseHistoryManagerReturn['clearItems'];
   loadHistory: UseHistoryManagerReturn['loadHistory'];
@@ -70,15 +41,15 @@ interface CommandContextInputs {
   reloadCommands: () => void;
   extensionsUpdateState: Map<string, ExtensionUpdateState>;
   todoContext: TodoContextValue | undefined;
-  recordingIntegration: RecordingIntegration | undefined;
-  recordingSwapCallbacks: RecordingSwapCallbacks | undefined;
   stats: {
     stats: CommandContext['session']['stats'];
     updateHistoryTokenCount: (count: number) => void;
   };
 }
 
-function convertMessageToHistoryItem(message: Message): HistoryItemWithoutId {
+export function convertMessageToHistoryItem(
+  message: Message,
+): HistoryItemWithoutId {
   switch (message.type) {
     case MessageType.ABOUT:
       return {
@@ -115,40 +86,6 @@ function convertMessageToHistoryItem(message: Message): HistoryItemWithoutId {
         text: message.content,
       };
   }
-}
-
-export function useManagers(config: CliUiRuntime | null): {
-  gitService: GitService | undefined;
-  logger: Logger;
-  profileManager: ProfileManager | undefined;
-  subagentManager: SubagentManager | undefined;
-} {
-  const gitService = useMemo(() => {
-    if (!config?.getProjectRoot()) return undefined;
-    return new GitService(config.getProjectRoot(), config.storage);
-  }, [config]);
-  const logger = useMemo(
-    () =>
-      new Logger(
-        config?.getSessionId() ?? '',
-        config?.storage ?? new Storage(process.cwd()),
-      ),
-    [config],
-  );
-  const profileManager = useMemo(() => {
-    if (!config) return undefined;
-    return new ProfileManager(
-      path.join(Storage.getGlobalConfigDir(), 'profiles'),
-    );
-  }, [config]);
-  const subagentManager = useMemo(() => {
-    if (!config || !profileManager) return undefined;
-    return new SubagentManager(
-      path.join(Storage.getGlobalConfigDir(), 'subagents'),
-      profileManager,
-    );
-  }, [config, profileManager]);
-  return { gitService, logger, profileManager, subagentManager };
 }
 
 export function usePendingHistory(
@@ -193,15 +130,6 @@ export function useCommandContext(
   return useShallowMemo(
     (): CommandContext => ({
       signal: NEVER_ABORTED_SIGNAL,
-      services: {
-        config: inputs.config,
-        agent: inputs.agent,
-        settings: inputs.settings,
-        git: inputs.gitService,
-        logger: inputs.logger,
-        profileManager: inputs.profileManager,
-        subagentManager: inputs.subagentManager,
-      },
       ui: buildCommandContextUi(inputs),
       session: {
         stats: inputs.stats.stats,
@@ -209,8 +137,6 @@ export function useCommandContext(
         isProcessing: inputs.localIsProcessing,
       },
       todoContext: inputs.todoContext,
-      recordingIntegration: inputs.recordingIntegration,
-      recordingSwapCallbacks: inputs.recordingSwapCallbacks,
     }),
     {
       ...inputs,
@@ -250,79 +176,27 @@ function buildCommandContextUi(
 }
 
 export function useCommandReload(
-  config: CliUiRuntime | null,
+  owners: BuiltinCommandOwners,
+  load: LoadRegisteredCommands,
+  subscribe: SubscribeCommandChanges,
   reloadTrigger: number,
   isConfigInitialized: boolean,
   reloadCommands: () => void,
   setCommands: (commands: readonly SlashCommand[]) => void,
 ): void {
-  useEffect(
-    () => subscribeToExternalCommandChanges(config, reloadCommands),
-    [config, reloadCommands],
-  );
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  useEffect(() => subscribe(reloadCommands), [subscribe, reloadCommands]);
   useEffect(() => {
     const controller = new AbortController();
-    void loadSlashCommands(config, controller.signal, setCommands);
-    return () => {
-      controller.abort();
-    };
-  }, [config, reloadTrigger, isConfigInitialized, setCommands]);
-}
-
-function subscribeToExternalCommandChanges(
-  config: CliUiRuntime | null,
-  reloadCommands: () => void,
-): (() => void) | undefined {
-  if (!config) return undefined;
-  const listener = () => {
-    reloadCommands();
-  };
-  void IdeClient.getInstance().then((client) => {
-    client.addStatusChangeListener(listener);
-  });
-  addMCPStatusChangeListener(listener);
-  coreEvents.on(CoreEvent.FolderTrustChanged, listener);
-  return () => {
-    void IdeClient.getInstance().then((client) => {
-      client.removeStatusChangeListener(listener);
-    });
-    removeMCPStatusChangeListener(listener);
-    coreEvents.off(CoreEvent.FolderTrustChanged, listener);
-  };
-}
-
-function shouldUseBuiltinCommandsOnly(): boolean {
-  return process.env.LLXPRT_CODE_BUILTIN_COMMANDS_ONLY === 'true';
-}
-
-export function loadBuiltinSlashCommandsForTesting(
-  config: CliUiRuntime | null,
-): readonly SlashCommand[] {
-  return new BuiltinCommandLoader(config).loadCommandsSync();
-}
-
-async function loadSlashCommands(
-  config: CliUiRuntime | null,
-  signal: AbortSignal,
-  setCommands: (commands: readonly SlashCommand[]) => void,
-): Promise<void> {
-  try {
-    const loaders: ICommandLoader[] = [new BuiltinCommandLoader(config)];
-    if (!shouldUseBuiltinCommandsOnly()) {
-      loaders.unshift(new McpPromptLoader(config));
-      loaders.push(new FileCommandLoader(config));
-    }
-    const commandService = await CommandService.create(loaders, signal);
-    if (!signal.aborted) {
-      setCommands(commandService.getCommands());
-    }
-  } catch (error) {
-    if (!signal.aborted) {
-      slashCommandLogger.error(
-        () => 'Failed to initialize slash commands',
-        error,
-      );
-      setCommands([]);
-    }
-  }
+    void (async () => {
+      try {
+        const commands = await load(owners, controller.signal);
+        if (!controller.signal.aborted) setCommands(commands);
+      } catch (error) {
+        if (!controller.signal.aborted) setFailure({ error });
+      }
+    })();
+    return () => controller.abort();
+  }, [owners, load, reloadTrigger, isConfigInitialized, setCommands]);
+  if (failure !== null) throw failure.error;
 }

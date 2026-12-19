@@ -1,3 +1,4 @@
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -17,13 +18,11 @@
  */
 
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import {
   CodexOAuthTokenSchema,
   type IOAuthSettingsProvider,
 } from '@vybestack/llxprt-code-auth';
 import type { TokenStore } from './types.js';
-import { isAuthOnlyEnabled } from './auth-utils.js';
 import type { CodexRateLimitResetCreditsResponse } from '../openai/codexRateLimitReset.js';
 
 const logger = new DebugLogger('llxprt:oauth:provider-usage');
@@ -37,6 +36,7 @@ const logger = new DebugLogger('llxprt:oauth:provider-usage');
  * @param bucket - Bucket to fetch usage for (required; caller resolves default)
  */
 export async function getAnthropicUsageInfo(
+  requestFetch: NetworkFetch,
   tokenStore: TokenStore,
   bucket?: string,
 ): Promise<Record<string, unknown> | null> {
@@ -51,7 +51,7 @@ export async function getAnthropicUsageInfo(
     const { fetchAnthropicUsage } = await import(
       '@vybestack/llxprt-code-providers'
     );
-    return await fetchAnthropicUsage(token.access_token);
+    return await fetchAnthropicUsage(requestFetch, token.access_token);
   } catch (error) {
     logger.debug(
       `Error fetching Anthropic usage info for bucket ${bucketToUse}:`,
@@ -61,7 +61,8 @@ export async function getAnthropicUsageInfo(
   }
 }
 
-async function fetchAndStoreAnthropicUsage(
+async function fetchAndStoreTokenUsage(
+  providerLabel: string,
   bucket: string,
   accessToken: string,
   fetchFn: (
@@ -77,7 +78,7 @@ async function fetchAndStoreAnthropicUsage(
     }
   } catch (error) {
     logger.debug(
-      `Error fetching Anthropic usage info for bucket ${bucket}:`,
+      `Error fetching ${providerLabel} usage info for bucket ${bucket}:`,
       error,
     );
   }
@@ -117,6 +118,7 @@ async function fetchAndStoreCodexUsage(
  * @param tokenStore - Token store to read from
  */
 export async function getAllAnthropicUsageInfo(
+  requestFetch: NetworkFetch,
   tokenStore: TokenStore,
 ): Promise<Map<string, Record<string, unknown>>> {
   const result = new Map<string, Record<string, unknown>>();
@@ -139,10 +141,53 @@ export async function getAllAnthropicUsageInfo(
       token.expiry > nowInSeconds &&
       token.access_token.startsWith('sk-ant-oat01-')
     ) {
-      await fetchAndStoreAnthropicUsage(
+      await fetchAndStoreTokenUsage(
+        'Anthropic',
         bucket,
         token.access_token,
-        fetchAnthropicUsage,
+        (token) => fetchAnthropicUsage(requestFetch, token),
+        result,
+        logger,
+      );
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Get Antigravity usage information for all authenticated buckets.
+ * Returns a map of bucket name to usage info for all buckets that have
+ * valid, non-expired OAuth tokens.
+ *
+ * @param tokenStore - Token store to read from
+ */
+export async function getAllAntigravityUsageInfo(
+  requestFetch: NetworkFetch,
+  tokenStore: TokenStore,
+): Promise<Map<string, Record<string, unknown>>> {
+  const result = new Map<string, Record<string, unknown>>();
+
+  const buckets = await tokenStore.listBuckets('google-antigravity');
+  const bucketsToCheck = buckets.length > 0 ? buckets : ['default'];
+
+  const { fetchAntigravityUsage } = await import(
+    '@vybestack/llxprt-code-providers'
+  );
+
+  for (const bucket of bucketsToCheck) {
+    const token = await tokenStore.getToken('google-antigravity', bucket);
+    if (!token) {
+      continue;
+    }
+
+    const nowInSeconds = Math.floor(Date.now() / 1000);
+    if (token.expiry > nowInSeconds) {
+      await fetchAndStoreTokenUsage(
+        'Antigravity',
+        bucket,
+        token.access_token,
+        (token) => fetchAntigravityUsage(requestFetch, token),
         result,
         logger,
       );
@@ -161,8 +206,9 @@ export async function getAllAnthropicUsageInfo(
  * @param config - Optional Config for base-url resolution
  */
 export async function getAllCodexUsageInfo(
+  requestFetch: NetworkFetch,
   tokenStore: TokenStore,
-  config?: Config,
+  baseUrl?: string,
 ): Promise<Map<string, Record<string, unknown>>> {
   const result = new Map<string, Record<string, unknown>>();
 
@@ -185,7 +231,7 @@ export async function getAllCodexUsageInfo(
         : undefined;
 
     if (token.expiry > nowInSeconds && accountId) {
-      const runtimeBaseUrl = config?.getEphemeralSetting('base-url');
+      const runtimeBaseUrl = baseUrl;
       const codexBaseUrl =
         typeof runtimeBaseUrl === 'string' && runtimeBaseUrl.trim() !== ''
           ? runtimeBaseUrl
@@ -195,7 +241,8 @@ export async function getAllCodexUsageInfo(
         token.access_token,
         accountId,
         codexBaseUrl,
-        fetchCodexUsage,
+        (token, accountId, baseUrl) =>
+          fetchCodexUsage(requestFetch, token, accountId, baseUrl),
         result,
         logger,
       );
@@ -240,8 +287,9 @@ async function fetchAndStoreCodexResetCredits(
  * @param config - Optional Config for base-url resolution
  */
 export async function getAllCodexRateLimitResetCredits(
+  requestFetch: NetworkFetch,
   tokenStore: TokenStore,
-  config?: Config,
+  baseUrl?: string,
 ): Promise<Map<string, CodexRateLimitResetCreditsResponse>> {
   const result = new Map<string, CodexRateLimitResetCreditsResponse>();
 
@@ -254,7 +302,7 @@ export async function getAllCodexRateLimitResetCredits(
 
   // The base-url does not depend on the bucket, so resolve it once before the
   // loop instead of recomputing it per iteration.
-  const runtimeBaseUrl = config?.getEphemeralSetting('base-url');
+  const runtimeBaseUrl = baseUrl;
   const codexBaseUrl =
     typeof runtimeBaseUrl === 'string' && runtimeBaseUrl.trim() !== ''
       ? runtimeBaseUrl
@@ -279,7 +327,13 @@ export async function getAllCodexRateLimitResetCredits(
         parsedToken.data.access_token,
         parsedToken.data.account_id,
         codexBaseUrl,
-        fetchCodexRateLimitResetCredits,
+        (token, accountId, baseUrl) =>
+          fetchCodexRateLimitResetCredits(
+            requestFetch,
+            token,
+            accountId,
+            baseUrl,
+          ),
         result,
         logger,
       );
@@ -306,22 +360,13 @@ export async function getAllCodexRateLimitResetCredits(
 export async function getHigherPriorityAuth(
   providerName: string,
   settings: IOAuthSettingsProvider | undefined,
-  settingsReader?: { get(key: string): unknown },
+  authOnly: boolean = false,
 ): Promise<string | null> {
   if (!settings) {
     return null;
   }
 
-  try {
-    if (settingsReader) {
-      const authOnly = isAuthOnlyEnabled(settingsReader.get('authOnly'));
-      if (authOnly) {
-        return null;
-      }
-    }
-  } catch {
-    // Settings reader failed (subagent/test context) — skip authOnly check
-  }
+  if (authOnly) return null;
 
   if (settings.getProviderApiKey(providerName)) {
     return 'API Key';

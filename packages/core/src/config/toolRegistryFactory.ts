@@ -1,3 +1,10 @@
+import type { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import type {
+  GitHubReportOperations,
+  RegistryPolicy,
+  ToolExecutionPolicy,
+} from '@vybestack/llxprt-code-tools';
+import type { NetworkFetch } from '../utils/fetch.js';
 /**
  * Tool registry factory — extracted from Config.createToolRegistry().
  *
@@ -5,65 +12,71 @@
  * applying coreTools/excludeTools governance.
  */
 
-import path from 'node:path';
+import type {
+  WorkspaceIgnoreOperations,
+  WorkspacePathOperations,
+  WorkspaceScanOperations,
+  WorkspaceTextOperations,
+} from '../services/workspace-filesystem-owner.js';
 
-import { ToolRegistry } from '@vybestack/llxprt-code-tools';
-import { Storage } from '@vybestack/llxprt-code-settings';
 import {
+  ASTEditTool,
+  ASTReadFileTool,
+  ApplyPatchTool,
+  AstGrepTool,
+  CheckAsyncTasksTool,
+  CodeSearchTool,
   DeleteLineRangeTool,
+  DirectWebFetchTool,
+  EditTool,
+  ExaWebSearchTool,
+  GenerateImageTool,
+  GithubTool,
   GlobTool,
   GrepTool,
   InsertAtLineTool,
   LSTool,
+  ListSubagentsTool,
+  MemoryTool,
   ReadFileTool,
   ReadLineRangeTool,
   ReadManyFilesTool,
   RipGrepTool,
-  WriteFileTool,
-  AstGrepTool,
-  StructuralAnalysisTool,
-  ASTEditTool,
-  ASTReadFileTool,
-  EditTool,
-  ApplyPatchTool,
-  TodoWrite,
-  TodoRead,
-  TodoPause,
-  ListSubagentsTool,
-  CheckAsyncTasksTool,
-  ExaWebSearchTool,
-  GithubTool,
-  CodeSearchTool,
-  DirectWebFetchTool,
-  MemoryTool,
   ShellTool,
-  GenerateImageTool,
+  StructuralAnalysisTool,
+  TodoPause,
+  TodoRead,
+  TodoWrite,
+  ToolRegistry,
+  WriteFileTool,
 } from '@vybestack/llxprt-code-tools';
 import { resolveImageDimensionBudget } from '@vybestack/llxprt-code-tools/utils/imageDimensionBudget.js';
 
-import { CoreToolHostAdapter } from '../tools-adapters/CoreToolHostAdapter.js';
+import type {
+  AnyDeclarativeTool,
+  ILspService,
+} from '@vybestack/llxprt-code-tools';
+import type { MessageBus } from '../confirmation-bus/message-bus.js';
+import type { ImageOperationRunner } from '../services/image/imageCapability.js';
+import { ImageOperationError } from '../services/image/imageOperation.js';
+import type {
+  ProfileDefinitionReads,
+  SubagentDefinitionReads,
+} from '../services/workspace-definition-owner.js';
+import type { WorkspaceIdePort } from '../services/workspace-ide-owner.js';
+import type { WorkspaceTrustReadPort } from '../services/workspace-trust-reader.js';
+import { CoreAsyncTaskServiceAdapter } from '../tools-adapters/CoreAsyncTaskServiceAdapter.js';
 import { CoreIdeServiceAdapter } from '../tools-adapters/CoreIdeServiceAdapter.js';
-import { CoreLspServiceAdapter } from '../tools-adapters/CoreLspServiceAdapter.js';
-import { CoreToolKeyStorageAdapter } from '../tools-adapters/CoreToolKeyStorageAdapter.js';
-import { coreStorageServiceAdapter } from '../tools-adapters/CoreStorageServiceAdapter.js';
 import { CoreMessageBusAdapter } from '../tools-adapters/CoreMessageBusAdapter.js';
 import { CoreShellToolHostAdapter } from '../tools-adapters/CoreShellToolHostAdapter.js';
-import { CoreSubagentServiceAdapter } from '../tools-adapters/CoreSubagentServiceAdapter.js';
-import { CoreAsyncTaskServiceAdapter } from '../tools-adapters/CoreAsyncTaskServiceAdapter.js';
-import { CoreToolRegistryHostAdapter } from '../tools-adapters/CoreToolRegistryHostAdapter.js';
+import { CoreStorageServiceAdapter } from '../tools-adapters/CoreStorageServiceAdapter.js';
 import { CoreTodoServiceAdapter } from '../tools-adapters/CoreTodoServiceAdapter.js';
-import { runImageOperation } from '../services/image/imageOperationDispatch.js';
-import type { ImageOperationBackend } from '../services/image/imageOperation.js';
-import { ProfileManager } from '@vybestack/llxprt-code-settings';
-import { SubagentManager } from './subagentManager.js';
-import type { MessageBus } from '../confirmation-bus/message-bus.js';
-import type { SubagentSchedulerFactory } from '../core/subagentTypes.js';
-import type { AsyncTaskManager } from '../services/asyncTaskManager.js';
-import type { ShellJobManager } from '../services/shellJobManager.js';
-import { AsyncWorkFacade } from '../services/asyncWorkFacade.js';
-import type { AnyDeclarativeTool } from '@vybestack/llxprt-code-tools';
+import { CoreToolHostAdapter } from '../tools-adapters/CoreToolHostAdapter.js';
+import { ToolKeyStorage } from '../tools/tool-key-storage.js';
+import { CoreToolKeyStorageAdapter } from '../tools-adapters/CoreToolKeyStorageAdapter.js';
+import { CoreToolRegistryHostAdapter } from '../tools-adapters/CoreToolRegistryHostAdapter.js';
+import { SubagentCatalog } from '../tools-adapters/subagentCatalog.js';
 import type { Config } from './config.js';
-import type { ConfigBaseCore } from './configBaseCore.js';
 
 /**
  * @plan PLAN-20260610-ISSUE1592.P01
@@ -94,23 +107,9 @@ export interface TaskToolRegistration {
   /** static ToolClass.Name ('task') — becomes ToolRecord.displayName; also matched by allow-list */
   readonly staticName: string;
   /** Constructor args builder, stored in ToolRecord.args */
-  buildArgs(config: unknown, taskToolArgs: TaskToolArgs): unknown[];
-  /** Create a tool instance */
-  create(config: unknown, args: TaskToolArgs): AnyDeclarativeTool;
-}
-
-/** TaskTool dependencies argument shape */
-export interface TaskToolArgs {
-  profileManager: ProfileManager | undefined;
-  subagentManager: SubagentManager | undefined;
-  schedulerFactoryProvider: () => SubagentSchedulerFactory | undefined;
-  getAsyncTaskManager: () => AsyncTaskManager | undefined;
-  /**
-   * Required session/runtime MessageBus threaded into the SubagentOrchestrator so
-   * non-interactive subagent tool execution can satisfy
-   * Config.getOrCreateScheduler's explicit MessageBus dependency (Issue #2312).
-   */
-  messageBus: MessageBus;
+  buildArgs(): unknown[];
+  /** Create a tool instance already bound to its session. */
+  create(): AnyDeclarativeTool;
 }
 
 /** Tool record for settings UI */
@@ -128,37 +127,58 @@ export interface ToolRegistryHost {
   getCoreTools(): string[] | undefined;
   getExcludeTools(): string[] | undefined;
   getUseRipgrep(): boolean;
-  getProfileManager(): ProfileManager | undefined;
-  setProfileManager(pm: ProfileManager): void;
-  getSubagentManager(): SubagentManager | undefined;
-  setSubagentManager(sm: SubagentManager): void;
-  getInteractiveSubagentSchedulerFactory():
-    | SubagentSchedulerFactory
-    | undefined;
-  getAsyncTaskManager(): AsyncTaskManager | undefined;
-  getShellJobManager(): ShellJobManager | undefined;
   /**
    * @plan PLAN-20260610-ISSUE1592.P01
    * @requirement REQ-INV-003
    * Returns the injected TaskToolRegistration, or undefined to use core-local default.
    */
-  getTaskToolRegistration(): TaskToolRegistration | undefined;
-  /**
-   * Returns the injected image-backend resolver closure (used by the common
-   * image-operation runner's `resolveBackend` dependency, NOT by
-   * GenerateImageTool directly), or undefined/null to register the runner with
-   * a null resolver (graceful "unavailable").
-   *
-   * The type is intentionally loose (`unknown`) so core does not need to
-   * import the providers package; the runner's own dependency injection
-   * enforces the structural contract at the composition root.
-   */
-  getImageBackendResolver?(): (() => unknown) | null | undefined;
+}
+
+/** Workspace filesystem, trust and definition readers tool construction needs. */
+export interface ToolRegistryWorkspace {
+  readonly paths: WorkspacePathOperations;
+  readonly files: WorkspaceTextOperations;
+  readonly ignore: WorkspaceIgnoreOperations;
+  readonly scans: WorkspaceScanOperations;
+  readonly trust: WorkspaceTrustReadPort;
+}
+
+/** Profile and subagent definition readers tool construction needs. */
+export interface ToolRegistryDefinitions {
+  readonly profiles: ProfileDefinitionReads;
+  readonly subagents: SubagentDefinitionReads;
+}
+
+/**
+ * Everything one registry construction needs.
+ *
+ * Required keys are the ones construction cannot proceed without; the
+ * optional keys describe capabilities a host may legitimately not have (no
+ * IDE, no image backend, no GitHub broker), or defaults.
+ */
+export interface ToolRegistryCreation {
+  readonly config: Config;
+  readonly host: ToolRegistryHost;
+  readonly messageBus: MessageBus;
+  readonly readTaskSchemaPolicy: () => RegistryPolicy;
+  readonly readExecution: () => ToolExecutionPolicy;
+  readonly workspace: ToolRegistryWorkspace;
+  readonly definitions: ToolRegistryDefinitions;
+  /** Absent registration records a disabled task-tool diagnostic; never throws. */
+  readonly registration: TaskToolRegistration | undefined;
+  readonly lspDiagnostics?: ILspService;
+  readonly ide?: WorkspaceIdePort;
+  readonly summarizeOutput?: ToolOutputSummarizer;
+  readonly githubReports?: GitHubReportOperations;
+  readonly imageOperation?: ImageOperationRunner;
+  readonly telemetry?: RootTelemetry;
+  readonly discover?: boolean;
+  readonly requestFetch: NetworkFetch;
 }
 
 function getTaskToolMissingReason(
-  profileManager: ProfileManager | undefined,
-  subagentManager: SubagentManager | undefined,
+  profileManager: ProfileDefinitionReads | undefined,
+  subagentManager: SubagentDefinitionReads | undefined,
 ): string {
   if (profileManager === undefined && subagentManager === undefined) {
     return 'requires profile manager and subagent manager';
@@ -183,10 +203,11 @@ type RegisterCoreToolFn = (
 
 function buildRegisterCoreTool(
   registry: ToolRegistry,
-  effectiveCoreTools: string[] | undefined,
-  excludeTools: string[] | undefined,
+  host: ToolRegistryHost,
   allPotentialTools: ToolRecord[],
 ): RegisterCoreToolFn {
+  const effectiveCoreTools = effectiveRegistryCoreTools(host.getCoreTools());
+  const excludeTools = host.getExcludeTools();
   return (ToolClass: ToolConstructor, ...args: unknown[]) => {
     const className = (ToolClass as { name: string }).name;
     const rawName = (ToolClass as unknown as { Name?: unknown }).Name;
@@ -257,8 +278,8 @@ function pushMissingTaskToolRegistrationRecord(
   allPotentialTools: ToolRecord[],
   effectiveCoreTools: string[] | undefined,
   excludeTools: string[] | undefined,
-  profileManager: ProfileManager | undefined,
-  subagentManager: SubagentManager | undefined,
+  profileManager: ProfileDefinitionReads | undefined,
+  subagentManager: SubagentDefinitionReads | undefined,
 ): void {
   const isEnabled =
     effectiveCoreTools === undefined ||
@@ -307,12 +328,10 @@ function registerTaskTool(
   excludeTools: string[] | undefined,
   allPotentialTools: ToolRecord[],
   registration: TaskToolRegistration,
-  config: unknown,
-  taskToolArgs: TaskToolArgs,
 ): void {
   const className = registration.className;
   const toolName = registration.staticName || className;
-  const args = registration.buildArgs(config, taskToolArgs);
+  const args = registration.buildArgs();
   let isEnabled = true;
   let reason: string | undefined;
 
@@ -344,7 +363,7 @@ function registerTaskTool(
   };
 
   if (isEnabled) {
-    registry.registerTool(registration.create(config, taskToolArgs));
+    registry.registerTool(registration.create());
     toolRecord.isRegistered = true;
     toolRecord.reason = undefined;
   } else if (!reason) {
@@ -354,21 +373,96 @@ function registerTaskTool(
   allPotentialTools.push(toolRecord);
 }
 
-function registerStandardTools(
+function registerMemoryTool(
   registerCoreTool: RegisterCoreToolFn,
   config: Config,
-  host: ToolRegistryHost,
-  messageBus: MessageBus,
+  readExecution: () => ToolExecutionPolicy,
+  messageBusAdapter: CoreMessageBusAdapter,
 ): void {
-  const toolHostAdapter = new CoreToolHostAdapter(config);
-  const ideServiceAdapter = new CoreIdeServiceAdapter(config);
-  const lspServiceAdapter = new CoreLspServiceAdapter(config);
-  const toolKeyStorageAdapter = new CoreToolKeyStorageAdapter();
-  const settingsService = config.getSettingsService();
-  const storageServiceAdapter = coreStorageServiceAdapter;
+  registerCoreTool(MemoryTool, {
+    contextFilename: config.getMemorySettings().filenames[0],
+    storageService: new CoreStorageServiceAdapter(
+      config.globalConfigRoot,
+      config.globalDataRoot,
+    ),
+    canSaveCore: () => readExecution()['model.canSaveCore'] === true,
+    getWorkingDir: () => config.getWorkingDir(),
+    messageBus: messageBusAdapter,
+  });
+}
+
+/** Shell and memory tools share the file-backed workspace and execution policy. */
+interface ShellAndMemoryRegistration {
+  readonly config: Config;
+  readonly paths: WorkspacePathOperations;
+  readonly readExecution: () => ToolExecutionPolicy;
+  readonly summarizeOutput?: ToolOutputSummarizer;
+  readonly messageBusAdapter: CoreMessageBusAdapter;
+}
+
+function registerShellAndMemoryTools(
+  registerCoreTool: RegisterCoreToolFn,
+  input: ShellAndMemoryRegistration,
+): void {
+  const { config, paths, readExecution, summarizeOutput, messageBusAdapter } =
+    input;
+  registerCoreTool(
+    ShellTool,
+    new CoreShellToolHostAdapter(config, paths, readExecution, summarizeOutput),
+    messageBusAdapter,
+  );
+  registerMemoryTool(
+    registerCoreTool,
+    config,
+    readExecution,
+    messageBusAdapter,
+  );
+}
+
+/** Inputs that shape every standard (non-agent) tool registration. */
+interface StandardToolRegistration {
+  readonly config: Config;
+  readonly host: ToolRegistryHost;
+  readonly messageBus: MessageBus;
+  readonly workspace: ToolRegistryWorkspace;
+  readonly toolHostAdapter: CoreToolHostAdapter;
+  readonly readExecution: () => ToolExecutionPolicy;
+  readonly summarizeOutput?: ToolOutputSummarizer;
+  readonly lspDiagnostics?: ILspService;
+  readonly ide?: WorkspaceIdePort;
+  readonly githubReports?: GitHubReportOperations;
+  readonly imageOperation?: ImageOperationRunner;
+  readonly requestFetch: NetworkFetch;
+}
+
+function registerStandardTools(
+  registerCoreTool: RegisterCoreToolFn,
+  input: StandardToolRegistration,
+): void {
+  const {
+    config,
+    host,
+    messageBus,
+    workspace,
+    toolHostAdapter,
+    readExecution,
+    summarizeOutput,
+    lspDiagnostics,
+    ide,
+    githubReports,
+    imageOperation,
+    requestFetch,
+  } = input;
+  const ideServiceAdapter = new CoreIdeServiceAdapter(
+    ide?.openDiff.bind(ide),
+    ide?.readConnection.bind(ide),
+  );
+  const toolKeyStorageAdapter = new CoreToolKeyStorageAdapter(
+    new ToolKeyStorage(),
+  );
   const messageBusAdapter = new CoreMessageBusAdapter(messageBus);
-  const todoServiceAdapter = new CoreTodoServiceAdapter(() =>
-    storageServiceAdapter.getGlobalDataDir(),
+  const todoServiceAdapter = new CoreTodoServiceAdapter(
+    () => config.globalDataRoot,
   );
 
   // Editing tools that need both IDE diff and LSP diagnostic adapters share
@@ -379,7 +473,7 @@ function registerStandardTools(
       ToolClass,
       toolHostAdapter,
       ideServiceAdapter,
-      lspServiceAdapter,
+      lspDiagnostics,
     );
 
   registerCoreTool(LSTool, toolHostAdapter);
@@ -404,62 +498,41 @@ function registerStandardTools(
   registerIdeLspTool(DeleteLineRangeTool);
   registerIdeLspTool(InsertAtLineTool);
   registerIdeLspTool(ApplyPatchTool);
-  registerCoreTool(
-    ShellTool,
-    new CoreShellToolHostAdapter(config),
+  registerShellAndMemoryTools(registerCoreTool, {
+    config,
+    paths: workspace.paths,
+    readExecution,
+    summarizeOutput,
     messageBusAdapter,
-  );
-  registerCoreTool(MemoryTool, {
-    storageService: storageServiceAdapter,
-    settingsService,
-    getWorkingDir: () => config.getWorkingDir(),
-    messageBus: messageBusAdapter,
   });
-  registerCoreTool(ExaWebSearchTool, { keyStorage: toolKeyStorageAdapter });
+
   // Registered only when the CLI layer supplied a broker transport, so a
   // host without the wiring does not advertise a tool it cannot serve.
   // @plan PLAN-20260731-GHBROKER.P15
   // @requirement REQ-003, REQ-008
-  const githubBrokerClient = config.getGitHubBrokerClient();
-  if (githubBrokerClient !== undefined) {
-    registerCoreTool(GithubTool, githubBrokerClient, messageBusAdapter);
+  if (githubReports !== undefined) {
+    registerCoreTool(GithubTool, githubReports, messageBusAdapter, () =>
+      config.getTargetDir(),
+    );
   }
   registerCoreTool(TodoWrite, todoServiceAdapter, toolHostAdapter);
   registerCoreTool(TodoRead, todoServiceAdapter);
   registerCoreTool(TodoPause, todoServiceAdapter, toolHostAdapter);
-  registerCoreTool(CodeSearchTool, {
-    keyStorage: toolKeyStorageAdapter,
-    settingsService,
-  });
-  registerCoreTool(DirectWebFetchTool, toolHostAdapter);
+  registerNetworkTools(
+    registerCoreTool,
+    toolKeyStorageAdapter,
+    toolHostAdapter,
+    readExecution,
+    requestFetch,
+  );
 
-  registerImageTool(registerCoreTool, config, host);
-
-  void CoreIdeServiceAdapter;
-  void CoreLspServiceAdapter;
-}
-
-function resolveBackendFromHost(
-  host: ToolRegistryHost,
-): ImageOperationBackend | null {
-  const resolver = host.getImageBackendResolver?.();
-  if (resolver === null || resolver === undefined) {
-    return null;
-  }
-  const resolved = resolver();
-  // Coerce undefined and any non-object to null so runImageOperation's
-  // `backend === null` capability check always fires the graceful
-  // TOOL_DISABLED path instead of a TypeError (EXECUTION_FAILED).
-  if (resolved === null || typeof resolved !== 'object') {
-    return null;
-  }
-  return resolved as ImageOperationBackend;
+  registerImageTool(registerCoreTool, readExecution, imageOperation);
 }
 
 function registerImageTool(
   registerCoreTool: RegisterCoreToolFn,
-  config: Config,
-  host: ToolRegistryHost,
+  readExecution: () => ToolExecutionPolicy,
+  imageOperation: ImageOperationRunner | undefined,
 ): void {
   registerCoreTool(GenerateImageTool, {
     runImage: (input: {
@@ -467,127 +540,76 @@ function registerImageTool(
       readonly output_path: string;
       readonly input_paths?: readonly string[];
       readonly signal?: AbortSignal;
-    }) =>
-      runImageOperation(
-        {
-          prompt: input.prompt,
-          outputPath: input.output_path,
-          ...(input.input_paths !== undefined
-            ? { inputPaths: input.input_paths }
-            : {}),
-          ...(input.signal !== undefined ? { signal: input.signal } : {}),
-        },
-        {
-          workspaceRoot: config.getTargetDir(),
-          resolveBackend: () => resolveBackendFromHost(host),
-        },
-      ),
+    }) => {
+      if (imageOperation === undefined)
+        throw new ImageOperationError(
+          'No image-capable backend is registered for the current setup.',
+          'capability',
+        );
+      return imageOperation({
+        prompt: input.prompt,
+        outputPath: input.output_path,
+        inputPaths: input.input_paths,
+        signal: input.signal,
+      });
+    },
     getImageDimensionBudget: () =>
-      resolveImageDimensionBudget(config.getEphemeralSettings()),
+      resolveImageDimensionBudget({ ...readExecution() }),
   });
 }
 
-function resolveManagers(host: ToolRegistryHost): {
-  profileManager: ProfileManager;
-  subagentManager: SubagentManager;
-} {
-  let profileManager = host.getProfileManager();
-  if (!profileManager) {
-    const profilesDir = path.join(Storage.getGlobalConfigDir(), 'profiles');
-    profileManager = new ProfileManager(profilesDir);
-    host.setProfileManager(profileManager);
-  }
-
-  let subagentManager = host.getSubagentManager();
-  if (subagentManager === undefined) {
-    const subagentsDir = path.join(Storage.getGlobalConfigDir(), 'subagents');
-    subagentManager = new SubagentManager(subagentsDir, profileManager);
-    host.setSubagentManager(subagentManager);
-  }
-
-  return { profileManager, subagentManager };
+/** Inputs that shape the agent-owned tool registrations. */
+interface AgentToolRegistration {
+  readonly host: ToolRegistryHost;
+  readonly allPotentialTools: ToolRecord[];
+  readonly registry: ToolRegistry;
+  readonly effectiveCoreTools: string[] | undefined;
+  readonly definitions: ToolRegistryDefinitions;
+  /** Absent registration records a disabled task-tool diagnostic; never throws. */
+  readonly registration: TaskToolRegistration | undefined;
 }
 
 function registerAgentTools(
   registerCoreTool: RegisterCoreToolFn,
-  config: Config,
-  profileManager: ProfileManager | undefined,
-  subagentManager: SubagentManager | undefined,
-  host: ToolRegistryHost,
-  allPotentialTools: ToolRecord[],
-  registry: ToolRegistry,
-  effectiveCoreTools: string[] | undefined,
-  messageBus: MessageBus,
+  input: AgentToolRegistration,
 ): void {
+  const {
+    host,
+    allPotentialTools,
+    registry,
+    effectiveCoreTools,
+    definitions,
+    registration,
+  } = input;
   // @plan PLAN-20260610-ISSUE1592.P03
   // @requirement REQ-INV-003
   // Resolve registration from the composition root. If absent, core records a
   // disabled diagnostic entry without importing the agents-owned TaskTool class.
-  const registration = host.getTaskToolRegistration();
 
   if (registration === undefined) {
     pushMissingTaskToolRegistrationRecord(
       allPotentialTools,
       effectiveCoreTools,
       host.getExcludeTools(),
-      profileManager,
-      subagentManager,
+      definitions.profiles,
+      definitions.subagents,
     );
   } else {
-    const taskToolArgs = {
-      profileManager,
-      subagentManager,
-      schedulerFactoryProvider: () =>
-        host.getInteractiveSubagentSchedulerFactory(),
-      getAsyncTaskManager: () => host.getAsyncTaskManager(),
-      messageBus,
-    };
-
-    if (profileManager !== undefined && subagentManager !== undefined) {
-      registerTaskTool(
-        registry,
-        effectiveCoreTools,
-        host.getExcludeTools(),
-        allPotentialTools,
-        registration,
-        config,
-        taskToolArgs,
-      );
-    } else {
-      // Missing-manager path: preserved exactly from today's behavior when the
-      // composition root provides the agents-owned TaskTool registration.
-      const isExcluded = (host.getExcludeTools() ?? []).some(
-        (tool) =>
-          matchesToolIdentifier(tool, TASK_TOOL_CLASS_NAME) ||
-          matchesToolIdentifier(tool, TASK_TOOL_NAME),
-      );
-      const taskToolRecord: ToolRecord = {
-        toolClass: registration.toolClass,
-        toolName: TASK_TOOL_CLASS_NAME,
-        displayName: registration.staticName,
-        isRegistered: false,
-        reason: isExcluded
-          ? 'excluded by excludeTools setting'
-          : getTaskToolMissingReason(profileManager, subagentManager),
-        args: registration.buildArgs(config, taskToolArgs),
-      };
-      allPotentialTools.push(taskToolRecord);
-    }
+    registerTaskTool(
+      registry,
+      effectiveCoreTools,
+      host.getExcludeTools(),
+      allPotentialTools,
+      registration,
+    );
   }
 
-  const listSubagentsArgs = new CoreSubagentServiceAdapter(() =>
-    host.getSubagentManager(),
+  registerCoreTool(
+    ListSubagentsTool,
+    new SubagentCatalog(definitions.subagents),
   );
 
-  registerCoreTool(ListSubagentsTool, listSubagentsArgs);
-
-  // @plan PLAN-20260130-ASYNCTASK.P14
-  // #1995 slice 3 — facade aggregates both managers
-  const asyncWorkFacade = new AsyncWorkFacade(
-    () => host.getAsyncTaskManager(),
-    () => host.getShellJobManager(),
-  );
-  const checkAsyncTasksArgs = new CoreAsyncTaskServiceAdapter(asyncWorkFacade);
+  const checkAsyncTasksArgs = new CoreAsyncTaskServiceAdapter();
   registerCoreTool(CheckAsyncTasksTool, checkAsyncTasksArgs);
 }
 
@@ -611,100 +633,78 @@ function registerAgentTools(
  *
  * @returns true when this call registered the task tool.
  */
-export function reconcileTaskToolRegistration(
-  host: ToolRegistryHost,
-  config: ConfigBaseCore,
-  registry: ToolRegistry,
-  allPotentialTools: ToolRecord[],
-  messageBus: MessageBus,
-): boolean {
-  const registration = host.getTaskToolRegistration();
-  if (registration === undefined) {
-    return false;
-  }
-
-  const profileManager = host.getProfileManager();
-  const subagentManager = host.getSubagentManager();
-  if (profileManager === undefined || subagentManager === undefined) {
-    // Same missing-manager skip registerAgentTools applies at build time.
-    return false;
-  }
-
-  // Never override registry contents: a task tool the caller's own
-  // construction registered (or an earlier reconciliation) always wins.
-  const className = registration.className;
-  const displayName = registration.staticName || className;
-  if (
-    registry.getTool(displayName) !== undefined ||
-    registry.getTool(className) !== undefined
-  ) {
-    return false;
-  }
-
-  // Re-derive build-time governance so a late registration cannot smuggle
-  // the tool past a caller's allow-list or deny-list.
-  const baseCoreTools = host.getCoreTools();
-  const effectiveCoreTools =
-    baseCoreTools && baseCoreTools.length > 0 ? [...baseCoreTools] : undefined;
-  ensureCoreToolIncluded(effectiveCoreTools, TASK_TOOL_CLASS_NAME);
-  ensureCoreToolIncluded(effectiveCoreTools, TASK_TOOL_NAME);
-
-  // Drop the stale missing-registration record pushed at build time so the
-  // record registerTaskTool appends is the single TaskTool entry.
-  for (let i = allPotentialTools.length - 1; i >= 0; i--) {
-    if (allPotentialTools[i]?.toolName === TASK_TOOL_CLASS_NAME) {
-      allPotentialTools.splice(i, 1);
-    }
-  }
-
-  const taskToolArgs: TaskToolArgs = {
-    profileManager,
-    subagentManager,
-    schedulerFactoryProvider: () =>
-      host.getInteractiveSubagentSchedulerFactory(),
-    getAsyncTaskManager: () => host.getAsyncTaskManager(),
-    messageBus,
-  };
-
-  registerTaskTool(
-    registry,
-    effectiveCoreTools,
-    host.getExcludeTools(),
-    allPotentialTools,
-    registration,
-    config as Config,
-    taskToolArgs,
-  );
-  // registerTaskTool silently declines under coreTools/excludeTools
-  // governance (pushing an isRegistered=false record instead of throwing),
-  // so report the LIVE registry truth — probed the same way the
-  // existing-tool guard above does — or the caller pushes a spurious
-  // client.setTools() for a tool that never registered.
-  return (
-    registry.getTool(displayName) !== undefined ||
-    registry.getTool(className) !== undefined
-  );
-}
-
 /**
  * Creates and populates a ToolRegistry with all core tools.
  *
  * Applies coreTools allow-list and excludeTools deny-list governance.
  * Returns the registry and the list of all potential tools (for settings UI).
  */
+export type ToolOutputSummarizer = (
+  content: string,
+  signal: AbortSignal,
+  tokenBudget?: number,
+) => Promise<string>;
+
 export async function createToolRegistry(
-  host: ToolRegistryHost,
-  config: ConfigBaseCore,
-  messageBus: MessageBus,
+  input: ToolRegistryCreation,
 ): Promise<{ registry: ToolRegistry; allPotentialTools: ToolRecord[] }> {
+  const { config, host, messageBus, readTaskSchemaPolicy, readExecution } =
+    input;
+  const { workspace, definitions } = input;
+  const discover = input.discover ?? true;
+  const requestFetch = input.requestFetch;
   const registry = new ToolRegistry(
-    new CoreToolRegistryHostAdapter(config as Config),
+    new CoreToolRegistryHostAdapter(config, workspace.trust),
     new CoreMessageBusAdapter(messageBus),
-    config.getSettingsService(),
+    readTaskSchemaPolicy,
   );
   const allPotentialTools: ToolRecord[] = [];
 
-  const baseCoreTools = host.getCoreTools();
+  const registerCoreTool = buildRegisterCoreTool(
+    registry,
+    host,
+    allPotentialTools,
+  );
+
+  registerStandardTools(registerCoreTool, {
+    config,
+    host,
+    messageBus,
+    workspace,
+    toolHostAdapter: new CoreToolHostAdapter(
+      config,
+      workspace.paths,
+      workspace.files,
+      workspace.ignore,
+      workspace.scans,
+      readExecution,
+      workspace.trust,
+      input.telemetry,
+    ),
+    readExecution,
+    lspDiagnostics: input.lspDiagnostics,
+    ide: input.ide,
+    summarizeOutput: input.summarizeOutput,
+    githubReports: input.githubReports,
+    imageOperation: input.imageOperation,
+    requestFetch,
+  });
+
+  registerAgentTools(registerCoreTool, {
+    host,
+    allPotentialTools,
+    registry,
+    effectiveCoreTools: effectiveRegistryCoreTools(host.getCoreTools()),
+    definitions,
+    registration: input.registration,
+  });
+
+  return finishToolRegistry(registry, allPotentialTools, discover);
+}
+
+function effectiveRegistryCoreTools(
+  baseCoreTools: string[] | undefined,
+): string[] | undefined {
   const effectiveCoreTools =
     baseCoreTools && baseCoreTools.length > 0 ? [...baseCoreTools] : undefined;
 
@@ -716,30 +716,34 @@ export async function createToolRegistry(
   ensureCoreToolIncluded(effectiveCoreTools, 'ListSubagentsTool');
   ensureCoreToolIncluded(effectiveCoreTools, ListSubagentsTool.Name);
 
-  const registerCoreTool = buildRegisterCoreTool(
-    registry,
-    effectiveCoreTools,
-    host.getExcludeTools(),
-    allPotentialTools,
-  );
+  return effectiveCoreTools;
+}
 
-  registerStandardTools(registerCoreTool, config as Config, host, messageBus);
+function registerNetworkTools(
+  registerCoreTool: RegisterCoreToolFn,
+  toolKeyStorageAdapter: CoreToolKeyStorageAdapter,
+  toolHostAdapter: CoreToolHostAdapter,
+  readExecution: () => ToolExecutionPolicy,
+  requestFetch: NetworkFetch,
+): void {
+  registerCoreTool(ExaWebSearchTool, {
+    keyStorage: toolKeyStorageAdapter,
+    fetch: requestFetch,
+  });
+  registerCoreTool(CodeSearchTool, {
+    keyStorage: toolKeyStorageAdapter,
+    fetch: requestFetch,
+    readTokenLimit: () => readExecution()['tool-output-max-tokens'],
+  });
+  registerCoreTool(DirectWebFetchTool, toolHostAdapter, requestFetch);
+}
 
-  const { profileManager, subagentManager } = resolveManagers(host);
-
-  registerAgentTools(
-    registerCoreTool,
-    config as Config,
-    profileManager,
-    subagentManager,
-    host,
-    allPotentialTools,
-    registry,
-    effectiveCoreTools,
-    messageBus,
-  );
-
-  await registry.discoverAllTools();
+async function finishToolRegistry(
+  registry: ToolRegistry,
+  allPotentialTools: ToolRecord[],
+  discover: boolean,
+): Promise<{ registry: ToolRegistry; allPotentialTools: ToolRecord[] }> {
+  if (discover) await registry.discoverAllTools();
   registry.sortTools();
   return { registry, allPotentialTools };
 }

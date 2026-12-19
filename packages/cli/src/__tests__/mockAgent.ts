@@ -5,7 +5,8 @@
  */
 
 import { vi } from 'bun:test';
-import type { Config } from '@vybestack/llxprt-code-core';
+import { createUiSessionOwner, uiFixtureResources } from './uiSessionOwner.js';
+import { Config } from '@vybestack/llxprt-code-core';
 import type { Agent } from '@vybestack/llxprt-code-agents';
 
 /**
@@ -17,9 +18,23 @@ import type { Agent } from '@vybestack/llxprt-code-agents';
  * ongoing Agent-prop migration (#1595) from turning future contract tweaks into
  * multi-file copy edits.
  */
-export function createMockAgent(config: Config): Agent {
+export async function createMockAgent(config: Config): Promise<Agent> {
+  const owner = await createUiSessionOwner(
+    config instanceof Config ? config : undefined,
+  );
   return {
+    workspace: owner.workspace,
+    providerReads: owner.providerReads,
+    authentication: owner.authentication,
     dispose: vi.fn().mockResolvedValue(undefined),
-    getConfig: () => config,
+    hasActiveProvider: () =>
+      uiFixtureResources(owner).manager.hasActiveProvider(),
+    getProviderContextLimit: () =>
+      uiFixtureResources(owner)
+        .manager.getActiveProvider()
+        ?.getContextLimit?.(),
+    listAvailableModels: (provider?: string) =>
+      uiFixtureResources(owner).manager.getAvailableModels(provider),
+    sessionClient: owner.sessionClient,
   } as unknown as Agent;
 }

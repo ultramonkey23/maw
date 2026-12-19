@@ -13,13 +13,13 @@ import {
   afterEach,
   type Mock,
 } from 'bun:test';
+import { handoffCliConfig } from './test-utils/bootstrap-config.js';
 import { main } from './cli.js';
 import type { LoadedSettings } from './config/settings.js';
 import { loadSettings } from './config/settings.js';
 import { loadCliConfig } from './config/config.js';
 import { parseArguments } from './config/cliArgParser.js';
-import type { Config } from '@vybestack/llxprt-code-core';
-import { OutputFormat } from '@vybestack/llxprt-code-core';
+import { Config, OutputFormat } from '@vybestack/llxprt-code-core';
 import { dynamicSettingsRegistry } from './utils/dynamicSettings.js';
 import {
   shouldRelaunchForMemory,
@@ -30,10 +30,12 @@ import { start_sandbox } from './utils/sandbox.js';
 void vi.mock('./config/settings.js', () => ({
   loadSettings: vi.fn().mockReturnValue({
     merged: {
+      extensions: { disabled: [] },
       advanced: {},
       security: { auth: {} },
       ui: { useAlternateBuffer: true },
     },
+    user: { settings: {} },
     setValue: vi.fn(),
     forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
     errors: [],
@@ -188,18 +190,22 @@ describe('cli sandbox integration', () => {
     const customMaxHeap = 4096;
     loadSettingsMock.mockReturnValue({
       merged: {
+        extensions: { disabled: [] },
         ui: {
           autoConfigureMaxOldSpaceSize: true,
           maxHeapSizeMB: customMaxHeap,
         },
       },
+      user: { settings: {} },
       setValue: vi.fn(),
       forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
       errors: [],
     } as unknown as LoadedSettings);
 
     const mockConfig = buildSandboxConfig();
-    loadCliConfigMock.mockResolvedValue(mockConfig);
+    loadCliConfigMock.mockImplementation(
+      handoffCliConfig(mockConfig, undefined, () => true),
+    );
     (parseArguments as Mock<typeof parseArguments>).mockResolvedValueOnce(
       buildArgv('test prompt'),
     );
@@ -221,8 +227,10 @@ describe('cli sandbox integration', () => {
 
     try {
       await main();
-    } catch {
-      // Expected from process.exit mock
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'PROCESS_EXIT')) {
+        throw error;
+      }
     } finally {
       Object.defineProperty(process.stdin, 'isTTY', {
         value: originalIsTTY,
@@ -242,6 +250,7 @@ describe('cli sandbox integration', () => {
       computeSandboxMemoryArgs(false, undefined, customMaxHeap),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
 
     exitSpy.mockRestore();
@@ -259,7 +268,10 @@ describe('cli sandbox integration', () => {
     // block the hop: nested suppression is decided solely by
     // loadSandboxConfig, so getSandbox() staying defined must start_sandbox.
     process.env.SANDBOX = 'some-ci-value';
-    loadCliConfigMock.mockResolvedValue(buildSandboxConfig());
+    const mockConfig = buildSandboxConfig();
+    loadCliConfigMock.mockImplementation(
+      handoffCliConfig(mockConfig, undefined, () => true),
+    );
     (parseArguments as Mock<typeof parseArguments>).mockResolvedValueOnce(
       buildArgv('test prompt'),
     );
@@ -281,8 +293,10 @@ describe('cli sandbox integration', () => {
 
     try {
       await main();
-    } catch {
-      // Expected from process.exit mock
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'PROCESS_EXIT')) {
+        throw error;
+      }
     } finally {
       Object.defineProperty(process.stdin, 'isTTY', {
         value: originalIsTTY,
@@ -301,26 +315,24 @@ describe('cli sandbox integration', () => {
 
 function buildSandboxConfig(): Config {
   const fn = vi.fn;
-  return {
+  const config = new Config({
+    sessionId: crypto.randomUUID(),
+    cwd: process.cwd(),
+    targetDir: process.cwd(),
+    debugMode: false,
+    model: 'sandbox-model',
+  });
+  return Object.assign(config, {
     initialize: fn().mockResolvedValue(undefined),
-    refreshAuth: fn().mockResolvedValue(undefined),
-    getAgentClientFactory: fn(() => undefined),
-    setAgentClientFactory: fn(),
     getToolSchedulerFactory: fn(() => undefined),
     setToolSchedulerFactory: fn(),
     getTaskToolRegistration: fn(() => undefined),
     setTaskToolRegistration: fn(),
     getProvider: fn(() => undefined),
-    getProviderManager: fn(() => ({
-      getActiveProvider: fn().mockReturnValue(null),
-      getActiveProviderName: fn().mockReturnValue(undefined),
-      hasActiveProvider: fn(() => true),
-    })),
     getConversationLoggingEnabled: fn(() => false),
     getMcpServers: fn(() => ({})),
     getDebugMode: fn(() => false),
-    getIdeMode: fn(() => false),
-    getIdeClient: fn(() => null),
+
     getListExtensions: fn(() => false),
     getOutputFormat: fn(() => OutputFormat.TEXT),
     getToolRegistryInfo: fn(() => ({ registered: [], unregistered: [] })),
@@ -335,14 +347,13 @@ function buildSandboxConfig(): Config {
     getZedIntegrationEnabled: fn(() => false),
     getTrustedFolder: fn(() => true),
     getScreenReader: fn(() => false),
-    storage: {},
     getProjectTempDir: fn(() => '/tmp/project-temp'),
     getContinueSessionRef: fn(() => null),
-    getWorkspaceContext: fn(() => ({ getDirectories: () => ['/tmp/project'] })),
+
     setTerminalBackground: fn(),
     getTerminalBackground: fn(() => undefined),
     getPolicyEngine: fn(() => null),
-  } as unknown as Config;
+  });
 }
 
 function buildArgv(prompt?: string) {

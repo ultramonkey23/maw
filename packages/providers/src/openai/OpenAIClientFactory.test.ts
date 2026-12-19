@@ -18,9 +18,6 @@ import { describe, it, expect } from 'bun:test';
 import { createServer } from 'node:http';
 import * as http from 'http';
 import * as https from 'https';
-import { createRequire } from 'node:module';
-import type * as Undici from 'undici';
-import type { Agent as UndiciAgent } from 'undici';
 import {
   createHttpAgents,
   extractModelParamsFromOptions,
@@ -29,22 +26,23 @@ import {
   mergeInvocationHeaders,
 } from './OpenAIClientFactory.js';
 import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
+import type { GenerateChatOptions } from '../IProvider.js';
+import { OpenAIProvider } from './OpenAIProvider.js';
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import {
+  OwnedFetch,
+  type NetworkFetch,
+} from '@vybestack/llxprt-code-core/utils/fetch.js';
 
-const undiciRequire = createRequire(
-  createRequire(import.meta.url).resolve('undici/package.json'),
-);
-const { Agent, fetch: undiciFetch } = undiciRequire('./') as typeof Undici;
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
-function getMaxOutputTokens(key: string): number | undefined {
-  return key === 'maxOutputTokens' ? 2000 : undefined;
-}
-
-function getInvalidMaxOutputTokens(key: string): number | undefined {
-  return key === 'maxOutputTokens' ? -1 : undefined;
-}
-
-function getCallId(key: string): string | undefined {
-  return key === 'call-id' ? 'call-789' : undefined;
+class ClientScopeProvider extends OpenAIProvider {
+  admitForClientScope(
+    options: GenerateChatOptions,
+  ): Promise<NormalizedGenerateChatOptions> {
+    return this.normalizeOptionsForProjection(options);
+  }
 }
 
 function getCustomInvocationHeaders(
@@ -139,8 +137,12 @@ describe('OpenAIClientFactory', () => {
   describe('extractModelParamsFromOptions', () => {
     it('returns undefined for empty params', () => {
       const options = {
-        invocation: { modelParams: {} },
-        settings: { get: () => undefined },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'params',
+          providerName: 'openai',
+          ephemeralsSnapshot: {},
+        }),
       } as unknown as NormalizedGenerateChatOptions;
 
       const result = extractModelParamsFromOptions(options);
@@ -149,8 +151,12 @@ describe('OpenAIClientFactory', () => {
 
     it('translates maxOutputTokens to max_tokens', () => {
       const options = {
-        invocation: { modelParams: {} },
-        settings: { get: getMaxOutputTokens },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'params',
+          providerName: 'openai',
+          ephemeralsSnapshot: { maxOutputTokens: 2000 },
+        }),
       } as unknown as NormalizedGenerateChatOptions;
 
       const result = extractModelParamsFromOptions(options);
@@ -160,8 +166,15 @@ describe('OpenAIClientFactory', () => {
 
     it('does not override existing max_tokens', () => {
       const options = {
-        invocation: { modelParams: { max_tokens: 1000 } },
-        settings: { get: getMaxOutputTokens },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'params',
+          providerName: 'openai',
+          ephemeralsSnapshot: {
+            maxOutputTokens: 2000,
+            openai: { max_tokens: 1000 },
+          },
+        }),
       } as unknown as NormalizedGenerateChatOptions;
 
       const result = extractModelParamsFromOptions(options);
@@ -171,8 +184,12 @@ describe('OpenAIClientFactory', () => {
 
     it('includes model params from invocation', () => {
       const options = {
-        invocation: { modelParams: { temperature: 0.7, top_p: 0.9 } },
-        settings: { get: () => undefined },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'params',
+          providerName: 'openai',
+          ephemeralsSnapshot: { openai: { temperature: 0.7, top_p: 0.9 } },
+        }),
       } as unknown as NormalizedGenerateChatOptions;
 
       const result = extractModelParamsFromOptions(options);
@@ -183,8 +200,12 @@ describe('OpenAIClientFactory', () => {
 
     it('ignores invalid maxOutputTokens values', () => {
       const options = {
-        invocation: { modelParams: {} },
-        settings: { get: getInvalidMaxOutputTokens },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'params',
+          providerName: 'openai',
+          ephemeralsSnapshot: { maxOutputTokens: -1 },
+        }),
       } as unknown as NormalizedGenerateChatOptions;
 
       const result = extractModelParamsFromOptions(options);
@@ -193,65 +214,71 @@ describe('OpenAIClientFactory', () => {
   });
 
   describe('resolveRuntimeKey', () => {
-    it('returns runtimeId from runtime context', () => {
-      const options = {
-        runtime: { runtimeId: 'runtime-123' },
-        metadata: {},
-        settings: { get: () => undefined },
-      } as unknown as NormalizedGenerateChatOptions;
+    const admit = (
+      options: GenerateChatOptions,
+    ): Promise<NormalizedGenerateChatOptions> =>
+      new ClientScopeProvider('test-key').admitForClientScope(options);
 
-      const result = resolveRuntimeKey(options);
-      expect(result).toBe('runtime-123');
+    it('returns the admitted invocation runtimeId rather than conflicting metadata', async () => {
+      const options = await admit({
+        contents: [],
+        metadata: { runtimeId: 'conflicting-owner' },
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'runtime-123',
+          providerName: 'openai',
+          ephemeralsSnapshot: {},
+        }),
+      });
+      expect(resolveRuntimeKey(options)).toBe('runtime-123');
     });
 
-    it('falls back to metadata runtimeId', () => {
-      const options = {
-        runtime: {},
+    it('admits metadata runtimeId when no invocation is supplied', async () => {
+      const options = await admit({
+        contents: [],
         metadata: { runtimeId: 'metadata-456' },
-        settings: { get: () => undefined },
-      } as unknown as NormalizedGenerateChatOptions;
-
-      const result = resolveRuntimeKey(options);
-      expect(result).toBe('metadata-456');
+      });
+      expect(resolveRuntimeKey(options)).toBe('metadata-456');
     });
 
-    it('falls back to call-id with prefix', () => {
-      const options = {
-        runtime: {},
-        metadata: {},
-        settings: { get: getCallId },
-      } as unknown as NormalizedGenerateChatOptions;
-
-      const result = resolveRuntimeKey(options);
-      expect(result).toBe('call:call-789');
+    it('keeps admitted call identity rather than changing it from a call-id setting', async () => {
+      const options = await admit({
+        contents: [],
+        invocation: createRuntimeInvocationContext({
+          fetch: requestFetch,
+          runtimeId: 'call-test',
+          providerName: 'openai',
+          ephemeralsSnapshot: { 'call-id': 'call-789' },
+        }),
+      });
+      expect(resolveRuntimeKey(options)).toBe('call-test');
     });
 
-    it('returns unscoped default when nothing set', () => {
-      const options = {
-        runtime: {},
-        metadata: {},
-        settings: { get: () => undefined },
-      } as unknown as NormalizedGenerateChatOptions;
-
-      const result = resolveRuntimeKey(options);
-      expect(result).toBe('openai.runtime.unscoped');
+    it('uses the provider admission identity when no owner identity is supplied', async () => {
+      const options = await admit({ contents: [] });
+      expect(resolveRuntimeKey(options)).toBe(
+        'openai:normalizeGenerateChatOptions',
+      );
     });
 
-    it('trims whitespace from metadata runtimeId', () => {
-      const options = {
-        runtime: {},
+    it('trims whitespace from metadata runtimeId during admission', async () => {
+      const options = await admit({
+        contents: [],
         metadata: { runtimeId: '  trimmed-id  ' },
-        settings: { get: () => undefined },
-      } as unknown as NormalizedGenerateChatOptions;
-
-      const result = resolveRuntimeKey(options);
-      expect(result).toBe('trimmed-id');
+      });
+      expect(resolveRuntimeKey(options)).toBe('trimmed-id');
     });
   });
 
   describe('instantiateClient', () => {
     it('installs a callable stream-safe fetch in the SDK options', () => {
-      const client = instantiateClient('test-token');
+      const client = instantiateClient(
+        'test-token',
+        undefined,
+        undefined,
+        undefined,
+        { fetch: requestFetch },
+      );
       const options: unknown = Reflect.get(client, '_options');
       if (
         typeof options !== 'object' ||
@@ -264,7 +291,13 @@ describe('OpenAIClientFactory', () => {
     });
 
     it('creates client with authToken as apiKey', () => {
-      const client = instantiateClient('test-token-123');
+      const client = instantiateClient(
+        'test-token-123',
+        undefined,
+        undefined,
+        undefined,
+        { fetch: requestFetch },
+      );
       expect(client).toBeDefined();
       expect(client.apiKey).toBe('test-token-123');
     });
@@ -273,13 +306,22 @@ describe('OpenAIClientFactory', () => {
       const client = instantiateClient(
         'test-token',
         'https://custom.api.com/v1',
+        undefined,
+        undefined,
+        { fetch: requestFetch },
       );
       expect(client).toBeDefined();
       expect(client.baseURL).toBe('https://custom.api.com/v1');
     });
 
     it('sets maxRetries to 0', () => {
-      const client = instantiateClient('test-token');
+      const client = instantiateClient(
+        'test-token',
+        undefined,
+        undefined,
+        undefined,
+        { fetch: requestFetch },
+      );
       expect(client).toBeDefined();
       expect(client.maxRetries).toBe(0);
     });
@@ -291,6 +333,7 @@ describe('OpenAIClientFactory', () => {
         undefined,
         undefined,
         headers,
+        { fetch: requestFetch },
       );
       const opts = (client as unknown as Record<string, unknown>)
         ._options as Record<string, unknown>;
@@ -304,7 +347,13 @@ describe('OpenAIClientFactory', () => {
       const savedBaseURL = process.env.OPENAI_BASE_URL;
       delete process.env.OPENAI_BASE_URL;
       try {
-        const client = instantiateClient('test-token');
+        const client = instantiateClient(
+          'test-token',
+          undefined,
+          undefined,
+          undefined,
+          { fetch: requestFetch },
+        );
         expect(client).toBeDefined();
         expect(client.baseURL).toBe('https://api.openai.com/v1');
       } finally {
@@ -315,10 +364,13 @@ describe('OpenAIClientFactory', () => {
     it('passes HTTP agents through to client options', () => {
       const httpAgent = new http.Agent();
       const httpsAgent = new https.Agent();
-      const client = instantiateClient('test-token', undefined, {
-        httpAgent,
-        httpsAgent,
-      });
+      const client = instantiateClient(
+        'test-token',
+        undefined,
+        { httpAgent, httpsAgent },
+        undefined,
+        { fetch: requestFetch },
+      );
       const opts = (client as unknown as Record<string, unknown>)
         ._options as Record<string, unknown>;
       expect(opts).toBeDefined();
@@ -327,7 +379,13 @@ describe('OpenAIClientFactory', () => {
     });
 
     it('omits defaultHeaders when no headers provided', () => {
-      const client = instantiateClient('test-token');
+      const client = instantiateClient(
+        'test-token',
+        undefined,
+        undefined,
+        undefined,
+        { fetch: requestFetch },
+      );
       const opts = (client as unknown as Record<string, unknown>)
         ._options as Record<string, unknown>;
       expect(opts).toBeDefined();
@@ -343,15 +401,13 @@ describe('OpenAIClientFactory', () => {
           );
         }, 1_500);
       });
-      const defaultDispatcher = new Agent({ headersTimeout: 100 });
-      const testFetch: typeof fetch = async (input, init) => {
-        const requestInit = init as RequestInit & { dispatcher?: UndiciAgent };
-        const response = await undiciFetch(String(input), {
-          ...requestInit,
-          dispatcher: requestInit.dispatcher ?? defaultDispatcher,
-        } as Parameters<typeof undiciFetch>[1]);
-        return response as unknown as Response;
-      };
+      const owner = new OwnedFetch();
+      const ordinaryHeadersTimeoutMs = 100;
+      const testFetch: NetworkFetch = (input, init, options) =>
+        owner.fetch(input, init, {
+          headersTimeoutMs:
+            options?.headersTimeoutMs ?? ordinaryHeadersTimeoutMs,
+        });
       await new Promise<void>((resolve) => {
         server.listen(0, '127.0.0.1', resolve);
       });
@@ -389,7 +445,7 @@ describe('OpenAIClientFactory', () => {
           baseURL,
           undefined,
           undefined,
-          { headersTimeoutMs: 100 },
+          { fetch: testFetch, headersTimeoutMs: 100 },
         );
         await expect(consume(shortPilot)).rejects.toThrow('Request timed out.');
 
@@ -398,13 +454,13 @@ describe('OpenAIClientFactory', () => {
           baseURL,
           undefined,
           undefined,
-          { headersTimeoutMs: 4_000 },
+          { fetch: testFetch, headersTimeoutMs: 4_000 },
         );
         expect(await consume(pilot)).toStrictEqual(['ready']);
       } finally {
         server.closeAllConnections();
         server.close();
-        await defaultDispatcher.close();
+        await owner.dispose();
       }
     });
   });

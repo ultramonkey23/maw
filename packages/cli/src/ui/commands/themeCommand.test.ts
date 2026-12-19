@@ -3,15 +3,16 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import { describe, it, expect, beforeEach } from 'bun:test';
-import { themeCommand } from './themeCommand';
-import { type CommandContext } from './types.js';
+import { themeCommand } from './themeCommand.js';
+
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import { assertDefined } from '../../__tests__/assertions.js';
 
 describe('themeCommand', () => {
-  let mockContext: CommandContext;
+  let mockContext: CommandOwnerFixture;
 
   beforeEach(() => {
     mockContext = createMockCommandContext();
@@ -21,7 +22,7 @@ describe('themeCommand', () => {
     // Ensure the command has an action to test.
     assertDefined(themeCommand.action);
 
-    const result = themeCommand.action!(mockContext, '');
+    const result = themeCommand.action(mockContext, '');
 
     // Assert that the action returns the correct object to trigger the theme dialog.
     expect(result).toStrictEqual({

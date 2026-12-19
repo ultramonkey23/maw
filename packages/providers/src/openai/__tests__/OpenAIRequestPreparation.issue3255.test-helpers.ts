@@ -17,8 +17,12 @@ import {
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import type { NormalizedGenerateChatOptions } from '../../BaseProvider.js';
 import { loadProviderAliasEntries } from '../../composition/providerAliases.js';
-import { computeModelDefaults } from '../../runtime/providerMutations.js';
+import { computeModelDefaults } from '../../model-defaults.js';
 import { prepareRequest } from '../OpenAIRequestPreparation.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 const PROVIDER = 'openai';
 /**
@@ -106,8 +110,9 @@ function createInvocation(
   }
 
   const invocation = createRuntimeInvocationContext({
-    runtime: { settingsService: settings, runtimeId: 'issue3255-test' },
-    settings,
+    fetch: requestFetch,
+    runtimeId: 'issue3255-test',
+
     providerName,
     ephemeralsSnapshot: {
       ...modelBehavior,
@@ -141,8 +146,7 @@ function createOptions(
     contents: [],
     tools: undefined,
     metadata: {},
-    settings,
-    config: undefined,
+
     invocation,
     systemInstruction: 'test system prompt',
     resolved: {

@@ -1,3 +1,6 @@
+import { UiTelemetryService } from '@vybestack/llxprt-code-telemetry';
+let metricSource: UiTelemetryService;
+import { createStreamSettingsFixture } from './__tests__/stream-settings-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,11 +8,9 @@
  */
 
 import {
-  type Config,
   type EmojiFilter,
   JsonStreamEventType,
   StreamJsonFormatter,
-  uiTelemetryService,
 } from '@vybestack/llxprt-code-core';
 import type { AgentEvent } from '@vybestack/llxprt-code-agents';
 import { processAgentStream } from './nonInteractiveCliSupport.js';
@@ -65,24 +66,14 @@ function onlyAssistantMessageContent(
   return message.content;
 }
 
-function createMockConfig(overrides?: {
-  sessionId?: string;
-  includeInResponse?: boolean;
-}): Config {
-  return {
-    getSessionId: () => overrides?.sessionId ?? 'test-session',
-    getEphemeralSetting: (key: string) =>
-      key === 'reasoning.includeInResponse'
-        ? overrides?.includeInResponse
-        : undefined,
-  } as unknown as Config;
-}
+const createMockConfig = createStreamSettingsFixture;
 
 describe('processAgentStream — quiet mode', () => {
   let processStdoutSpy: Mock<typeof process.stdout.write>;
   let processStderrSpy: Mock<typeof process.stderr.write>;
 
   beforeEach(() => {
+    metricSource = new UiTelemetryService();
     processStdoutSpy = vi
       .spyOn(process.stdout, 'write')
       .mockImplementation(() => true);
@@ -100,7 +91,7 @@ describe('processAgentStream — quiet mode', () => {
     streamJsonOutput?: boolean;
     streamFormatter?: StreamJsonFormatter | null;
     emojiFilter?: EmojiFilter | undefined;
-    config?: Config;
+    config?: ReturnType<typeof createStreamSettingsFixture>;
     quiet?: boolean;
   }) {
     const streamFormatter =
@@ -108,7 +99,7 @@ describe('processAgentStream — quiet mode', () => {
         ? null
         : overrides.streamFormatter;
     return {
-      config: overrides?.config ?? createMockConfig(),
+      ...(overrides?.config ?? createMockConfig()),
       jsonOutput: overrides?.jsonOutput ?? false,
       streamJsonOutput: overrides?.streamJsonOutput ?? streamFormatter !== null,
       quiet: overrides?.quiet ?? false,
@@ -141,7 +132,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -175,7 +166,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -196,7 +187,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -222,7 +213,7 @@ describe('processAgentStream — quiet mode', () => {
         config: createMockConfig({ includeInResponse: true }),
       }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -264,7 +255,7 @@ describe('processAgentStream — quiet mode', () => {
         config: createMockConfig({ includeInResponse: true }),
       }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -292,7 +283,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -303,7 +294,7 @@ describe('processAgentStream — quiet mode', () => {
   });
 
   it('emits a JSON object containing only the final turn text in JSON mode', async () => {
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'Intermediate text' },
       {
@@ -368,7 +359,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true, streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     return parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -446,7 +437,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true, streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -509,7 +500,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stdoutContent = processStdoutSpy.mock.calls
@@ -549,7 +540,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true, streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -573,7 +564,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stderrContent = processStderrSpy.mock.calls
@@ -600,7 +591,7 @@ describe('processAgentStream — quiet mode', () => {
         streamFromEvents(events),
         createContext({ quiet: true, streamFormatter }),
         Date.now(),
-        () => uiTelemetryService.getMetrics(),
+        () => metricSource.getMetrics(),
       ),
     ).rejects.toThrow('timed out');
 
@@ -621,7 +612,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stderrContent = processStderrSpy.mock.calls
@@ -645,7 +636,7 @@ describe('processAgentStream — quiet mode', () => {
       streamFromEvents(events),
       createContext({ quiet: true }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const stderrContent = processStderrSpy.mock.calls

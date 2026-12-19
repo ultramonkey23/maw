@@ -32,7 +32,6 @@ void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
     Promise.resolve('Test system instruction'),
   ),
   getCoreSystemPrompt: vi.fn(() => 'Test system instruction'),
-  getCompressionPrompt: vi.fn(() => 'Test compression prompt'),
   initializePromptSystem: vi.fn(() => Promise.resolve(undefined)),
 }));
 
@@ -194,12 +193,6 @@ void vi.mock('@vybestack/llxprt-code-core/core/tokenLimits.js', () => {
     ),
   };
 });
-void vi.mock('@vybestack/llxprt-code-core/telemetry/uiTelemetry.js', () => ({
-  uiTelemetryService: {
-    setLastPromptTokenCount: vi.fn(),
-    getLastPromptTokenCount: vi.fn(),
-  },
-}));
 
 describe('Agent Client (client.ts)', () => {
   let client: AgentClient;

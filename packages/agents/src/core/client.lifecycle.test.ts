@@ -23,7 +23,6 @@ import { AgentClient } from './client.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LocalMediaStore } from '@vybestack/llxprt-code-core/storage/local-media-store.js';
 import { MediaAdmissionService } from '@vybestack/llxprt-code-core/storage/media-admission-service.js';
 import { getCoreSystemPromptAsync } from '@vybestack/llxprt-code-core/core/prompts.js';
 import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
@@ -49,7 +48,6 @@ void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
     Promise.resolve('Test system instruction'),
   ),
   getCoreSystemPrompt: vi.fn(() => 'Test system instruction'),
-  getCompressionPrompt: vi.fn(() => 'Test compression prompt'),
   initializePromptSystem: vi.fn(() => Promise.resolve(undefined)),
 }));
 
@@ -211,12 +209,6 @@ void vi.mock('@vybestack/llxprt-code-core/core/tokenLimits.js', () => {
     ),
   };
 });
-void vi.mock('@vybestack/llxprt-code-core/telemetry/uiTelemetry.js', () => ({
-  uiTelemetryService: {
-    setLastPromptTokenCount: vi.fn(),
-    getLastPromptTokenCount: vi.fn(),
-  },
-}));
 
 describe('AgentClient (client.ts)', () => {
   let client: AgentClient;
@@ -450,11 +442,7 @@ describe('AgentClient (client.ts)', () => {
         join(tmpdir(), 'client-restore-history-'),
       );
       try {
-        const store = new LocalMediaStore({
-          rootDirectory: join(directory, 'media'),
-          quotaBytes: 1024 * 1024,
-        });
-        client['config'].getLocalMediaStore = () => store;
+        const store = client.mediaStore;
         const initializedChat = client['chat'];
         assertDefined(initializedChat, 'Expected chat');
         const historyService = new HistoryService();
@@ -499,6 +487,47 @@ describe('AgentClient (client.ts)', () => {
       }
     });
   });
+  describe('auxiliary work disposal', () => {
+    it('joins raw client embedding work before removing owned listeners', async () => {
+      let entered = (): void => {};
+      const transportEntered = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release = (): void => {};
+      const transportReleased = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockEmbedContentFn.mockImplementation(
+        async ({ texts }: { texts: string[] }) => {
+          entered();
+          await transportReleased;
+          return { embeddings: texts.map((text) => [text.length]) };
+        },
+      );
+      const pending = client.generateEmbedding(['one', 'two']);
+      await transportEntered;
+      const closing = client.dispose();
+      let finished = false;
+      void closing.then(() => {
+        finished = true;
+      });
+      try {
+        await expect(client.generateEmbedding(['late'])).rejects.toThrow(
+          /closed/,
+        );
+        await Promise.resolve();
+        expect(finished).toBe(false);
+        release();
+        expect((await pending).length).toBe(2);
+        await closing;
+      } finally {
+        release();
+        await pending;
+        await closing;
+      }
+    });
+  });
+
   describe('interactionMode wiring', () => {
     it('passes interactionMode interactive when config.isInteractive() returns true', async () => {
       const setSystemInstruction = vi.fn();
@@ -522,12 +551,10 @@ describe('AgentClient (client.ts)', () => {
       const config = client['config'] as unknown as {
         getUserMemory: () => string;
         getCoreMemory: () => string;
-        getMcpInstructions: () => unknown;
         isInteractive: () => boolean;
       };
       vi.spyOn(config, 'getUserMemory').mockReturnValue('');
       vi.spyOn(config, 'getCoreMemory').mockReturnValue('');
-      vi.spyOn(config, 'getMcpInstructions').mockReturnValue(undefined);
       vi.spyOn(config, 'isInteractive').mockReturnValue(true);
 
       (
@@ -576,12 +603,10 @@ describe('AgentClient (client.ts)', () => {
       const config = client['config'] as unknown as {
         getUserMemory: () => string;
         getCoreMemory: () => string;
-        getMcpInstructions: () => unknown;
         isInteractive: () => boolean;
       };
       vi.spyOn(config, 'getUserMemory').mockReturnValue('');
       vi.spyOn(config, 'getCoreMemory').mockReturnValue('');
-      vi.spyOn(config, 'getMcpInstructions').mockReturnValue(undefined);
       vi.spyOn(config, 'isInteractive').mockReturnValue(false);
 
       (

@@ -23,7 +23,6 @@ import React, { act } from 'react';
 import { SettingsContext } from '../contexts/SettingsContext.js';
 import { LoadedSettings } from '../../config/settings.js';
 import type { PermissionsTrustRuntime } from '../hooks/usePermissionsModifyTrust.js';
-import { ideContext } from '@vybestack/llxprt-code-core';
 import { TrustLevel } from '../../config/trustedFolders.js';
 import { MessageType } from '../types.js';
 
@@ -97,6 +96,7 @@ const Wrapper = ({ children }: { children: React.ReactNode }) => (
   </SettingsContext.Provider>
 );
 
+let rawIdeTrust: boolean | undefined;
 describe('PermissionsModifyTrustDialog', () => {
   let mockConfig: PermissionsTrustRuntime & {
     setTrustedFolderLive: ReturnType<typeof vi.fn>;
@@ -128,20 +128,19 @@ describe('PermissionsModifyTrustDialog', () => {
         mockedTrustedConfig[folderPath] = trustLevel;
       }
     });
-    ideContext.clearIdeContext();
     mockedResolvePathTrust.mockReturnValue(undefined);
     mockedCwd.mockReturnValue('/test/dir');
+    rawIdeTrust = undefined;
     mockConfig = {
       setTrustedFolderLive: vi.fn(),
       getWorkingDir: () => '/test/dir',
       getFolderTrust: () => true,
-      getIdeClient: () => undefined,
       isTrustedFolder: () => false,
     };
   });
 
   afterEach(() => {
-    vi.resetAllMocks();
+    vi.clearAllMocks();
   });
 
   it('should render the dialog with title', () => {
@@ -154,6 +153,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -171,6 +172,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -187,6 +190,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -207,6 +212,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -225,6 +232,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -244,6 +253,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -274,6 +285,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -314,6 +327,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -345,6 +360,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -367,6 +384,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -382,6 +401,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -418,6 +439,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -448,6 +471,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={addItem}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -474,6 +499,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -497,6 +524,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={onExit}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -509,13 +538,15 @@ describe('PermissionsModifyTrustDialog', () => {
   });
 
   it('shows an IDE false override and distinguishes saved fallback from effective trust', async () => {
-    ideContext.setIdeContext({ workspaceState: { isTrusted: false } });
+    rawIdeTrust = false;
     const { stdin, lastFrame } = renderWithProviders(
       <Wrapper>
         <PermissionsModifyTrustDialog
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );
@@ -543,6 +574,8 @@ describe('PermissionsModifyTrustDialog', () => {
           onExit={vi.fn()}
           addItem={vi.fn()}
           config={mockConfig}
+          readIdeWorkspaceTrust={() => rawIdeTrust}
+          subscribeIdeWorkspaceTrust={() => () => {}}
         />
       </Wrapper>,
     );

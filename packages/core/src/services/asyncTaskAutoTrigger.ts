@@ -13,7 +13,11 @@
 import type { AsyncTaskManager, AsyncTaskInfo } from './asyncTaskManager.js';
 import type { AsyncTaskReminderService } from './asyncTaskReminderService.js';
 import type { ShellNotificationSource } from './shellNotificationSource.js';
-import { debugLogger } from '../utils/debugLogger.js';
+import {
+  AsyncNoticeSubscription,
+  type AsyncNoticeUnsubscribe,
+  type AsyncNoticeDeliveryOutcome,
+} from './async-notice-subscription.js';
 
 /**
  * Debounce window for coalescing rapid shell job completions into a single
@@ -35,16 +39,25 @@ const SHELL_COALESCE_DEBOUNCE_MS = 300;
  */
 export class AsyncTaskAutoTrigger {
   private isTriggering = false;
+  private deliveryFailed = false;
+  private deliveryDeferred = false;
+  private recoveryVersion = 0;
+  private opportunityVersion = 0;
   private isAgentBusy: () => boolean;
-  private triggerAgentTurn: (message: string) => Promise<void>;
+  private triggerAgentTurn: (
+    message: string,
+  ) => Promise<AsyncNoticeDeliveryOutcome>;
   private shellSource: ShellNotificationSource | undefined;
-  private shellDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly subscriptions = new Set<AsyncNoticeSubscription>();
 
   constructor(
-    private readonly taskManager: AsyncTaskManager,
+    private readonly taskManager: Pick<
+      AsyncTaskManager,
+      'onTaskCompleted' | 'onTaskFailed' | 'onTaskCancelled'
+    >,
     private readonly reminderService: AsyncTaskReminderService,
     isAgentBusy: () => boolean,
-    triggerAgentTurn: (message: string) => Promise<void>,
+    triggerAgentTurn: (message: string) => Promise<AsyncNoticeDeliveryOutcome>,
   ) {
     this.isAgentBusy = isAgentBusy;
     this.triggerAgentTurn = triggerAgentTurn;
@@ -66,10 +79,14 @@ export class AsyncTaskAutoTrigger {
    */
   updateCallbacks(
     isAgentBusy: () => boolean,
-    triggerAgentTurn: (message: string) => Promise<void>,
+    triggerAgentTurn: (message: string) => Promise<AsyncNoticeDeliveryOutcome>,
   ): void {
     this.isAgentBusy = isAgentBusy;
     this.triggerAgentTurn = triggerAgentTurn;
+    this.deliveryFailed = false;
+    this.deliveryDeferred = false;
+    this.recoveryVersion++;
+    this.scheduleAutoTriggerCheck();
   }
 
   /**
@@ -77,9 +94,9 @@ export class AsyncTaskAutoTrigger {
    * Used by both onTaskCompleted and onTaskFailed.
    */
   private scheduleAutoTriggerCheck(): void {
-    setImmediate(() => {
-      void this.maybeAutoTrigger();
-    });
+    for (const subscription of this.subscriptions) {
+      subscription.schedule();
+    }
   }
 
   /**
@@ -99,46 +116,61 @@ export class AsyncTaskAutoTrigger {
   }
 
   /**
+   * Called when an async task is cancelled (abort or /task end).
+   * Schedules an auto-trigger check so the cancellation is reported like any
+   * other terminal state — a cancelled task must never end silently.
+   */
+  onTaskCancelled(_task: AsyncTaskInfo): void {
+    this.scheduleAutoTriggerCheck();
+  }
+
+  /**
    * Called when a shell job reaches a terminal state (completed, failed, or
    * cancelled). Coalesces rapid completions via a debounce timer so multiple
    * jobs finishing seconds apart produce a single notification.
    */
-  private onShellTerminal(): void {
-    if (this.shellDebounceTimer !== null) {
-      clearTimeout(this.shellDebounceTimer);
-    }
-    this.shellDebounceTimer = setTimeout(() => {
-      this.shellDebounceTimer = null;
-      void this.maybeAutoTrigger();
-    }, SHELL_COALESCE_DEBOUNCE_MS);
+  private onShellTerminal(subscription: AsyncNoticeSubscription): void {
+    subscription.debounce(SHELL_COALESCE_DEBOUNCE_MS);
   }
 
   /**
    * Set up subscriptions to AsyncTaskManager events and (if attached) shell
    * job events. Returns an unsubscribe function.
    */
-  subscribe(): () => void {
-    const unsubComplete = this.taskManager.onTaskCompleted((task) =>
-      this.onTaskCompleted(task),
+  subscribe(): AsyncNoticeUnsubscribe {
+    const subscription: AsyncNoticeSubscription = new AsyncNoticeSubscription(
+      (): Promise<void> => this.maybeAutoTrigger(subscription),
     );
-    const unsubFailed = this.taskManager.onTaskFailed((task) =>
-      this.onTaskFailed(task),
+    this.subscriptions.add(subscription);
+    this.deliveryFailed = false;
+    this.deliveryDeferred = false;
+    this.recoveryVersion++;
+    subscription.schedule();
+    const unsubComplete = this.taskManager.onTaskCompleted(() =>
+      subscription.schedule(),
+    );
+    const unsubFailed = this.taskManager.onTaskFailed(() =>
+      subscription.schedule(),
+    );
+    const unsubCancelled = this.taskManager.onTaskCancelled(() =>
+      subscription.schedule(),
     );
 
     const localUnsubscribeFunctions: Array<() => void> = [
       unsubComplete,
       unsubFailed,
+      unsubCancelled,
     ];
 
     if (this.shellSource !== undefined) {
       const unsubJobCompleted = this.shellSource.onJobCompleted(() =>
-        this.onShellTerminal(),
+        this.onShellTerminal(subscription),
       );
       const unsubJobFailed = this.shellSource.onJobFailed(() =>
-        this.onShellTerminal(),
+        this.onShellTerminal(subscription),
       );
       const unsubJobCancelled = this.shellSource.onJobCancelled(() =>
-        this.onShellTerminal(),
+        this.onShellTerminal(subscription),
       );
       localUnsubscribeFunctions.push(
         unsubJobCompleted,
@@ -147,15 +179,20 @@ export class AsyncTaskAutoTrigger {
       );
     }
 
-    return () => {
-      if (this.shellDebounceTimer !== null) {
-        clearTimeout(this.shellDebounceTimer);
-        this.shellDebounceTimer = null;
-      }
+    const unsubscribe = (): void => {
+      subscription.retire();
+      this.subscriptions.delete(subscription);
       for (const unsub of localUnsubscribeFunctions) {
         unsub();
       }
     };
+    unsubscribe.drain = (): Promise<void> => subscription.drain();
+    unsubscribe.schedule = (): void => {
+      this.opportunityVersion++;
+      this.deliveryDeferred = false;
+      subscription.schedule();
+    };
+    return unsubscribe;
   }
 
   /**
@@ -165,51 +202,41 @@ export class AsyncTaskAutoTrigger {
    * during the in-flight trigger are never stranded (#1995 slice 7).
    * @requirement REQ-ASYNC-010, REQ-ASYNC-011
    */
-  private async maybeAutoTrigger(): Promise<void> {
-    // Serialize: only one trigger in flight
-    if (this.isTriggering) {
+  private async maybeAutoTrigger(
+    subscription: AsyncNoticeSubscription,
+  ): Promise<void> {
+    if (this.isTriggering || this.deliveryFailed || this.deliveryDeferred)
       return;
-    }
-
-    // Check if agent is busy
-    if (this.isAgentBusy()) {
-      // Will be picked up by next-turn reminder instead
-      return;
-    }
-
-    // Check if there are pending notifications
-    if (!this.reminderService.hasPendingNotifications()) {
-      return;
-    }
 
     this.isTriggering = true;
-    let delivered = false;
-
+    const recoveryVersion = this.recoveryVersion;
+    const opportunityVersion = this.opportunityVersion;
     try {
-      await this.deliverPending();
-      delivered = true;
+      while (
+        subscription.active &&
+        !this.isAgentBusy() &&
+        this.reminderService.hasPendingNotifications()
+      ) {
+        if ((await this.deliverPending()) === 'deferred') {
+          this.deliveryDeferred =
+            recoveryVersion === this.recoveryVersion &&
+            opportunityVersion === this.opportunityVersion;
+          break;
+        }
+      }
     } catch (error) {
-      // FAILURE: Do NOT mark as notified
-      // @requirement REQ-ASYNC-011
-      // The notification will be included in the next turn's reminder
-      debugLogger.error(
-        '[AsyncTaskAutoTrigger] Failed to auto-trigger:',
-        error,
-      );
+      this.deliveryFailed = recoveryVersion === this.recoveryVersion;
+      throw error;
     } finally {
       this.isTriggering = false;
-    }
-
-    // RE-CHECK only after a successful delivery: events that arrived during
-    // the in-flight trigger may have created new pending notifications.
-    // On failure, the notification rides the next turn instead — re-checking
-    // would create an infinite retry loop (#1995 slice 7).
-    if (
-      delivered &&
-      !this.isAgentBusy() &&
-      this.reminderService.hasPendingNotifications()
-    ) {
-      void this.maybeAutoTrigger();
+      if (
+        !this.deliveryFailed &&
+        (!subscription.active ||
+          recoveryVersion !== this.recoveryVersion ||
+          opportunityVersion !== this.opportunityVersion)
+      ) {
+        this.scheduleAutoTriggerCheck();
+      }
     }
   }
 
@@ -218,7 +245,7 @@ export class AsyncTaskAutoTrigger {
    * Extracted as a helper to keep {@link maybeAutoTrigger} within complexity
    * limits. Throws on delivery failure so the caller can skip marking.
    */
-  private async deliverPending(): Promise<void> {
+  private async deliverPending(): Promise<'delivered' | 'deferred'> {
     // Generate the notification message — captures the exact task IDs
     // included so we only mark those as notified (not tasks that complete
     // between now and delivery).
@@ -226,14 +253,16 @@ export class AsyncTaskAutoTrigger {
 
     if (!result) {
       // Nothing to notify (race condition - already delivered)
-      return;
+      return 'delivered';
     }
 
     // Attempt delivery
-    await this.triggerAgentTurn(result.text);
+    if ((await this.triggerAgentTurn(result.text)) === 'deferred')
+      return 'deferred';
 
     // SUCCESS: Mark only the tasks whose content was delivered
     // @requirement REQ-ASYNC-011
     this.reminderService.markNotified(result.notifiedTaskIds);
+    return 'delivered';
   }
 }

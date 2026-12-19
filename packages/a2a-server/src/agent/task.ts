@@ -9,8 +9,13 @@ import type {
   StructuredError,
   ToolConfirmation,
   ToolUpdate,
+  AgentInput,
+  McpServerInfo,
+  ToolDecision,
+  ToolDecisionPayload,
+  ToolInfo,
+  TurnOptions,
 } from '@vybestack/llxprt-code-agents';
-import type { Agent } from '@vybestack/llxprt-code-agents';
 import {
   parseAndFormatApiError,
   ToolConfirmationOutcome,
@@ -58,14 +63,15 @@ import { resolveTimestamp } from './task-runtime-helpers.js';
  * the enum lacks; both report as DISCONNECTED, matching the legacy default
  * for servers with no healthy connection.
  */
-function mapPublicMcpStatus(
-  status: 'connected' | 'connecting' | 'disconnected' | 'error' | 'disabled',
-): MCPServerStatus {
+function mapPublicMcpStatus(status: McpServerInfo['status']): MCPServerStatus {
   if (status === 'connected') {
     return MCPServerStatus.CONNECTED;
   }
   if (status === 'connecting') {
     return MCPServerStatus.CONNECTING;
+  }
+  if (status === 'disconnecting') {
+    return MCPServerStatus.DISCONNECTING;
   }
   return MCPServerStatus.DISCONNECTED;
 }
@@ -85,7 +91,6 @@ export class Task {
   taskState: TaskState;
   eventBus?: ExecutionEventBus;
 
-  private readonly agent: Agent;
   private readonly autoExecute: boolean;
   private promptCount = 0;
   private currentPromptId: string;
@@ -121,42 +126,42 @@ export class Task {
   constructor(
     taskId: string,
     contextId: string,
-    agent: Agent,
+    private readonly streamTurn: (
+      input: AgentInput,
+      opts?: TurnOptions,
+    ) => AsyncIterable<AgentEvent>,
+    private readonly injectSteer: (text: string) => void,
+    private readonly readModel: () => string,
+    private readonly readProvider: () => string,
+    private readonly listTools: () => readonly ToolInfo[],
+    private readonly listMcpServers: () => readonly McpServerInfo[],
+    private readonly respondToConfirmation: (
+      confirmationId: string,
+      decision: ToolDecision,
+      payload?: ToolDecisionPayload,
+      requiresUserConfirmation?: boolean,
+    ) => void,
+    private readonly disposeAgent: () => Promise<void>,
     eventBus?: ExecutionEventBus,
     autoExecute = false,
   ) {
     this.id = taskId;
     this.contextId = contextId;
-    this.agent = agent;
     this.eventBus = eventBus;
     this.autoExecute = autoExecute;
     this.taskState = 'submitted';
     this.currentPromptId = '';
   }
 
-  static async create(
-    taskId: string,
-    contextId: string,
-    agent: Agent,
-    eventBus?: ExecutionEventBus,
-    autoExecute = false,
-  ): Promise<Task> {
-    return new Task(taskId, contextId, agent, eventBus, autoExecute);
-  }
-
-  get agentFacade(): Agent {
-    return this.agent;
-  }
-
   async dispose(): Promise<void> {
     // A paused approval turn would otherwise outlive the task: abort it so
     // its suspended generator ends before the underlying agent goes away.
     this.#abortActiveTurn();
-    await this.agent.dispose();
+    await this.disposeAgent();
   }
 
   getMetadata(): TaskMetadata {
-    const tools = this.agent.listTools();
+    const tools = this.listTools();
     const toolByKey = new Map(
       tools.map((tool) => [`${tool.server ?? ''}.${tool.name}`, tool]),
     );
@@ -171,7 +176,7 @@ export class Task {
         parameterSchema: info?.parametersSchema,
       };
     };
-    const mcpServers = this.agent.mcp.listServers().map((server) => ({
+    const mcpServers = this.listMcpServers().map((server) => ({
       name: server.name,
       status: mapPublicMcpStatus(server.status),
       tools: (server.tools ?? []).map((tool) =>
@@ -187,7 +192,7 @@ export class Task {
       id: this.id,
       contextId: this.contextId,
       taskState: this.taskState,
-      model: this.modelInfo?.model ?? this.agent.getModel(),
+      model: this.modelInfo?.model ?? this.readModel(),
       mcpServers,
       availableTools,
     };
@@ -209,7 +214,7 @@ export class Task {
       traceId?: string;
     } = {
       coderAgent: coderAgentMessage,
-      model: this.modelInfo?.model ?? this.agent.getModel(),
+      model: this.modelInfo?.model ?? this.readModel(),
     };
 
     if (metadataError) {
@@ -322,7 +327,7 @@ export class Task {
       const controller = new AbortController();
       this.turnAbortController = controller;
       const turnSignal = AbortSignal.any([aborted, controller.signal]);
-      const stream = this.agent.stream(llmParts, {
+      const stream = this.streamTurn(llmParts, {
         signal: turnSignal,
         promptId: this.currentPromptId,
       }) as AsyncGenerator<AgentEvent, void, unknown>;
@@ -447,7 +452,7 @@ export class Task {
    * active; the Agent stashes the message until the next tool boundary.
    */
   injectSteerText(text: string): void {
-    this.agent.injectSteer(text);
+    this.injectSteer(text);
   }
 
   // ── Confirmation handling (public Agent confirmation API) ──────────────────
@@ -479,7 +484,7 @@ export class Task {
         confirmation.toolCallId +
         '.',
     );
-    this.agent.tools.respondToConfirmation(
+    this.respondToConfirmation(
       confirmation.confirmationId,
       ToolConfirmationOutcome.ProceedOnce,
     );
@@ -548,7 +553,7 @@ export class Task {
       // fire-onto-bus, so a process-global env window around this call would
       // shield nothing while exposing other tasks to transient mutation.
       // Real isolation needs a facade-level credential-context API.
-      this.agent.tools.respondToConfirmation(
+      this.respondToConfirmation(
         confirmation.confirmationId,
         confirmationOutcome,
         confirmPayload,
@@ -756,11 +761,11 @@ export class Task {
     ) {
       return undefined;
     }
-    return this.modelInfo?.model ?? this.agent.getModel();
+    return this.modelInfo?.model ?? this.readModel();
   }
 
   private getProviderName(): string | undefined {
-    const providerName = this.agent.getProvider().trim();
+    const providerName = this.readProvider().trim();
     return providerName === '' || providerName === UNCONFIGURED_PROVIDER
       ? undefined
       : providerName;

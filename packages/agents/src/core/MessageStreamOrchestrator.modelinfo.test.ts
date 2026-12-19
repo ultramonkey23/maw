@@ -23,8 +23,10 @@ import type { ServerAgentStreamEvent, ModelInfo } from './turn.js';
 import { AgentEventType } from './turn.js';
 import type { ChatSession } from './chatSession.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
+import type { RuntimeProvider } from '@vybestack/llxprt-code-core';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import type { LoopDetectionService } from '@vybestack/llxprt-code-core/services/loopDetectionService.js';
+import { createLoopDetectorStub } from './__tests__/loop-detector-stub.js';
 import type { ComplexityAnalyzer } from '@vybestack/llxprt-code-core/services/complexity-analyzer.js';
 import { tokenLimit } from '@vybestack/llxprt-code-core/core/tokenLimits.js';
 import {
@@ -179,13 +181,7 @@ function buildOrchestrator(options: BuildOptions = {}): {
       error: vi.fn(),
       info: vi.fn(),
     } as unknown as DebugLogger,
-    loopDetector: {
-      reset: vi.fn(),
-      turnStarted: vi.fn().mockResolvedValue(false),
-      addAndCheck: vi.fn().mockReturnValue(false),
-      checkpoint: vi.fn().mockReturnValue({}),
-      restore: vi.fn(),
-    } as unknown as LoopDetectionService,
+    loopDetector: createLoopDetectorStub(),
     todoContinuationService: {
       clearPausedState: vi.fn().mockResolvedValue(undefined),
       toolActivityCount: 0,
@@ -212,6 +208,7 @@ function buildOrchestrator(options: BuildOptions = {}): {
       shouldDeferStreamEvent: vi.fn().mockReturnValue(false),
     } as unknown as MessageStreamDeps['todoContinuationService'],
     ideContextTracker: {
+      isEnabled: () => false,
       getContextParts: vi.fn().mockReturnValue({
         contextParts: [],
         newIdeContext: undefined,
@@ -259,10 +256,39 @@ function buildOrchestrator(options: BuildOptions = {}): {
   };
 }
 
+function routedProvider(name: string): RuntimeProvider {
+  return {
+    name,
+    getModels: async () => [],
+    generateChatCompletion: () => {
+      throw new Error('The model info tests never call the provider');
+    },
+  };
+}
+
+/** Admitted parameters whose route carries the profile admitted for the stream. */
+function admitted(
+  providerName: string,
+  model: string,
+  profileName: string | null,
+): AdmittedModelParameters {
+  return {
+    providerName,
+    modelParams: {},
+    route: {
+      provider: routedProvider(providerName),
+      model,
+      profileName,
+      hasInlineKey: false,
+    },
+  };
+}
+
 /** Run execute and collect all ModelInfo events. */
 async function collectModelInfos(
   orchestrator: InstanceType<typeof MessageStreamOrchestrator>,
   promptId: string,
+  modelParameters?: AdmittedModelParameters,
 ): Promise<ModelInfo[]> {
   const events: ServerAgentStreamEvent[] = [];
   for await (const event of orchestrator.execute(
@@ -271,6 +297,9 @@ async function collectModelInfos(
     promptId,
     1,
     false,
+    false,
+    undefined,
+    modelParameters,
   )) {
     events.push(event);
   }
@@ -354,14 +383,51 @@ describe('MessageStreamOrchestrator — ModelInfo emission (issue #1770)', () =>
 
     state.lastPromptId = 'prompt-1';
 
-    // Change profile only
-    state.profileName = 'profile-b';
-
-    const infos = await collectModelInfos(orchestrator, 'prompt-1');
+    const infos = await collectModelInfos(
+      orchestrator,
+      'prompt-1',
+      admitted('openai', 'gpt-4', 'profile-b'),
+    );
 
     expect(infos).toHaveLength(1);
     expect(infos[0]?.profileName).toBe('profile-b');
     expect(infos[0]?.displayLabel).toBe('profile-b:gpt-4');
+  });
+
+  it('names the admitted profile even when the current profile state changed', async () => {
+    const { orchestrator } = buildOrchestrator({
+      model: 'gpt-4',
+      providerName: 'openai',
+      profileName: 'other',
+    });
+
+    const infos = await collectModelInfos(
+      orchestrator,
+      'prompt-admitted-snapshot',
+      admitted('openai', 'gpt-4', 'myprofile'),
+    );
+
+    expect(infos).toHaveLength(1);
+    expect(infos[0]?.profileName).toBe('myprofile');
+    expect(infos[0]?.displayLabel).toBe('myprofile:gpt-4');
+  });
+
+  it('reports no profile for an admitted route without one, whatever the current profile state', async () => {
+    const { orchestrator } = buildOrchestrator({
+      model: 'gpt-4',
+      providerName: 'openai',
+      profileName: 'other',
+    });
+
+    const infos = await collectModelInfos(
+      orchestrator,
+      'prompt-admitted-no-profile',
+      admitted('openai', 'gpt-4', null),
+    );
+
+    expect(infos).toHaveLength(1);
+    expect(infos[0]?.profileName).toBeNull();
+    expect(infos[0]?.displayLabel).toBe('gpt-4');
   });
 
   it('restores all committed previous history when initializing the next chat', async () => {
@@ -415,7 +481,11 @@ describe('MessageStreamOrchestrator — ModelInfo emission (issue #1770)', () =>
       profileName: 'glm',
     });
 
-    const infos = await collectModelInfos(orchestrator, 'prompt-lb-active');
+    const infos = await collectModelInfos(
+      orchestrator,
+      'prompt-lb-active',
+      admitted('load-balancer', 'glm-5.2', 'glm'),
+    );
 
     expect(infos).toHaveLength(1);
     expect(infos[0]?.model).toBe('glm-5.2');
@@ -431,7 +501,11 @@ describe('MessageStreamOrchestrator — ModelInfo emission (issue #1770)', () =>
       profileName: 'gpt56solhigh',
     });
 
-    const infos = await collectModelInfos(orchestrator, 'prompt-2501');
+    const infos = await collectModelInfos(
+      orchestrator,
+      'prompt-2501',
+      admitted('codex', 'gpt-5.6-sol', 'gpt56solhigh'),
+    );
 
     expect(infos).toHaveLength(1);
     expect(infos[0]?.model).toBe('gpt-5.6-sol');
@@ -448,6 +522,7 @@ describe('MessageStreamOrchestrator — ModelInfo emission (issue #1770)', () =>
     const infos = await collectModelInfos(
       orchestrator,
       'prompt-2501-noprofile',
+      admitted('codex', 'gpt-5.6-sol', null),
     );
 
     expect(infos).toHaveLength(1);

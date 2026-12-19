@@ -2,8 +2,19 @@
  * @plan:PLAN-20260617-COREAPI.P22
  * @requirement:REQ-014
  */
+import type {
+  WorkspaceIdePort,
+  WorkspaceTrustControlPort,
+} from '@vybestack/llxprt-code-core';
 
-import type { AgentIdeControl, IdeInfo, IdeStatus } from '../agent.js';
+import type {
+  AgentIdeControl,
+  IdeInfo,
+  IdeStatus,
+  Unsubscribe,
+} from '../agent.js';
+import type { WorkspaceIdeConnection } from '@vybestack/llxprt-code-core/services/workspace-ide-owner.js';
+import type { IdeContext } from '@vybestack/llxprt-code-ide-integration';
 import type { EditorCallbacks } from '../config-types.js';
 import {
   detectIdeFromEnv,
@@ -14,19 +25,12 @@ import {
   type FakeIdeFixtureEntry,
 } from '@vybestack/llxprt-code-ide-integration';
 
-/**
- * Callback bundle injected by AgentImpl so IdeControl can read the live IDE
- * mode flag and fire the SHARED editor callbacks (the same holder
- * `tools.setEditorCallbacks` writes).
- *
- * @plan:PLAN-20260617-COREAPI.P22
- * @requirement:REQ-014
- */
-export interface IdeControlDeps {
-  /** True when IDE mode is enabled in the agent's Config. */
-  readonly ideModeEnabled: () => boolean;
-  /** Reads the current shared editor-callbacks bundle (live, not snapshotted). */
-  readonly getEditorCallbacks: () => EditorCallbacks;
+export function assembleIdeControl(
+  trust: WorkspaceTrustControlPort,
+  ide: WorkspaceIdePort,
+  getEditorCallbacks: () => EditorCallbacks,
+): IdeControl {
+  return new IdeControl(trust, ide, () => ide.isEnabled(), getEditorCallbacks);
 }
 
 /** Maps a fake-fixture entry onto the public IdeInfo shape. */
@@ -39,7 +43,115 @@ function toIdeInfo(entry: FakeIdeFixtureEntry): IdeInfo {
 }
 
 export class IdeControl implements AgentIdeControl {
-  constructor(private readonly deps?: IdeControlDeps) {}
+  private closed = false;
+  private readonly subscriptions = new Set<Unsubscribe>();
+
+  constructor(
+    private readonly trustOwner: WorkspaceTrustControlPort,
+    private readonly ideOwner: WorkspaceIdePort,
+    private readonly readModeEnabled: () => boolean,
+    private readonly readEditorCallbacks: () => EditorCallbacks,
+  ) {}
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('Agent IDE control is disposed');
+  }
+
+  closeAdmission(): void {
+    this.closed = true;
+    const failures: unknown[] = [];
+    for (const unsubscribe of this.subscriptions) {
+      try {
+        unsubscribe();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    this.subscriptions.clear();
+    if (failures.length > 0)
+      throw new AggregateError(failures, 'IDE subscriptions cleanup failed');
+  }
+
+  private ownSubscription(unsubscribe: Unsubscribe): Unsubscribe {
+    const release = (): void => {
+      if (this.subscriptions.delete(release)) unsubscribe();
+    };
+    this.subscriptions.add(release);
+    return release;
+  }
+
+  readConnection(): WorkspaceIdeConnection {
+    this.assertOpen();
+    return this.ideOwner.readConnection();
+  }
+
+  readContext(): IdeContext | undefined {
+    this.assertOpen();
+    return this.ideOwner.readContext();
+  }
+
+  readWorkspaceTrust(): boolean | undefined {
+    this.assertOpen();
+    return this.ideOwner.readWorkspaceTrust();
+  }
+
+  subscribeContext(
+    listener: (context: IdeContext | undefined) => void,
+  ): Unsubscribe {
+    this.assertOpen();
+    return this.ownSubscription(this.ideOwner.subscribeContext(listener));
+  }
+
+  subscribeWorkspaceTrust(
+    listener: (trusted: boolean | undefined) => void,
+  ): Unsubscribe {
+    this.assertOpen();
+    return this.ownSubscription(
+      this.ideOwner.subscribeWorkspaceTrust(listener),
+    );
+  }
+
+  subscribeConnection(
+    listener: (connection: WorkspaceIdeConnection) => void,
+  ): Unsubscribe {
+    this.assertOpen();
+    return this.ownSubscription(this.ideOwner.subscribeConnection(listener));
+  }
+
+  async resolveDiff(
+    filePath: string,
+    outcome: 'accepted' | 'rejected',
+  ): Promise<void> {
+    this.assertOpen();
+    await this.ideOwner.resolveDiff(filePath, outcome);
+  }
+
+  isTrustedFolder(): boolean {
+    return this.trustOwner.isTrustedFolder();
+  }
+  getIdeTrust(): boolean | undefined {
+    return this.trustOwner.getIdeTrust();
+  }
+  setTrustedFolderLive(trusted: boolean): Promise<void> {
+    return this.trustOwner.setTrustedFolderLive(trusted);
+  }
+  whenTrustTransitionSettled(): Promise<void> {
+    return this.trustOwner.whenSettled();
+  }
+  getIdeMode(): boolean {
+    return this.ideOwner.isEnabled();
+  }
+  setIdeMode(enabled: boolean): void {
+    this.ideOwner.setEnabled(enabled);
+  }
+  async setIdeClientConnected(): Promise<void> {
+    this.assertOpen();
+    await this.ideOwner.connect();
+  }
+  async setIdeClientDisconnected(): Promise<void> {
+    this.assertOpen();
+    await this.ideOwner.disconnect();
+  }
 
   /**
    * Reads the fake IDE fixture when the shipped fake-IDE seam is active,
@@ -66,7 +178,7 @@ export class IdeControl implements AgentIdeControl {
     const detected = detectIdeFromEnv();
     return {
       name: detected.name,
-      trusted: false,
+      trusted: this.isTrustedFolder(),
     };
   }
 
@@ -79,7 +191,7 @@ export class IdeControl implements AgentIdeControl {
     return [
       {
         name: detected.name,
-        trusted: false,
+        trusted: this.isTrustedFolder(),
       },
     ];
   }
@@ -97,17 +209,17 @@ export class IdeControl implements AgentIdeControl {
     return {
       current: this.current(),
       detected: this.detected(),
-      modeEnabled: this.deps?.ideModeEnabled() ?? false,
+      modeEnabled: this.readModeEnabled(),
     };
   }
 
   async openEditor(): Promise<void> {
-    const callbacks = this.deps?.getEditorCallbacks();
-    callbacks?.onEditorOpen?.();
+    const callbacks = this.readEditorCallbacks();
+    callbacks.onEditorOpen?.();
   }
 
   async closeEditor(): Promise<void> {
-    const callbacks = this.deps?.getEditorCallbacks();
-    callbacks?.onEditorClose?.();
+    const callbacks = this.readEditorCallbacks();
+    callbacks.onEditorClose?.();
   }
 }

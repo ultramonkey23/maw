@@ -91,6 +91,38 @@ Run system diagnostics to check your environment:
 
 Reports on Node.js version, installed providers, keyring availability, sandbox readiness, and other environment checks.
 
+#### Routing Diagnostics
+
+After a load-balancer or standalone OAuth bucket request, `/diagnostics` includes a **Routing Diagnostics** block. It lists up to five recent logical requests for the current agent, oldest first, and shows where each one stopped. Use it to tell apart the reasons a request reached the second model without trying the first, or never left the machine.
+
+```
+## Routing Diagnostics
+
+### Request revision: rev-1
+- Policy: failover
+- Start reason: fresh-request
+- Outcome: served
+- Attempts:
+  - member 1, bucket 1 [phase: dispatch, result: provider-rejected (payment), sent: true, committed: false]
+  - member 1, bucket 2 [phase: committed, result: served, sent: true, committed: true]
+- Counts: actual sends: 2, budget limit: 6, rotation visits: 2
+```
+
+How to read it:
+
+- **Request revision** is an opaque label for the loaded routing profile. Reloading a profile gives later requests a new label, so you can see whether a request ran under the profile you expected.
+- **Member** and **bucket** are positions in the profile's configured order (member 1 is the first model, bucket 1 the first OAuth bucket of that member). The block never prints profile, model, account or bucket names.
+- **sent** is true only when a request reached the network transport. An absent credential shows `no-token` with `sent: false`. An OAuth refresh that did not produce a usable credential shows `refresh-failed`; an unsuccessful lock wait shows `lock-wait-failed`. A refresh after a provider rejection can appear on a separate unsent line, without changing the actual send count.
+- **committed** is true when output had already reached the caller, so the request could no longer be retried elsewhere.
+- **Never selected** marks a member that was passed over before any send. The result says why: `health-skip` (circuit breaker open), `tpm-skip` (below the `tpm_threshold`) or `context-skip` (the prompt did not fit its context window).
+- **rejection kinds** such as `payment`, `auth` or `rate_limit` come from the provider's own response. A plain throttle stays `rate_limit`; `quota` appears only when the provider reports an exhausted quota.
+- A `budget` phase with `result: unvisited` means the shared send budget (`retries`) ran out before that bucket or member was reached. Those targets were not tried and are not reported as failed.
+- **Outcome** values are `served`, `provider-rejected`, `credential-missing`, `no-member-eligible`, `budget-stop`, `aborted`, `failed` and `in-flight`.
+
+The block contains no error text, tokens, headers, file paths or prompts, and `/diagnostics` makes no network call to build it. The history is kept in memory for the current session only. The `Active Sub-Profile` and `Profile Distribution` lines in the Load Balancer Stats section above it describe which member was selected, not what was sent, so read dispatch from this block.
+
+Limits: standalone requests without a bucket session are not recorded, and child agents keep their own history. The trace does not show current quota, live lock ownership or lock wait duration. Each request keeps up to 64 entries and counts additional entries as `omitted attempts`.
+
 ## Authentication
 
 ### Key Storage and the OS Keyring
@@ -128,6 +160,7 @@ llxprt --provider xai --key-name xai-prod
 - **Linux headless/SSH:** No D-Bus session → keyring unavailable → falls back to encrypted files. This is fine — the fallback is secure.
 - **Linux containers:** Same situation. Use `--keyfile` or `--key` if the encrypted fallback doesn't work.
 - **macOS:** Keychain should work out of the box. If not, check `security list-keychains` in Terminal.
+- **macOS over SSH:** The login keychain is locked to the desktop session, so an SSH session (or a tmux server first started over SSH, even if you attach to it later from the desktop) cannot read credentials stored there. They look missing. A request that finds no credential in any bucket now reports "The OS keychain is locked to this session" instead of asking you to log in, and a profile that selects every bucket (`{all}`) reports the same instead of "No OAuth credentials are stored". `/provider claudecode` still offers a new login; a login done there is saved to the encrypted file fallback, as a second copy of that account's credential. To use the credentials you already have, run `security unlock-keychain ~/Library/Keychains/login.keychain-db` in that session and restart LLxprt Code, or start it from the desktop session.
 
 #### macOS: Repeated Keychain Password Prompts (Ad-hoc / Unsigned Bun)
 
@@ -224,6 +257,30 @@ export NODE_USE_SYSTEM_CA=1
 export NODE_EXTRA_CA_CERTS=/path/to/your/corporate-ca.crt
 ```
 
+**Bun runtime.** LLxprt Code runs on Bun, and Bun trusts its own bundled list of root CAs by default. Changing the operating system trust store does not change that list unless you ask Bun to read it. Bun 1.4.4 supports both options shown above:
+
+- `NODE_EXTRA_CA_CERTS=/path/to/ca.crt` adds the CA in that file to Bun's bundled roots. This is the most predictable choice because it does not depend on how your OS store is configured.
+- `NODE_USE_SYSTEM_CA=1` also adds the OS trust store. The value must be exactly `1`. Bun reads the same setting from its `--use-system-ca` flag, but the `llxprt` command does not forward Bun flags, so use the environment variable.
+
+What `NODE_USE_SYSTEM_CA=1` loads depends on the OS. On macOS, Bun reads certificates that your user or administrator trust settings mark as trusted, which is where a corporate CA installed by your IT team normally lives. It does not load Apple's built-in roots. A certificate that is only imported into a keychain, with no trust setting, is not loaded. On Windows, Bun reads the `ROOT`, `CA`, and `TrustedPeople` certificate stores. On Linux, it reads `SSL_CERT_FILE` or `SSL_CERT_DIR` if set, otherwise the standard system bundle locations. If `NODE_USE_SYSTEM_CA=1` does not fix the error, switch to `NODE_EXTRA_CA_CERTS`.
+
+**Minimum runtime versions.** In October 2026 several eMudhra intermediate CAs were found to have trivially weak private keys. They chain to `emSign ECC Root CA - G3` and, through a cross-signature, to Sectigo `AAA Certificate Services`. Runtimes that embed their own root store keep trusting those intermediates until they are updated. The fix is in these releases:
+
+| Runtime | Minimum version                         |
+| ------- | --------------------------------------- |
+| Bun     | 1.4.4                                   |
+| Node.js | 22.23.4, 24.22.1, or 26.12.1 (per line) |
+
+LLxprt Code pins Bun 1.4.4 and requires Node.js 24.22.1 or newer for the checkout, the `engines` fields, and the sandbox image.
+
+**Which Bun does the CLI run?** The answer depends on how you start it. A global npm install links `llxprt` to `bin/llxprt.mjs`, which only uses the Bun that ships inside the package (`node_modules/bun/bin/bun.exe`, or the matching `@oven/bun-<platform>` package) and never looks at your `PATH`. That bundled Bun can be older than the pinned version if you installed an older release, so `bun --version` in your shell tells you nothing about it. The POSIX launcher `packages/cli/bin/llxprt`, which a source checkout uses, makes one exception: on macOS it runs the Bun on your `PATH` when that Bun is at least the pinned version, and otherwise uses the bundled one. The CLI has no command that prints its Bun version, so check the running process. Start `llxprt`, then in another terminal run:
+
+```bash
+ps -axo command | grep '[l]lxprt.js'
+```
+
+The first word of the matching line is the Bun executable in use. Run that path with `--version` to see its version. Upgrade Node.js separately if you use it for npm or the tooling around the CLI.
+
 ### OAuth Troubleshooting
 
 OAuth tokens are stored in the OS keyring (same as named keys). If authentication fails:
@@ -231,6 +288,14 @@ OAuth tokens are stored in the OS keyring (same as named keys). If authenticatio
 1. Try logging out and re-authenticating: `/auth anthropic logout` then `/auth anthropic enable`
 2. If on a headless machine, use `--nobrowser` for manual code entry
 3. Check `LLXPRT_DEBUG='*'` output for token refresh errors
+
+#### A Claude Code bucket is out of quota
+
+When a Claude subscription bucket is past its 5-hour or weekly window, Anthropic answers with a 429 whose rate-limit headers mark the request as rejected and give the reset time. LLxprt Code moves the request to the next bucket at once, without waiting out the Retry-After. It also records the bucket and its reset time in `oauth/slot-cooldowns.json` in the log/state directory (`~/Library/Logs/llxprt-code` on macOS, `~/.local/state/llxprt-code` on Linux, `%LOCALAPPDATA%\llxprt-code\Log` on Windows; see [Application Directories](./reference/application-directories.md)). Every LLxprt Code process on the machine then starts on another bucket until the window resets. A per-model window, such as the weekly Opus limit, only moves Opus requests.
+
+A request the bucket serves removes the records that applied to its model, so a Sonnet success leaves an Opus-only record in place. Choosing the bucket with `/auth claudecode switch <bucket>` removes all of its records. Deleting the file clears every record.
+
+If the live bucket fails with a connection error or a server error while the other bucket is out of quota, the request goes back to the live bucket once before it is reported as exhausted.
 
 See [OAuth Setup](./oauth-setup.md) for detailed OAuth configuration.
 

@@ -6,11 +6,12 @@
  * Tests for load balancer ephemeral settings in setCommand
  * Issue #489 Phase 6
  */
+import type { CommandOwnerFixture } from '../../../__tests__/mockCommandContext.js';
 
 import { beforeEach, describe, expect, it, vi } from 'bun:test';
 import { createMockCommandContext } from '../../../__tests__/mockCommandContext.js';
-import type { CommandContext } from '../types.js';
-import { setCommand } from '../setCommand.js';
+
+import { createSetCommandForTest } from '../../../__tests__/set-command-test-owner.js';
 
 const mockRuntime = {
   getActiveModelParams: vi.fn(() => ({})),
@@ -19,16 +20,13 @@ const mockRuntime = {
   setActiveModelParam: vi.fn(),
   clearActiveModelParam: vi.fn(),
 };
-
-void vi.mock('../../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: () => mockRuntime,
-}));
+const setCommand = createSetCommandForTest(mockRuntime);
 
 describe('setCommand - load balancer settings', () => {
-  let context: CommandContext;
+  let context: CommandOwnerFixture;
 
   beforeEach(() => {
-    context = createMockCommandContext();
+    context = createMockCommandContext({ runtimeApi: mockRuntime });
     vi.clearAllMocks();
   });
 

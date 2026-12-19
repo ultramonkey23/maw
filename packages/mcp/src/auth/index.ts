@@ -6,8 +6,10 @@
 
 // Auth barrel exports
 export { MCPOAuthProvider } from './oauth-provider.js';
+export { awaitOAuthOperation } from './oauth-request.js';
 export type {
   MCPOAuthConfig,
+  McpOAuthBinding,
   OAuthAuthorizationResponse,
   OAuthClientRegistrationRequest,
   OAuthClientRegistrationResponse,
@@ -41,8 +43,4 @@ export type {
   McpAuthFactoryContribution,
   McpAuthFactoryRegistry,
 } from './mcp-auth-factory.js';
-export {
-  buildMcpAuthFactoryRegistry,
-  registerMcpAuthFactories,
-  getRegisteredMcpAuthFactoryRegistry,
-} from './mcp-auth-factory.js';
+export { buildMcpAuthFactoryRegistry } from './mcp-auth-factory.js';

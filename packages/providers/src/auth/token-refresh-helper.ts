@@ -15,11 +15,52 @@
 import { type OAuthTokenWithExtras } from '@vybestack/llxprt-code-auth';
 import { mergeRefreshedToken } from '@vybestack/llxprt-code-auth/token-merge.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { OAuthToken, TokenStore } from './types.js';
 import type { ProviderRegistry } from './provider-registry.js';
 import type { ProactiveRenewalManager } from './proactive-renewal-manager.js';
+import { rethrowIfStoreOutage } from './token-store-outage.js';
+import { OAuthSlotRefreshError } from '../errors.js';
 
 const logger = new DebugLogger('llxprt:oauth:token');
+
+export type RefreshErrorPolicy =
+  | 'return-null'
+  | 'throw'
+  | 'report-slot-failure';
+
+/**
+ * Releases refresh locks for one owner and retains each release failure until
+ * the owner retires. The releasing caller still sees the failure; retirement
+ * reports it once, because the caller's outcome does not reach the owner.
+ */
+export class RefreshLockReleases {
+  private readonly failures: unknown[] = [];
+
+  constructor(private readonly tokenStore: TokenStore) {}
+
+  async release(
+    providerName: string,
+    bucket: string | undefined,
+  ): Promise<void> {
+    try {
+      await this.tokenStore.releaseRefreshLock(providerName, bucket);
+    } catch (error) {
+      this.failures.push(error);
+      throw error;
+    }
+  }
+
+  /** Throws the retained failures once, then forgets them. */
+  throwRetained(): void {
+    if (this.failures.length > 0) {
+      throw new AggregateError(
+        this.failures.splice(0),
+        'Refresh lock release failed',
+      );
+    }
+  }
+}
 
 // --------------------------------------------------------------------------
 // Refresh-lock-miss handler
@@ -35,23 +76,61 @@ export async function handleRefreshLockMiss(
   thirtySecondsFromNow: number,
   tokenStore: TokenStore,
   proactiveRenewalManager: ProactiveRenewalManager,
+  releases: RefreshLockReleases,
+  signal?: AbortSignal,
 ): Promise<OAuthToken | null> {
   logger.debug(
     () =>
-      `[FLOW] Failed to acquire refresh lock for ${providerName}, checking disk...`,
+      `[FLOW] Failed to acquire refresh lock for ${providerName}, waiting for refreshed token...`,
   );
-  const reloadedToken = await tokenStore.getToken(providerName, bucketToUse);
-  if (reloadedToken && reloadedToken.expiry > thirtySecondsFromNow) {
-    logger.debug(
-      () => `[FLOW] Token was refreshed by another process for ${providerName}`,
-    );
+  const readFreshToken = async (): Promise<OAuthToken | null> => {
+    signal?.throwIfAborted();
+    const token = await tokenStore.getToken(providerName, bucketToUse);
+    signal?.throwIfAborted();
+    if (
+      !token ||
+      token.expiry <=
+        Math.max(thirtySecondsFromNow, Math.floor(Date.now() / 1000) + 30)
+    ) {
+      return null;
+    }
     proactiveRenewalManager.scheduleProactiveRenewal(
       providerName,
       bucketToUse,
-      reloadedToken,
+      token,
     );
-    return reloadedToken;
+    return token;
+  };
+  const deadline = performance.now() + 35_000;
+  let pollDelayMs = 25;
+  while (performance.now() < deadline) {
+    const token = await readFreshToken();
+    if (token) return token;
+
+    signal?.throwIfAborted();
+    const acquired = await tokenStore.acquireRefreshLock(providerName, {
+      waitMs: 0,
+      bucket: bucketToUse,
+    });
+    if (acquired) {
+      try {
+        return await readFreshToken();
+      } finally {
+        await releases.release(providerName, bucketToUse);
+      }
+    }
+
+    const remainingMs = deadline - performance.now();
+    if (remainingMs <= 0) return null;
+    try {
+      await sleep(Math.min(pollDelayMs, remainingMs), undefined, { signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    pollDelayMs = Math.min(pollDelayMs * 2, 1000);
   }
+  signal?.throwIfAborted();
   return null;
 }
 
@@ -72,9 +151,12 @@ export async function executeTokenRefresh(
   tokenStore: TokenStore,
   providerRegistry: ProviderRegistry,
   proactiveRenewalManager: ProactiveRenewalManager,
+  signal?: AbortSignal,
+  errorPolicy: RefreshErrorPolicy = signal ? 'throw' : 'return-null',
 ): Promise<OAuthToken | null> {
   try {
     const recheckToken = await tokenStore.getToken(providerName, bucketToUse);
+    signal?.throwIfAborted();
     if (recheckToken && recheckToken.expiry > thirtySecondsFromNow) {
       logger.debug(
         () =>
@@ -100,30 +182,26 @@ export async function executeTokenRefresh(
         () =>
           `[FLOW] Refresh token changed for ${providerName} — another process refreshed, skipping`,
       );
-      // Only return the disk token if it's still valid; otherwise return null
-      // so the caller can fall through to re-auth/failover.
-      if (recheckToken.expiry > thirtySecondsFromNow) {
-        proactiveRenewalManager.scheduleProactiveRenewal(
-          providerName,
-          bucketToUse,
-          recheckToken,
-        );
-        return recheckToken;
-      }
       return null;
     }
 
     const provider = providerRegistry.getProvider(providerName);
     if (!provider) return null;
 
-    const refreshedToken = await provider.refreshToken(recheckToken ?? token);
+    const refreshedToken = await provider.refreshToken(
+      recheckToken ?? token,
+      signal,
+    );
     if (!refreshedToken) {
+      signal?.throwIfAborted();
       logger.debug(
         () => `[FLOW] Token refresh returned null for ${providerName}`,
       );
       return null;
     }
 
+    // Upstream may have consumed a single-use refresh token. Persist its
+    // replacement before cancellation can release the refresh lock.
     const mergedToken = mergeRefreshedToken(
       (recheckToken ?? token) as OAuthTokenWithExtras,
       refreshedToken as OAuthTokenWithExtras,
@@ -132,6 +210,7 @@ export async function executeTokenRefresh(
       () => `[FLOW] Token refreshed for ${providerName}, saving to store...`,
     );
     await tokenStore.saveToken(providerName, mergedToken, bucketToUse);
+    signal?.throwIfAborted();
     proactiveRenewalManager.scheduleProactiveRenewal(
       providerName,
       bucketToUse,
@@ -139,6 +218,7 @@ export async function executeTokenRefresh(
     );
     return mergedToken;
   } catch (refreshError) {
+    if (signal?.aborted === true || errorPolicy === 'throw') throw refreshError;
     logger.debug(
       () =>
         `[FLOW] Token refresh FAILED for ${providerName}: ${refreshError instanceof Error ? refreshError.message : refreshError}`,
@@ -152,8 +232,8 @@ export async function executeTokenRefresh(
 // --------------------------------------------------------------------------
 
 /**
- * Try to refresh an expired disk token. Returns access_token on success,
- * or undefined when refresh is not possible or fails.
+ * Try to refresh an expired disk token. Returns the refreshed (merged) token on
+ * success, or undefined when refresh is not possible or fails.
  */
 export async function tryRefreshDiskToken(
   providerName: string,
@@ -161,11 +241,14 @@ export async function tryRefreshDiskToken(
   diskToken: OAuthToken,
   tokenStore: TokenStore,
   providerRegistry: ProviderRegistry,
-): Promise<string | undefined> {
+  signal?: AbortSignal,
+): Promise<OAuthToken | undefined> {
   const provider = providerRegistry.getProvider(providerName);
   if (!provider) return undefined;
   try {
-    const refreshedToken = await provider.refreshToken(diskToken);
+    signal?.throwIfAborted();
+    const refreshedToken = await provider.refreshToken(diskToken, signal);
+    signal?.throwIfAborted();
     if (refreshedToken) {
       const mergedToken = mergeRefreshedToken(
         diskToken as OAuthTokenWithExtras,
@@ -176,9 +259,10 @@ export async function tryRefreshDiskToken(
         () =>
           `[issue1317] Refreshed expired disk token for ${providerName}, skipping OAuth`,
       );
-      return mergedToken.access_token;
+      return mergedToken;
     }
   } catch (refreshError) {
+    if (signal?.aborted === true) throw refreshError;
     logger.debug(
       () =>
         `[issue1317] Disk token refresh failed for ${providerName}: ${refreshError instanceof Error ? refreshError.message : refreshError}`,
@@ -189,7 +273,7 @@ export async function tryRefreshDiskToken(
 
 /**
  * Perform disk check while holding the refresh lock.
- * Returns access_token if a usable token exists (valid or refreshable),
+ * Returns the token if a usable one exists (valid or refreshable),
  * or undefined to continue to full auth.
  */
 export async function performDiskCheckUnderLock(
@@ -197,8 +281,11 @@ export async function performDiskCheckUnderLock(
   bucketToCheck: string | undefined,
   tokenStore: TokenStore,
   providerRegistry: ProviderRegistry,
-): Promise<string | undefined> {
+  signal?: AbortSignal,
+): Promise<OAuthToken | undefined> {
+  signal?.throwIfAborted();
   const diskToken = await tokenStore.getToken(providerName, bucketToCheck);
+  signal?.throwIfAborted();
   const thirtySecondsFromNow = Math.floor(Date.now() / 1000) + 30;
 
   if (diskToken && diskToken.expiry > thirtySecondsFromNow) {
@@ -206,7 +293,7 @@ export async function performDiskCheckUnderLock(
       () =>
         `[issue1262/1195] Found valid token on disk for ${providerName}, skipping OAuth`,
     );
-    return diskToken.access_token;
+    return diskToken;
   }
 
   // @fix issue1317: expired disk token with refresh_token — try refresh
@@ -221,6 +308,7 @@ export async function performDiskCheckUnderLock(
       diskToken,
       tokenStore,
       providerRegistry,
+      signal,
     );
     if (result !== undefined) {
       return result;
@@ -228,4 +316,119 @@ export async function performDiskCheckUnderLock(
   }
 
   return undefined;
+}
+export async function performDiskCheck(
+  providerName: string,
+  bucketToCheck: string | undefined,
+  tokenStore: TokenStore,
+  providerRegistry: ProviderRegistry,
+  renewals: ProactiveRenewalManager,
+  releases: RefreshLockReleases,
+  signal?: AbortSignal,
+): Promise<OAuthToken | null | undefined> {
+  signal?.throwIfAborted();
+  const lockAcquired = await tokenStore.acquireRefreshLock(providerName, {
+    waitMs: 5000,
+    bucket: bucketToCheck,
+  });
+
+  if (lockAcquired) {
+    try {
+      return await performDiskCheckUnderLock(
+        providerName,
+        bucketToCheck,
+        tokenStore,
+        providerRegistry,
+        signal,
+      );
+    } finally {
+      await releases.release(providerName, bucketToCheck);
+    }
+  }
+
+  let diskToken: OAuthToken | null = null;
+  try {
+    signal?.throwIfAborted();
+    diskToken = await tokenStore.getToken(providerName, bucketToCheck);
+    signal?.throwIfAborted();
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
+    rethrowIfStoreOutage(error);
+    logger.debug(
+      `[issue1262/1195] Disk fallback read failed for ${providerName}:`,
+      error,
+    );
+    return undefined;
+  }
+  const thirtySecondsFromNow = Math.floor(Date.now() / 1000) + 30;
+  if (diskToken && diskToken.expiry > thirtySecondsFromNow) {
+    logger.debug(
+      () =>
+        `[issue1262/1195] Found valid token on disk after lock timeout for ${providerName}`,
+    );
+    renewals.scheduleProactiveRenewal(providerName, bucketToCheck, diskToken);
+    return diskToken;
+  }
+  return undefined;
+}
+
+export async function refreshTokenUnderLock(
+  providerName: string,
+  bucketToUse: string | undefined,
+  token: OAuthToken,
+  thirtySecondsFromNow: number,
+  tokenStore: TokenStore,
+  providerRegistry: ProviderRegistry,
+  renewals: ProactiveRenewalManager,
+  releases: RefreshLockReleases,
+  signal?: AbortSignal,
+  errorPolicy: RefreshErrorPolicy = signal ? 'throw' : 'return-null',
+): Promise<OAuthToken | null> {
+  logger.debug(
+    () =>
+      `[FLOW] Token expired or expiring soon for ${providerName}, attempting refresh with lock...`,
+  );
+
+  const lockAcquired = await tokenStore.acquireRefreshLock(providerName, {
+    waitMs: 10000,
+    bucket: bucketToUse,
+  });
+
+  if (!lockAcquired) {
+    signal?.throwIfAborted();
+    const refreshed = await handleRefreshLockMiss(
+      providerName,
+      bucketToUse,
+      thirtySecondsFromNow,
+      tokenStore,
+      renewals,
+      releases,
+      signal,
+    );
+    if (refreshed === null && errorPolicy === 'report-slot-failure') {
+      throw new OAuthSlotRefreshError('lock-wait-failed');
+    }
+    return refreshed;
+  }
+
+  try {
+    signal?.throwIfAborted();
+    const refreshed = await executeTokenRefresh(
+      providerName,
+      bucketToUse,
+      token,
+      thirtySecondsFromNow,
+      tokenStore,
+      providerRegistry,
+      renewals,
+      signal,
+      errorPolicy,
+    );
+    if (refreshed === null && errorPolicy === 'report-slot-failure') {
+      throw new OAuthSlotRefreshError('refresh-failed');
+    }
+    return refreshed;
+  } finally {
+    await releases.release(providerName, bucketToUse);
+  }
 }

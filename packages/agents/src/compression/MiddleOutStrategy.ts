@@ -1,9 +1,13 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { bindCompressionProvider } from './utils.js';
 /**
  * @plan PLAN-20260211-COMPRESSION.P06
  * @plan PLAN-20260211-HIGHDENSITY.P03
@@ -20,13 +24,12 @@
  * ChatSession (getCompressionSplit, directCompressionCall, applyCompression).
  */
 
-import { readFileSync } from 'node:fs';
 import type {
   IContent,
   UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type {
@@ -41,7 +44,6 @@ import type {
 import {
   CompressionExecutionError,
   EmptySummaryError,
-  PromptResolutionError,
   isTransientCompressionError,
 } from '@vybestack/llxprt-code-core/core/compression/types.js';
 import {
@@ -49,14 +51,22 @@ import {
   aggregateTextFromBlocks,
   findForwardValidSplitPoint,
   buildTriggerInstruction,
-  COMPRESSION_SECURITY_PREAMBLE,
+  buildContextInjections,
+  buildLargeLastPromptInjection,
+  buildSecurityPreamble,
   runVerificationPass,
   sanitizeHistoryForCompression,
   mediaBlockToCompressionPlaceholder,
 } from './utils.js';
+import {
+  COMPRESSION_PROMPT_FILES,
+  loadCompressionPromptFile,
+} from '@vybestack/llxprt-code-core/core/compression/compressionPromptFiles.js';
+import {
+  stripScratchpadFromCompressionSummaries,
+  stripScratchpadSections,
+} from '@vybestack/llxprt-code-core/services/history/compressionSummaryScratchpad.js';
 import { buildContinuationDirective } from '@vybestack/llxprt-code-core/core/compression/continuationDirective.js';
-import { buildTranscriptPathNotice } from '@vybestack/llxprt-code-core/core/compression/transcriptPathNotice.js';
-import { getCompressionPrompt } from '@vybestack/llxprt-code-core/core/prompts.js';
 import { estimateTokens } from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
 import { buildCompressionChatOptions } from './compressionSystemPrompt.js';
 
@@ -70,7 +80,7 @@ const LAST_PROMPT_CONTEXT_MAX_LENGTH = 200;
 
 function destructureProviderResult(result: CompressionProviderResult): {
   provider: IProvider;
-  resolvedRuntime: ProviderRuntimeContext;
+  resolvedRuntime: ProviderRequestCollaborators;
   resolvedConfig?: Config;
   resolvedOptions?: RuntimeGenerateChatOptions['resolved'];
   invocation?: RuntimeGenerateChatOptions['invocation'];
@@ -85,6 +95,13 @@ function destructureProviderResult(result: CompressionProviderResult): {
 }
 
 export class MiddleOutStrategy implements CompressionStrategy {
+  constructor(
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private readonly providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
+  ) {}
+
   readonly name = 'middle-out' as const;
   readonly requiresLLM = true;
   /** @plan PLAN-20260211-HIGHDENSITY.P03 @requirement REQ-HD-001.3 */
@@ -116,7 +133,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
       toCompress: adjustedCompress,
       toKeepBottom: adjustedBottom,
       lastUserPromptContext,
-      largeLastPromptInjection,
+      largeLastPrompt,
     } = this.preserveLastUserPrompt(toKeepTop, toCompress, toKeepBottom);
     toCompress = adjustedCompress;
     toKeepBottom = adjustedBottom;
@@ -138,7 +155,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
     const compressionRequest = this.buildCompressionRequest(
       context,
       toCompress,
-      largeLastPromptInjection,
+      largeLastPrompt,
     );
 
     const { finalSummary, capturedUsage } = await this.compressAndVerify(
@@ -163,6 +180,8 @@ export class MiddleOutStrategy implements CompressionStrategy {
       toCompress,
       toKeepBottom,
       capturedUsage,
+      providerResult.provider.name,
+      providerResult.resolvedOptions?.model ?? null,
     );
 
     return { kind: 'applied', newHistory, metadata };
@@ -171,16 +190,21 @@ export class MiddleOutStrategy implements CompressionStrategy {
   private buildCompressionRequest(
     context: CompressionContext,
     toCompress: IContent[],
-    largeLastPromptInjection: IContent[],
+    largeLastPrompt: string | undefined,
   ): IContent[] {
-    const prompt = this.resolvePrompt(context);
-    const triggerInstruction = buildTriggerInstruction(toCompress);
+    const prompt = loadCompressionPromptFile(
+      context,
+      COMPRESSION_PROMPT_FILES.instructions,
+    );
+    const triggerInstruction = buildTriggerInstruction(context, toCompress);
     return [
-      COMPRESSION_SECURITY_PREAMBLE,
+      buildSecurityPreamble(context),
       { speaker: 'human', blocks: [{ type: 'text', text: prompt }] },
       ...sanitizeHistoryForCompression(toCompress),
-      ...this.buildContextInjections(context),
-      ...largeLastPromptInjection,
+      ...buildContextInjections(context),
+      ...(largeLastPrompt === undefined
+        ? []
+        : [buildLargeLastPromptInjection(context, largeLastPrompt)]),
       {
         speaker: 'human',
         blocks: [{ type: 'text', text: triggerInstruction }],
@@ -192,7 +216,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
     context: CompressionContext,
     provider: IProvider,
     summary: string,
-    resolvedRuntime: ProviderRuntimeContext,
+    resolvedRuntime: ProviderRequestCollaborators,
     resolvedConfig: Config | undefined,
     resolvedOptions: RuntimeGenerateChatOptions['resolved'] | undefined,
     invocation: RuntimeGenerateChatOptions['invocation'] | undefined,
@@ -204,6 +228,10 @@ export class MiddleOutStrategy implements CompressionStrategy {
       provider,
       summary,
       context,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
       resolvedRuntime,
       resolvedConfig,
       resolvedOptions,
@@ -218,6 +246,8 @@ export class MiddleOutStrategy implements CompressionStrategy {
     toCompress: IContent[],
     toKeepBottom: IContent[],
     capturedUsage: UsageStats | undefined,
+    summaryAuthorProvider: string,
+    summaryAuthorModel: string | null,
   ): CompressionResultMetadata {
     return {
       originalMessageCount: history.length,
@@ -227,6 +257,11 @@ export class MiddleOutStrategy implements CompressionStrategy {
       topPreserved: toKeepTop.length,
       bottomPreserved: toKeepBottom.length,
       middleCompressed: toCompress.length,
+      auditProvenance: {
+        summaryAuthorModel,
+        summaryAuthorProvider,
+        compressionStrategy: 'middle-out',
+      },
       ...(capturedUsage ? { usage: capturedUsage } : {}),
     };
   }
@@ -351,29 +386,6 @@ export class MiddleOutStrategy implements CompressionStrategy {
     return -1;
   }
 
-  private resolvePrompt(context: CompressionContext): string {
-    const resolved = context.promptResolver.resolveFile(
-      context.promptBaseDir,
-      'compression.md',
-      context.promptContext,
-    );
-
-    if (resolved.found && resolved.path) {
-      try {
-        return readFileSync(resolved.path, 'utf-8');
-      } catch {
-        // Fall through to hardcoded default
-      }
-    }
-
-    // Fall back to the hardcoded compression prompt
-    const fallback = getCompressionPrompt();
-    if (!fallback) {
-      throw new PromptResolutionError('compression.md');
-    }
-    return fallback;
-  }
-
   /**
    * Calls the provider, throws EmptySummaryError with diagnostics if the
    * summary is empty, then runs the optional verification pass.
@@ -392,7 +404,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
     } = providerResult;
 
     const {
-      text: summary,
+      text: rawSummary,
       usage: capturedUsage,
       diagnostics,
     } = await this.callProvider(
@@ -405,6 +417,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
       invocation,
     );
 
+    const summary = stripScratchpadSections(rawSummary);
     if (!summary.trim()) {
       throw new EmptySummaryError('middle-out', diagnostics);
     }
@@ -422,11 +435,25 @@ export class MiddleOutStrategy implements CompressionStrategy {
     return { finalSummary, capturedUsage };
   }
 
+  private bindProvider(
+    provider: IProvider,
+    config: Config | undefined,
+  ): IProvider {
+    return bindCompressionProvider(
+      provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      config?.getTargetDir(),
+    );
+  }
+
   private async callProvider(
     provider: IProvider,
     request: IContent[],
     context: CompressionContext,
-    resolvedRuntime: ProviderRuntimeContext,
+    resolvedRuntime: ProviderRequestCollaborators,
     resolvedConfig: Config | undefined,
     resolvedOptions: RuntimeGenerateChatOptions['resolved'] | undefined,
     invocation: RuntimeGenerateChatOptions['invocation'] | undefined,
@@ -439,7 +466,6 @@ export class MiddleOutStrategy implements CompressionStrategy {
       blockTypeCounts?: Record<string, number>;
     };
   }> {
-    const providerRuntime = resolvedRuntime;
     // Declared above the try block so partial diagnostics are available
     // to the catch handler when a mid-stream error interrupts the loop.
     let summary = '';
@@ -450,10 +476,13 @@ export class MiddleOutStrategy implements CompressionStrategy {
     const blockTypeCounts: Record<string, number> = {};
 
     try {
-      const stream = provider.generateChatCompletion(
+      const stream = this.bindProvider(
+        provider,
+        resolvedConfig,
+      ).generateChatCompletion(
         await buildCompressionChatOptions({
           contents: request,
-          providerRuntime,
+          providerRuntime: resolvedRuntime,
           resolvedConfig,
           fallbackConfig: context.config,
           resolvedOptions,
@@ -461,6 +490,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
           fallbackModel: context.runtimeState.model,
           runtimeState: context.runtimeState,
           provider,
+          modelParameters: context.modelParameters,
           source: 'MiddleOutStrategy.callProvider',
         }),
       );
@@ -513,7 +543,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
     toCompress: IContent[];
     toKeepBottom: IContent[];
     lastUserPromptContext: string | undefined;
-    largeLastPromptInjection: IContent[];
+    largeLastPrompt: string | undefined;
   } {
     const fullHistory = [...toKeepTop, ...toCompress, ...toKeepBottom];
     const lastHumanIndex = this.findLastHumanMessageIndex(fullHistory);
@@ -523,7 +553,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
         toCompress: [...toCompress],
         toKeepBottom: [...toKeepBottom],
         lastUserPromptContext: undefined,
-        largeLastPromptInjection: [],
+        largeLastPrompt: undefined,
       };
     }
 
@@ -543,7 +573,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
         toCompress: [...toCompress],
         toKeepBottom: [...toKeepBottom],
         lastUserPromptContext: context || undefined,
-        largeLastPromptInjection: [],
+        largeLastPrompt: undefined,
       };
     }
 
@@ -563,7 +593,7 @@ export class MiddleOutStrategy implements CompressionStrategy {
         toCompress: [...remainingCompress],
         toKeepBottom: [...movedMessages, ...toKeepBottom],
         lastUserPromptContext: context || undefined,
-        largeLastPromptInjection: [],
+        largeLastPrompt: undefined,
       };
     }
 
@@ -571,22 +601,11 @@ export class MiddleOutStrategy implements CompressionStrategy {
       messageText.length > LAST_PROMPT_CONTEXT_MAX_LENGTH
         ? messageText.slice(0, LAST_PROMPT_CONTEXT_MAX_LENGTH) + '...'
         : messageText;
-    const injection: IContent = {
-      speaker: 'human',
-      blocks: [
-        {
-          type: 'text',
-          text: `IMPORTANT — The user's most recent message (summarized because it was too long to preserve literally). Summarize this user request faithfully and completely, preserving their exact intent, problems described, and any specific instructions:
-
-${messageText}`,
-        },
-      ],
-    };
     return {
       toCompress: [...toCompress],
       toKeepBottom: [...toKeepBottom],
       lastUserPromptContext: context || undefined,
-      largeLastPromptInjection: [injection],
+      largeLastPrompt: messageText,
     };
   }
 
@@ -599,8 +618,13 @@ ${messageText}`,
     return -1;
   }
 
+  /**
+   * The last human entry can be an older compression summary; its text is
+   * taken without scratchpad sections, as in the compressed span (#4128).
+   */
   private extractTextFromMessage(message: IContent): string {
-    return message.blocks
+    return stripScratchpadFromCompressionSummaries([message])
+      .flatMap((cleaned) => cleaned.blocks)
       .map((block) => {
         if (block.type === 'text') {
           return block.text;
@@ -678,42 +702,5 @@ ${messageText}`,
         middleCompressed: split?.middleCompressed ?? 0,
       },
     };
-  }
-
-  /**
-   * @plan PLAN-20260211-HIGHDENSITY.P23
-   * @requirement REQ-HD-011.3, REQ-HD-012.2
-   * @pseudocode prompts-todos.md lines 251-276
-   */
-  private buildContextInjections(context: CompressionContext): IContent[] {
-    const injections: IContent[] = [];
-
-    if (context.activeTodos && context.activeTodos.trim().length > 0) {
-      injections.push({
-        speaker: 'human',
-        blocks: [
-          {
-            type: 'text',
-            text: `The following are the current active todo/task items. When summarizing, preserve context about why each task exists and what has been tried:
-
-${context.activeTodos}`,
-          },
-        ],
-      });
-    }
-
-    if (context.transcriptPath) {
-      injections.push({
-        speaker: 'human',
-        blocks: [
-          {
-            type: 'text',
-            text: buildTranscriptPathNotice(context.transcriptPath),
-          },
-        ],
-      });
-    }
-
-    return injections;
   }
 }

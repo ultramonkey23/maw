@@ -3,6 +3,14 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+export {
+  WorkspaceDefinitionOwner,
+  type ProfileDefinitionListing,
+  type ProfileDefinitionReads,
+  type ProfileDefinitionWrites,
+  type SubagentDefinitionReads,
+  type SubagentDefinitionWrites,
+} from './services/workspace-definition-owner.js';
 
 // Export safety utilities
 export * from './safety/index.js';
@@ -42,6 +50,8 @@ export * from './skills/skillDiscovery.js';
 
 // Export environment sanitization
 export * from './services/environmentSanitization.js';
+export { OwnedFetch } from './utils/fetch.js';
+export type { NetworkFetch } from './utils/fetch.js';
 
 // Export debugLogger
 export * from './utils/debugLogger.js';
@@ -67,6 +77,7 @@ export {
 } from './services/asyncTaskManager.js';
 export { AsyncTaskReminderService } from './services/asyncTaskReminderService.js';
 export { AsyncTaskAutoTrigger } from './services/asyncTaskAutoTrigger.js';
+export { resolveShellJobSettings } from './config/asyncTaskServices.js';
 export {
   ShellJobManager,
   type ShellJob,
@@ -108,11 +119,7 @@ export * from './core/logger.js';
 export * from './core/prompts.js';
 export * from './core/tokenLimits.js';
 export * from './core/turn.js';
-export {
-  type SubagentSchedulerFactory,
-  type InteractiveSubagentSchedulerHost,
-  hasInteractiveSubagentScheduler,
-} from './core/subagentTypes.js';
+export {} from './core/subagentTypes.js';
 export { buildContinuationDirective } from './core/compression/continuationDirective.js';
 export { buildTranscriptPathNotice } from './core/compression/transcriptPathNotice.js';
 
@@ -169,7 +176,6 @@ export {
 export * from './utils/browser-profile-discovery.js';
 export * from './utils/errorParsing.js';
 export * from './utils/ignorePatterns.js';
-export * from './utils/partUtils.js';
 export * from './utils/ide-trust.js';
 export * from './utils/thoughtUtils.js';
 export * from './utils/events.js';
@@ -186,10 +192,6 @@ export {
   AuthPrecedenceResolver,
   type AuthPrecedenceConfig,
   type OAuthManager,
-  flushRuntimeAuthScope,
-  invalidateProviderRuntimeCache,
-  type RuntimeAuthScopeFlushResult,
-  type RuntimeAuthScopeCacheEntrySummary,
   type OAuthTokenRequestMetadata,
   type OAuthToken,
   type AuthStatus,
@@ -245,11 +247,7 @@ export type {
   SecureStoreOptions,
   SecureStoreErrorCode,
 } from './storage/secure-store.js';
-export {
-  ProviderKeyStorage,
-  getProviderKeyStorage,
-  resetProviderKeyStorage,
-} from './storage/provider-key-storage.js';
+export { ProviderKeyStorage } from './storage/provider-key-storage.js';
 export * from './storage/local-media-store.js';
 export * from './storage/SessionPersistenceService.js';
 export * from './storage/media-admission-service.js';
@@ -259,8 +257,11 @@ export * from './storage/media-lifecycle-metrics.js';
 // Export services
 export * from './services/fileDiscoveryService.js';
 export * from './services/gitService.js';
+export {
+  WorkspaceCheckpointOwner,
+  type WorkspaceCheckpointOperations,
+} from './services/workspace-checkpoint-owner.js';
 export * from './services/fileSystemService.js';
-export { ContextManager } from './services/contextManager.js';
 
 // Export IDE specific logic
 // IDE integration code now lives in @vybestack/llxprt-code-ide-integration.
@@ -475,7 +476,6 @@ export {
 export * from './tools-adapters/index.js';
 export {
   ToolKeyStorage,
-  getToolKeyStorage,
   type ToolKeyStorageOptions,
 } from './tools/tool-key-storage.js';
 export {
@@ -492,13 +492,7 @@ export {
   MCPServerStatus,
   MCPDiscoveryState,
   McpClient,
-  getAllMCPServerStatuses,
-  getMCPServerStatus,
-  updateMCPServerStatus,
-  addMCPStatusChangeListener,
-  removeMCPStatusChangeListener,
   createTransport,
-  mcpServerRequiresOAuth,
   populateMcpServerCommand,
   hasNetworkTransport,
   MCP_DEFAULT_TIMEOUT_MSEC,
@@ -590,10 +584,7 @@ export { ToolFormatter } from '@vybestack/llxprt-code-tools';
 
 export { createProviderRuntimeContext } from './runtime/providerRuntimeContext.js';
 export { createRuntimeSettingsService } from './runtime/settingsRuntimeAdapter.js';
-export type {
-  ProviderRuntimeContext,
-  ProviderRuntimeContextInit,
-} from './runtime/providerRuntimeContext.js';
+export type { ProviderRuntimeContext } from './runtime/providerRuntimeContext.js';
 
 // @plan PLAN-20251027-STATELESS5.P06
 // Export AgentRuntimeState types and functions for CLI adapter integration
@@ -601,9 +592,6 @@ export type {
   AgentRuntimeState,
   RuntimeStateParams,
   RuntimeStateSnapshot,
-  RuntimeStateChangedEvent,
-  RuntimeStateChangeCallback,
-  UnsubscribeFunction,
   getBaseUrl,
   getSessionId,
   getModelParams,
@@ -613,7 +601,6 @@ export {
   updateAgentRuntimeState,
   updateAgentRuntimeStateBatch,
   getAgentRuntimeStateSnapshot,
-  subscribeToAgentRuntimeState,
 } from './runtime/AgentRuntimeState.js';
 export type { RuntimeStateFromConfigOptions } from './runtime/runtimeStateFactory.js';
 export { createAgentRuntimeStateFromConfig as createRuntimeStateFromConfig } from './runtime/runtimeStateFactory.js';
@@ -639,6 +626,12 @@ export { createAgentRuntimeContext } from './runtime/createAgentRuntimeContext.j
 export * from './profiles/index.js';
 
 export type {
+  ProviderSwitcher,
+  ProviderSwitchOptions,
+  ProviderSwitchResult,
+  ApiKeyUpdateResult,
+  BaseUrlUpdateResult,
+  ModelChangeResult,
   RuntimeProvider,
   RuntimeProviderManager,
   RuntimeSessionTokenUsage,
@@ -655,6 +648,24 @@ export type {
   RuntimeGenerateChatOptions,
   RuntimeProviderTool,
   RuntimeProviderToolset,
+  RoutingAttemptSnapshot,
+  RoutingFailure,
+  RoutingOutcome,
+  RoutingPhase,
+  RoutingPolicy,
+  RoutingRequestSnapshot,
+  RoutingResult,
+  RoutingStartReason,
+} from './runtime/contracts/index.js';
+export {
+  ROUTING_ATTEMPT_LIMIT,
+  ROUTING_FAILURES,
+  ROUTING_OUTCOMES,
+  ROUTING_PHASES,
+  ROUTING_POLICIES,
+  ROUTING_REQUEST_HISTORY_LIMIT,
+  ROUTING_RESULTS,
+  ROUTING_START_REASONS,
 } from './runtime/contracts/index.js';
 
 // Export emoji filter system
@@ -705,6 +716,7 @@ export * from './models/index.js';
 
 // --- Subagent Feature: PLAN-20250117-SUBAGENTCONFIG ---
 export { SubagentManager } from './config/subagentManager.js';
+export { parseSettingsSubagentDefinitions } from './config/subagentSettingsParser.js';
 export type { SubagentConfig } from './config/types.js';
 // --- End of Subagent Feature ---
 export {
@@ -717,3 +729,25 @@ export {
 // @plan PLAN-20260211-SESSIONRECORDING.P03
 // Export session recording module
 export * from './recording/index.js';
+
+export { assembleWorkspaceMemory } from './config/workspace-memory-assembly.js';
+export {
+  WorkspaceMemoryOwner,
+  type InstructionReadOperations,
+  type InstructionSnapshot,
+  type WorkspaceMemoryOperations,
+} from './services/workspace-memory-owner.js';
+
+export type { WorkspaceTrustControlPort } from './services/workspace-trust-ports.js';
+export type {
+  WorkspaceTrustReader,
+  WorkspaceTrustReadPort,
+} from './services/workspace-trust-reader.js';
+export type { WorkspaceTrustTransition } from './services/workspace-trust-transition.js';
+export type {
+  WorkspaceIdePort,
+  WorkspaceIdeConnection,
+} from './services/workspace-ide-owner.js';
+
+export { WorkspaceTrustLifecycle } from './services/workspace-trust-lifecycle.js';
+export { initializeParser } from './utils/shell-parser.js';

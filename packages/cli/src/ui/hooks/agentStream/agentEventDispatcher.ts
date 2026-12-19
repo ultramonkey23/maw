@@ -23,7 +23,6 @@ import type {
   CanonicalFinishReason,
 } from '@vybestack/llxprt-code-core';
 import { isCanonicalFinishReason } from '@vybestack/llxprt-code-core';
-import { uiTelemetryService } from '@vybestack/llxprt-code-telemetry';
 import type {
   AgentEvent,
   AgentStopInfo,
@@ -38,10 +37,12 @@ import {
   buildRefusalNoticeMessage,
   buildFinishReasonMessage,
 } from './streamUtils.js';
-import { observeAssistantMessageCommitted } from '../../../observation/jspWiring.js';
+import type { ObservationCallbacks } from '../../../observation/jspWiring.js';
 import type { PendingResponseBuffer } from './pendingResponseBuffer.js';
 
 export interface AgentEventDeps {
+  observeAssistantMessageCommitted: ObservationCallbacks['observeAssistantMessageCommitted'];
+  setLastPromptTokenCount: (count: number) => void;
   addItem: (item: HistoryItemWithoutId, timestamp: number) => void;
   sanitizeContent: (text: string) => {
     text: string;
@@ -138,7 +139,7 @@ function flushPendingAiContent(
   if (pending?.type === 'gemini' || pending?.type === 'gemini_content') {
     const sanitized = deps.sanitizeContent(pending.text);
     if (!sanitized.blocked) {
-      observeAssistantMessageCommitted(sanitized.text, Date.now());
+      deps.observeAssistantMessageCommitted(sanitized.text, Date.now());
     }
     deps.flushPendingHistoryItem(userMessageTimestamp);
     deps.setPendingHistoryItem(null);
@@ -241,7 +242,10 @@ function computeFinishNotice(
   finished: FinishedValue | undefined,
 ): string | null | undefined {
   if (!finished) return null;
-  const refusal = buildRefusalNoticeMessage(finished.stopReason);
+  const refusal = buildRefusalNoticeMessage(
+    finished.stopReason,
+    finished.stopDetails,
+  );
   if (refusal) return refusal;
   if (!finished.reason) return undefined;
   return buildFinishReasonMessage(
@@ -298,6 +302,25 @@ function dispatchDoneEvent(
 }
 
 /**
+ * Recovery notices (refusal and stream-timeout retry progress, the summary
+ * when recovery gives up) are shown as info items. Notices without a source,
+ * such as an MCP discovery failure, are informational and keep rendering
+ * nothing here. Visible text from the refused attempt is committed first so
+ * the notice lands after it.
+ */
+function dispatchNoticeEvent(
+  event: Extract<AgentEvent, { type: 'notice' }>,
+  deps: AgentEventDeps,
+  agentMessageBuffer: string,
+  userMessageTimestamp: number,
+): DispatchResult {
+  if (event.source === undefined) return { agentMessageBuffer };
+  flushPendingAiContent(deps, userMessageTimestamp);
+  deps.addItem({ type: 'info', text: event.message }, userMessageTimestamp);
+  return { agentMessageBuffer: '' };
+}
+
+/**
  * Dispatches a single public AgentEvent to the appropriate React state update.
  */
 export function dispatchAgentEvent(
@@ -319,20 +342,16 @@ export function dispatchAgentEvent(
     case 'usage':
       return dispatchUsageEvent(event, deps, agentMessageBuffer);
     case 'model-info':
-      handleModelInfoEvent(deps, event.info, userMessageTimestamp);
-      return { agentMessageBuffer };
     case 'compression':
-      deps.handleChatCompressionEvent(event.info, userMessageTimestamp);
-      return resetBufferAfterTerminal(event.type, { agentMessageBuffer });
     case 'context-warning':
-      deps.handleContextWindowWillOverflowEvent(
-        event.estimatedRequestTokenCount,
-        event.remainingTokenCount,
-      );
-      return resetBufferAfterTerminal(event.type, { agentMessageBuffer });
     case 'citation':
-      deps.handleCitationEvent(event.citation, userMessageTimestamp);
-      return { agentMessageBuffer };
+    case 'notice':
+      return dispatchInformationalEvent(
+        event,
+        deps,
+        agentMessageBuffer,
+        userMessageTimestamp,
+      );
     case 'loop-detected':
       deps.loopDetectedRef.current = true;
       return resetBufferAfterTerminal(event.type, { agentMessageBuffer });
@@ -344,15 +363,11 @@ export function dispatchAgentEvent(
         userMessageTimestamp,
       );
     case 'hook-blocked':
-      return resetBufferAfterTerminal(
-        event.type,
-        dispatchStopInfo(
-          event.info,
-          'Execution blocked by hook: ',
-          deps,
-          agentMessageBuffer,
-          userMessageTimestamp,
-        ),
+      return dispatchHookBlockedEvent(
+        event,
+        deps,
+        agentMessageBuffer,
+        userMessageTimestamp,
       );
     case 'error':
       return dispatchErrorEvent(
@@ -369,18 +384,106 @@ export function dispatchAgentEvent(
     case 'retry':
       deps.handleStreamAttemptDiscarded();
       return { agentMessageBuffer: '' };
+    case 'attempt-boundary':
+      return dispatchAttemptBoundary(
+        deps,
+        agentMessageBuffer,
+        userMessageTimestamp,
+      );
     case 'tool-call':
     case 'tool-result':
     case 'tool-confirmation':
     case 'tool-status':
     case 'invalid-stream':
-    case 'notice':
       // No state change — display flows through displayCallbacks or is
       // handled by the loop internally.
       return { agentMessageBuffer };
     default:
       return { agentMessageBuffer };
   }
+}
+
+/**
+ * Continuation attempts of one prompt used to stream into the same pending
+ * assistant message (issue #3840). A message draws its thinking above its text,
+ * so a later attempt's thinking rendered above the earlier attempt's reply, and
+ * its first words ran onto the earlier last line. The boundary finishes the
+ * open assistant message, the same commit that precedes any non-assistant item,
+ * so the next attempt's thinking and text open a new message below it. Separate
+ * messages are separated by construction, so no text is inserted.
+ */
+function dispatchAttemptBoundary(
+  deps: AgentEventDeps,
+  agentMessageBuffer: string,
+  userMessageTimestamp: number,
+): DispatchResult {
+  const pending = deps.pendingHistoryItemRef.current;
+  if (pending?.type !== 'gemini' && pending?.type !== 'gemini_content') {
+    return { agentMessageBuffer };
+  }
+  flushPendingAiContent(deps, userMessageTimestamp);
+  return { agentMessageBuffer: '' };
+}
+
+function dispatchInformationalEvent(
+  event: Extract<
+    AgentEvent,
+    {
+      type:
+        | 'model-info'
+        | 'compression'
+        | 'context-warning'
+        | 'citation'
+        | 'notice';
+    }
+  >,
+  deps: AgentEventDeps,
+  agentMessageBuffer: string,
+  userMessageTimestamp: number,
+): DispatchResult {
+  if (event.type === 'notice') {
+    return dispatchNoticeEvent(
+      event,
+      deps,
+      agentMessageBuffer,
+      userMessageTimestamp,
+    );
+  }
+  if (event.type === 'model-info') {
+    handleModelInfoEvent(deps, event.info, userMessageTimestamp);
+    return { agentMessageBuffer };
+  }
+  if (event.type === 'compression') {
+    deps.handleChatCompressionEvent(event.info, userMessageTimestamp);
+    return resetBufferAfterTerminal(event.type, { agentMessageBuffer });
+  }
+  if (event.type === 'context-warning') {
+    deps.handleContextWindowWillOverflowEvent(
+      event.estimatedRequestTokenCount,
+      event.remainingTokenCount,
+    );
+    return resetBufferAfterTerminal(event.type, { agentMessageBuffer });
+  }
+  deps.handleCitationEvent(event.citation, userMessageTimestamp);
+  return { agentMessageBuffer };
+}
+
+function dispatchHookBlockedEvent(
+  event: Extract<AgentEvent, { type: 'hook-blocked' }>,
+  deps: AgentEventDeps,
+  agentMessageBuffer: string,
+  userMessageTimestamp: number,
+): DispatchResult {
+  return resetBufferAfterTerminal(
+    event.type,
+    dispatchStopInfo(
+      event.info,
+      'Execution blocked by hook: ',
+      deps,
+      agentMessageBuffer,
+      userMessageTimestamp,
+    ),
+  );
 }
 
 function dispatchTextEvent(
@@ -422,7 +525,7 @@ function dispatchUsageEvent(
   agentMessageBuffer: string,
 ): DispatchResult {
   if (event.usage.promptTokenCount !== undefined) {
-    uiTelemetryService.setLastPromptTokenCount(event.usage.promptTokenCount);
+    deps.setLastPromptTokenCount(event.usage.promptTokenCount);
   }
   return { agentMessageBuffer };
 }

@@ -1,3 +1,4 @@
+import { createSessionPolicyFixture } from '../core/__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -14,12 +15,12 @@
  * assert the observable state of the scope afterwards.
  */
 
-import { describe, it, expect, vi } from 'bun:test';
-import { TaskTool } from './task.js';
-import { createTaskToolConfig } from './__tests__/task-test-helpers.js';
-import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 import { SubagentTerminateMode } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { describe, expect, it, vi } from 'bun:test';
+import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
+import { createTaskToolConfig } from './__tests__/task-test-helpers.js';
+import { TaskTool } from './task.js';
 
 interface RestorationScope {
   output: {
@@ -59,9 +60,16 @@ function createRestorationHarness(
     config: {} as unknown,
     runtime: {} as unknown,
   });
-  const tool = new TaskTool(createTaskToolConfig(), {
+  const config = createTaskToolConfig();
+  const settingsRoot = createSessionPolicyFixture();
+  const tool = new TaskTool(config, {
+    readTaskPolicy: () => settingsRoot.owner.readTaskPolicy(),
+    readGovernance: () =>
+      settingsRoot.owner.readToolGovernance(config.getExcludeTools() ?? []),
+
     messageBus: new MessageBus(),
-    orchestratorFactory: () => ({ launch }) as unknown as SubagentOrchestrator,
+    launchChild: (request, signal) =>
+      (({ launch }) as unknown as SubagentOrchestrator).launch(request, signal),
     isInteractiveEnvironment: () => true,
   });
   return { scope, tool };

@@ -24,9 +24,13 @@
  */
 
 import { type IContent } from '../services/history/IContent.js';
+import type { CompressionAuditProvenance } from '../core/compression/types.js';
 import type { LocalMediaStore } from '../storage/local-media-store.js';
 
 export const SESSION_TITLE_MAX_LENGTH = 120;
+
+export type { RefusalPayload } from './refusalPayload.js';
+export type { RefusalRewritePayload } from './refusalRewritePayload.js';
 
 // ---------------------------------------------------------------------------
 // Event type discriminator
@@ -54,7 +58,9 @@ export type SessionEventType =
   | 'checkpoint_deleted'
   | 'session_forked'
   | 'session_named'
-  | 'semantic_media_purge';
+  | 'semantic_media_purge'
+  | 'refusal'
+  | 'refusal_rewrite';
 
 // ---------------------------------------------------------------------------
 // Event envelope
@@ -112,6 +118,26 @@ export interface CompressedPayload {
   summary: IContent;
   /** Number of items that were compressed into the summary. */
   itemsCompressed: number;
+  /** Summarizer provenance, absent in older session records. */
+  summary_author_model?: string | null;
+  summary_author_provider?: string | null;
+  compression_strategy?: CompressionAuditProvenance['compressionStrategy'];
+}
+
+export function compressedRecordPayload(
+  summary: IContent,
+  itemsCompressed: number,
+  provenance?: CompressionAuditProvenance,
+): CompressedPayload {
+  return {
+    summary,
+    itemsCompressed,
+    ...(provenance !== undefined && {
+      summary_author_model: provenance.summaryAuthorModel,
+      summary_author_provider: provenance.summaryAuthorProvider,
+      compression_strategy: provenance.compressionStrategy,
+    }),
+  };
 }
 
 /**
@@ -270,6 +296,13 @@ export interface SessionRecordingServiceConfig {
   cwd?: string;
   provider: string;
   model: string;
+  /**
+   * Reads the provider/model in effect right now. Called once, when the
+   * recording materializes, so the written `session_start` header carries the
+   * provider/model actually in use rather than the construction-time values
+   * (the provider can change between startup and the first message).
+   */
+  resolveProviderModel?: () => { provider: string; model: string };
   /** Hard bound for serialized records waiting for durable write. */
   maxQueueBytes?: number;
   /** Project-owned store used to verify referenced media during lifecycle replay. */
@@ -385,4 +418,15 @@ export type ContinueTarget =
 
 export interface ContinueResolution {
   target: ContinueTarget;
+}
+
+/**
+ * A recording that discovery found on disk but could not replay. Reported to
+ * callers instead of being thrown so one bad file cannot hide healthy sessions.
+ */
+export interface UnreadableRecording {
+  /** Only present when the header carried a valid string session id. */
+  sessionId?: string;
+  filePath: string;
+  reason: string;
 }

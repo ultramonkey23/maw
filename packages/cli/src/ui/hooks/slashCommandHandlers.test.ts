@@ -1,107 +1,267 @@
+import { installFixtureRawResume } from '../../__tests__/command-raw-resume-fixture.js';
+import {
+  performResume,
+  type RecordingSwapCallbacks,
+} from '../../services/performResume.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandHandlerFixture as SlashCommandHandlerDeps } from './slash-command-handler-deps-test-helpers.js';
+import type { CommandContext } from '../commands/types.js';
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
+import { createUiSessionOwner } from '../../__tests__/uiSessionOwner.js';
+import { directoriesChangedRecords } from '../../__tests__/recorded-directories.js';
+import {
+  bindFixtureHistoryLoader,
+  bindFixtureOwnerResume,
+  createCommands,
+} from '../../__tests__/command-history-result-fixture.js';
+import { bindCommandErrorRecorder } from './commandErrorRecorderHost.js';
+import { createDeps } from './slash-command-handler-deps-test-helpers.js';
+import { createDirectoryCommand } from '../commands/directoryCommand.js';
+import {
+  bindDirectoryCommand,
+  bindDirectoryChangeRecording,
+} from '../commands/directoryCommandHost.js';
+import { mkdtemp, readFile, rm, realpath } from 'node:fs/promises';
+import { buildSlashCommandRuntimeForTest } from '../../__tests__/slash-command-runtime-fixture.js';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CliSessionPersistence } from '../../cliSessionPersistence.js';
 
 import { beforeEach, describe, expect, it, vi } from 'bun:test';
+import { openRouteAAgent } from '../../../../agents/src/api/__tests__/helpers/route-a-agent.js';
+import { useFakeResponsesReplay } from '../../../../agents/src/api/__tests__/helpers/fake-responses-replay.js';
+import { createFakeAgent } from './agentStream/__tests__/helpers/createFakeAgent.js';
 import { waitFor } from '@vybestack/llxprt-code-test-utils';
-import { DebugLogger } from '@vybestack/llxprt-code-core';
-import type { IContent, Logger } from '@vybestack/llxprt-code-core';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import { getProjectHash, LocalMediaStore } from '@vybestack/llxprt-code-core';
+import type { IContent } from '@vybestack/llxprt-code-core';
+
 import { CommandKind } from '../commands/types.js';
 import { MessageType } from '../types.js';
-import {
-  processSlashCommand,
-  type SlashCommandHandlerDeps,
-} from './slashCommandHandlers.js';
+import { processSlashCommand } from './slashCommandHandlers.js';
 import { createSlashCommandCancellation } from './useSlashCommandCancellation.js';
-import { computeIsAwaitingSlashCommandConfirmation } from '../containers/AppContainer/hooks/useAppInput.js';
+import { computeIsAwaitingSlashCommandConfirmation } from '../containers/AppContainer/hooks/inputActivity.js';
 import type { HistoryItemWithoutId } from '../types.js';
 
 const performResumeMock = vi.fn();
 
 describe('slashCommandHandlers', () => {
+  useFakeResponsesReplay('multi-turn-text.jsonl');
   beforeEach(() => {
     performResumeMock.mockReset();
   });
 
   type HistoryCall = [{ type: MessageType; text: string }, number];
 
-  function createCommands(
-    action: SlashCommand['action'],
-  ): readonly SlashCommand[] {
-    return [
+  it('explains unknown MCP commands using the Agent discovery state without Config', async () => {
+    const deps = createDeps(vi.fn());
+    const messages: Array<string | undefined> = [];
+    const baseAgent = createFakeAgent([]);
+    const agent = createFakeAgent([], {
+      mcp: {
+        ...baseAgent.mcp,
+        discoveryState: () => 'pending',
+      },
+    });
+    await processSlashCommand(
       {
-        name: 'help',
-        description: 'Show help',
-        kind: CommandKind.BUILT_IN,
-        action:
-          action ??
-          vi.fn(() => ({
-            type: 'message' as const,
-            messageType: 'info' as const,
-            content: 'ok',
-          })),
+        ...deps,
+        isMcpDiscoveryPending: () => agent.mcp.discoveryState() === 'pending',
+        commandContext: Object.assign({}, deps.commandContext, {
+          ...deps.commandContext,
+          services: { ...deps.commandContext.services, agent },
+        }),
+        addMessage: (message) => {
+          if ('content' in message) messages.push(message.content);
+        },
       },
-    ];
-  }
+      '/arithmetic',
+    );
+    expect(messages).toStrictEqual([
+      'Unknown command: /arithmetic. Command might have been from an MCP server but MCP servers are not done loading.',
+    ]);
+  });
 
-  function createDeps(
-    addItem: ReturnType<typeof vi.fn>,
-    overrides: Partial<SlashCommandHandlerDeps> = {},
-  ): SlashCommandHandlerDeps {
-    return {
-      commands: createCommands(undefined),
-      config: null,
-      commandContext: {
-        signal: new AbortController().signal,
-        services: {
-          config: null,
-          agent: null,
-          settings:
-            {} as SlashCommandHandlerDeps['commandContext']['services']['settings'],
-          git: undefined,
-          logger: new DebugLogger('test') as unknown as Logger,
+  it('persists a slash error only through the selected owner recorder', async () => {
+    const route = await openRouteAAgent({ config: { interactive: true } });
+    try {
+      const { agent } = route;
+      await agent.setHistory([
+        { speaker: 'human', blocks: [{ type: 'text', text: 'start' }] },
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const path = agent.session.getRecording().path;
+      if (!path) throw new Error('No recording path');
+      const deps = createDeps(vi.fn());
+      const rawWrite = vi.fn();
+      await processSlashCommand(
+        {
+          ...deps,
+          commandContext: Object.assign({}, deps.commandContext, {
+            ...deps.commandContext,
+            recordingOwner: 'agent' as const,
+            services: { ...deps.commandContext.services, agent },
+          }),
+          commands: createCommands(() => ({
+            type: 'message',
+            messageType: 'error',
+            content: 'owner slash failure',
+          })),
+          recordingIntegration: { recordSessionEvent: rawWrite } as never,
+          resumeOwnedSession: null,
+          isMcpDiscoveryPending: () => false,
+          resumeRawSession: null,
+          replayResumedHistory: () => {},
+          recordCommandError: bindCommandErrorRecorder(
+            agent.session.recordRecordingEvent.bind(agent.session),
+            'agent',
+            {
+              recordSessionEvent: rawWrite,
+            },
+          ),
         },
-        ui: {
-          addItem,
-          clear: vi.fn(),
-          setDebugMessage: vi.fn(),
-          pendingItem: null,
-          setPendingItem: vi.fn(),
-          loadHistory: vi.fn(),
-          toggleCorgiMode: vi.fn(),
-          toggleDebugProfiler: vi.fn(),
-          toggleVimEnabled: vi.fn(),
-          setLlxprtMdFileCount: vi.fn(),
-          updateHistoryTokenCount: vi.fn(),
-          reloadCommands: vi.fn(),
-          extensionsUpdateState: new Map(),
-          dispatchExtensionStateUpdate: vi.fn(),
-          addConfirmUpdateExtensionRequest: vi.fn(),
+        '/help',
+      );
+      expect(
+        (await readFile(path, 'utf8')).match(/owner slash failure/g),
+      ).toHaveLength(1);
+      expect(rawWrite).not.toHaveBeenCalled();
+    } finally {
+      await route.close();
+    }
+  }, 30000);
+  it('routes slash failures to a resumed different owner, not the closed owner', async () => {
+    const route = await openRouteAAgent({ config: { interactive: true } });
+    const liveRoute = await openRouteAAgent({ config: { interactive: true } });
+    try {
+      const { agent } = route;
+      await agent.setHistory([
+        { speaker: 'human', blocks: [{ type: 'text', text: 'first owner' }] },
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const firstPath = agent.session.getRecording().path;
+      if (!firstPath) throw new Error('No first recording path');
+      await agent.session.setRecording({ enabled: false });
+      const next = liveRoute.agent;
+      await next.setHistory([
+        {
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'second owner' }],
         },
-        session: {
-          stats:
-            {} as SlashCommandHandlerDeps['commandContext']['session']['stats'],
-          sessionShellAllowlist: new Set(),
+      ]);
+      await next.session.setRecording({ enabled: true });
+      const secondPath = next.session.getRecording().path;
+      if (!secondPath) throw new Error('No second recording path');
+      const deps = createDeps(vi.fn());
+      await processSlashCommand(
+        {
+          ...deps,
+          commandContext: Object.assign(
+            {},
+            {
+              ...deps.commandContext,
+              recordingOwner: 'agent' as const,
+              services: { ...deps.commandContext.services, agent: next },
+            },
+          ),
+          resumeOwnedSession: null,
+          isMcpDiscoveryPending: () => false,
+          resumeRawSession: null,
+          replayResumedHistory: () => {},
+          recordCommandError: bindCommandErrorRecorder(
+            next.session.recordRecordingEvent.bind(next.session),
+            'agent',
+            undefined,
+          ),
+          commands: createCommands(() => {
+            throw new Error('resumed owner failure');
+          }),
         },
-      },
-      actions: {} as SlashCommandHandlerDeps['actions'],
-      addItem,
-      addMessage: vi.fn(),
-      setIsProcessing: vi.fn(),
-      setLocalIsProcessing: vi.fn(),
-      setPendingItem: vi.fn(),
-      setSessionShellAllowlist: vi.fn(),
-      setConfirmationRequest: vi.fn(),
-      confirmationLogger: new DebugLogger('test-confirmation'),
-      slashCommandLogger: new DebugLogger('test-slash'),
-      beginSlashCommandAction: () => new AbortController(),
-      endSlashCommandAction: () => {},
-      ...overrides,
-    };
-  }
+        '/help',
+      );
+      expect(await readFile(firstPath, 'utf8')).not.toContain(
+        'resumed owner failure',
+      );
+      expect(await readFile(secondPath, 'utf8')).toContain(
+        'resumed owner failure',
+      );
+    } finally {
+      await liveRoute.close();
+      await route.close();
+    }
+  }, 30000);
+
+  it('records /directory add once in the owner session JSONL', async () => {
+    const route = await openRouteAAgent({ config: { interactive: true } });
+    try {
+      const { agent, config } = route;
+      await agent.setHistory([
+        { speaker: 'human', blocks: [{ type: 'text', text: 'start' }] },
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const path = agent.session.getRecording().path;
+      if (!path) throw new Error('No recording path');
+      const deps = createDeps(vi.fn());
+      const addedDirectory = await realpath(
+        await mkdtemp(join(tmpdir(), 'recorded-workspace-admission-')),
+      );
+      const runtime = {
+        ...buildSlashCommandRuntimeForTest(config, agent),
+        getFolderTrust: () => false,
+        shouldLoadMemoryFromIncludeDirectories: () => false,
+      };
+      try {
+        await processSlashCommand(
+          {
+            ...deps,
+            commands: [
+              createDirectoryCommand(
+                bindDirectoryCommand(
+                  runtime,
+                  () => agent.addDirectoryContext(),
+                  bindDirectoryChangeRecording(
+                    'agent',
+                    (event) => agent.session.recordRecordingEvent(event),
+                    undefined,
+                  ),
+                  deps.commandContext.ui.addItem,
+                  deps.commandContext.ui.setLlxprtMdFileCount,
+                ),
+              ),
+            ],
+            commandContext: Object.assign(
+              {},
+              {
+                ...deps.commandContext,
+                recordingOwner: 'agent' as const,
+                services: {
+                  ...deps.commandContext.services,
+                  agent,
+                  config: runtime,
+                },
+              },
+            ),
+          },
+          `/directory add ${addedDirectory}`,
+        );
+        const lines = (await readFile(path, 'utf8')).split('\n');
+        const records = directoriesChangedRecords(lines);
+        expect(records).toHaveLength(1);
+        expect(records[0]).toContain(addedDirectory);
+        expect(agent.workspace.containsPath(addedDirectory)).toBe(true);
+      } finally {
+        await rm(addedDirectory, { recursive: true, force: true });
+      }
+    } finally {
+      await route.close();
+    }
+  }, 30000);
 
   /**
    * Wires the REAL cancellation registry into the handler deps so the tests
@@ -309,13 +469,16 @@ describe('slashCommandHandlers', () => {
       clientHistory: IContent[],
     ): SlashCommandHandlerDeps {
       const deps = createDeps(addItem);
+      deps.commandContext.services.agent = createFakeAgent([], {
+        setHistory: async () => {},
+      });
       deps.commandContext.services.config =
         emojiMode === null
           ? null
           : ({
               getEphemeralSetting: vi.fn().mockReturnValue(emojiMode),
-              getAgentClient: vi.fn().mockReturnValue({ setHistory: vi.fn() }),
-            } as unknown as SlashCommandHandlerDeps['config']);
+            } as unknown as typeof deps.commandContext.services.config);
+      deps.loadCommandHistory = bindFixtureHistoryLoader(deps.commandContext);
       deps.commands = [
         {
           name: 'loadhist',
@@ -444,9 +607,9 @@ describe('slashCommandHandlers', () => {
       const addItem = vi.fn();
       const setHistory = vi.fn();
       const deps = createDeps(addItem);
+      deps.commandContext.services.agent = createFakeAgent([], { setHistory });
       deps.commandContext.services.config = {
         getEphemeralSetting: vi.fn().mockReturnValue('auto'),
-        getAgentClient: vi.fn().mockReturnValue({ setHistory }),
       } as never;
       const clientHistory: IContent[] = [
         { speaker: 'human', blocks: [{ type: 'text', text: 'q' }] },
@@ -454,6 +617,7 @@ describe('slashCommandHandlers', () => {
       const history: HistoryItemWithoutId[] = [
         { type: 'gemini', text: MODEL_TEXT },
       ];
+      deps.loadCommandHistory = bindFixtureHistoryLoader(deps.commandContext);
       deps.commands = [
         {
           name: 'loadhist',
@@ -481,28 +645,45 @@ describe('slashCommandHandlers', () => {
     it('filters resumed session model text on perform_resume (#2888)', async () => {
       const addItem = vi.fn();
       const deps = createDeps(addItem);
-      deps.config = {
+      const resumeRuntime = {
         getEphemeralSetting: vi.fn().mockReturnValue('auto'),
-        storage: { getProjectTempDir: vi.fn().mockReturnValue('/tmp/chats') },
+        projectTempDir: '/tmp/chats',
         getSessionRecordingQueueByteLimit: () => 0,
-        createSessionPersistenceService: () => undefined,
+        logSlashCommand: () => {},
         // #3199 threads the media store through buildResumeContext.
         getLocalMediaStore: () => undefined,
         getProjectRoot: vi.fn().mockReturnValue('/tmp/project'),
         getSessionId: vi.fn().mockReturnValue('session-1'),
         getProvider: vi.fn().mockReturnValue('test-provider'),
         getModel: vi.fn().mockReturnValue('test-model'),
-        getWorkspaceContext: vi.fn().mockReturnValue({
-          getDirectories: vi.fn().mockReturnValue(['/tmp/project']),
-        }),
-        getAgentClient: vi.fn().mockReturnValue({
-          getHistoryService: vi.fn().mockReturnValue({}),
-        }),
+        directories: () => ['/tmp/project'],
         adoptSessionId: vi.fn(),
       } as never;
-      deps.recordingSwapCallbacks = {} as never;
+      deps.config = resumeRuntime;
+      deps.commandContext.services.config = resumeRuntime;
+      const owner = await createUiSessionOwner();
+      deps.commandContext.services.agent = createFakeAgent([], {
+        workspace: owner.workspace,
+        sessionClient: owner.sessionClient,
+      });
+      const callbacks = {} as never;
+      const persistence = new CliSessionPersistence(
+        { projectRoot: '/tmp/project', chatsDir: '/tmp/project/chats' },
+        {
+          mediaStore: new LocalMediaStore({
+            rootDirectory: join(tmpdir(), 'slash-resume-text-only-media'),
+            quotaBytes: 1024,
+          }),
+        },
+      );
       // Injected instead of vi.mock: bun module mocks leak across test files.
-      deps.performResumeFn = performResumeMock;
+      installFixtureRawResume(
+        deps,
+        resumeRuntime,
+        persistence,
+        callbacks,
+        performResumeMock,
+      );
       deps.commands = [
         {
           name: 'resumecmd',
@@ -537,4 +718,163 @@ describe('slashCommandHandlers', () => {
       );
     });
   });
+  it('resumes legacy slash media through explicit client and recording owners without Config media lookup', async () => {
+    const route = await openRouteAAgent({ config: { interactive: true } });
+    try {
+      const { agent, config } = route;
+      const root = await mkdtemp(join(tmpdir(), 'slash-media-owner-'));
+      const store = new LocalMediaStore({
+        rootDirectory: join(root, 'media'),
+        quotaBytes: 1024,
+      });
+      const persistence = new CliSessionPersistence(
+        { projectRoot: config.storageRoot, chatsDir: config.projectChatsDir },
+        {
+          mediaStore: store,
+          maxQueueBytes: config.getSessionRecordingQueueByteLimit(),
+        },
+      );
+      try {
+        const reference = await store.admit({
+          bytes: new TextEncoder().encode('owned media'),
+          mimeType: 'text/plain',
+          semanticMetadata: {},
+        });
+        const deps = createDeps(vi.fn());
+        const displayed: string[] = [];
+        deps.commandContext.ui.addItem = (item) => {
+          if (item.type === MessageType.USER && item.text !== undefined) {
+            displayed.push(item.text);
+          }
+          return displayed.length;
+        };
+        deps.config = composeFixtureRuntime(config);
+        deps.commandContext.services.config = composeFixtureRuntime(config);
+        deps.commandContext.services.agent = agent;
+        const callbacks: RecordingSwapCallbacks = {
+          getCurrentRecording: () => null,
+          getCurrentIntegration: () => null,
+          getCurrentLockHandle: () => null,
+          setRecording: () => {
+            throw new Error('Mocked resume must not swap recordings');
+          },
+        };
+        const resume: typeof performResume = async (_sessionRef, context) => {
+          const bytes = await context.mediaStore?.readVerified(reference);
+          if (bytes === undefined) throw new Error('Missing owner media store');
+          return {
+            ok: true,
+            warnings: [],
+            metadata: {
+              sessionId: config.getSessionId(),
+              projectHash: getProjectHash(config.getProjectRoot()),
+              provider: config.getProvider() ?? 'unknown',
+              model: config.getModel(),
+              workspaceDirs: [...agent.workspace.getDirectories()],
+              startTime: new Date().toISOString(),
+            },
+            history: [
+              {
+                speaker: 'human',
+                blocks: [
+                  { type: 'text', text: new TextDecoder().decode(bytes) },
+                ],
+              },
+            ],
+          };
+        };
+        installFixtureRawResume(
+          deps,
+          deps.commandContext.services.config as never,
+          persistence,
+          callbacks,
+          resume,
+        );
+        deps.commands = [
+          {
+            name: 'continue',
+            description: 'Continue session',
+            kind: CommandKind.BUILT_IN,
+            action: async () => ({
+              type: 'perform_resume',
+              sessionRef: 'shared-label',
+            }),
+          },
+        ];
+
+        await processSlashCommand(deps, '/continue shared-label');
+
+        expect(displayed).toContain('owned media');
+      } finally {
+        persistence.close();
+        await store.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    } finally {
+      await route.close();
+    }
+  });
+
+  it('routes /continue through a real Agent owner without raw swap callbacks', async () => {
+    const route = await openRouteAAgent({ config: { interactive: true } });
+    const liveRoute = await openRouteAAgent({
+      config: { interactive: true, workingDir: route.directory },
+    });
+    try {
+      const { agent, config } = route;
+      await agent.setHistory([
+        {
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'slash replay' }],
+        },
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const sourceId = (await agent.session.listSessions()).at(0)?.id;
+      if (!sourceId) throw new Error('Missing source');
+      await agent.session.setRecording({ enabled: false });
+      const next = liveRoute.agent;
+      await next.setHistory([
+        {
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'current live owner' }],
+        },
+      ]);
+      await next.session.setRecording({ enabled: true });
+      const deps = createDeps(vi.fn());
+      deps.config = composeFixtureRuntime(config);
+      deps.commandContext.services.agent = next;
+      deps.commandContext.recordingOwner = 'agent';
+      let loaded:
+        | Parameters<CommandOwnerFixture['ui']['loadHistory']>[0]
+        | undefined;
+      deps.commandContext.ui.loadHistory = (history) => {
+        loaded = history;
+      };
+      deps.commands = [
+        {
+          name: 'continue',
+          description: 'Continue session',
+          kind: CommandKind.BUILT_IN,
+          action: async () => ({
+            type: 'perform_resume',
+            sessionRef: sourceId,
+          }),
+        },
+      ];
+      deps.resumeOwnedSession = bindFixtureOwnerResume(
+        deps.commandContext,
+        deps.commandContext.services.config,
+      );
+      await processSlashCommand(deps, `/continue ${sourceId}`);
+      expect(
+        loaded?.some(
+          (item) => item.type === 'user' && item.text === 'slash replay',
+        ),
+      ).toBe(true);
+      expect(next.session.getRecording().enabled).toBe(true);
+    } finally {
+      await liveRoute.close();
+      await route.close();
+    }
+  }, 30000);
 });

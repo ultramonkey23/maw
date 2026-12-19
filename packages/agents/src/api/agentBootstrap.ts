@@ -1,8 +1,14 @@
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import type { RuntimeProviderManager } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderManager.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import type { InstructionReadOperations } from '@vybestack/llxprt-code-core/services/workspace-memory-owner.js';
+import type { WorkspacePathOperations } from '@vybestack/llxprt-code-core/services/workspace-filesystem-owner.js';
 
 /**
  * @plan:PLAN-20260617-COREAPI.P15
@@ -14,6 +20,9 @@
  * limits.
  */
 
+import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
+import { PLACEHOLDER_MODEL, UNCONFIGURED_PROVIDER } from './constants.js';
+import type { LocalMediaStore } from '@vybestack/llxprt-code-core/storage/local-media-store.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentMessageInput } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import type {
@@ -24,7 +33,6 @@ import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { AgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import type { AgentClientContract } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import type {
-  ToolSchedulerFactory,
   ToolSchedulerFactoryOptions,
   ToolSchedulerContract,
 } from '@vybestack/llxprt-code-core/core/toolSchedulerContract.js';
@@ -122,14 +130,44 @@ export function validateAgentRuntimeId(runtimeId: unknown): void {
  * Returns an AgentClientFactory that constructs the agents-owned AgentClient.
  * @pseudocode createAgent.md step 21
  */
-export function buildAgentClientFactory(): (
+export function buildAgentClientFactory(
+  mediaStore?: LocalMediaStore,
+): (
   config: Config,
   runtimeState: AgentRuntimeState,
+  readMcpInstructions?: () => string | undefined,
+  suppliedMediaStore?: LocalMediaStore,
+  workspacePaths?: WorkspacePathOperations,
+  instructions?: InstructionReadOperations,
 ) => AgentClientContract {
   return (
     config: Config,
     runtimeState: AgentRuntimeState,
-  ): AgentClientContract => new AgentClient(config, runtimeState);
+    readMcpInstructions: () => string | undefined = () => undefined,
+    suppliedMediaStore?: LocalMediaStore,
+    workspacePaths?: WorkspacePathOperations,
+    instructions?: InstructionReadOperations,
+  ): AgentClientContract => {
+    const store = suppliedMediaStore ?? mediaStore;
+    if (store === undefined)
+      throw new Error('Client factory requires an explicit media store');
+    if (workspacePaths === undefined)
+      throw new Error('Client factory requires explicit workspace paths');
+    if (instructions === undefined)
+      throw new Error(
+        'Client factory requires explicit instruction operations',
+      );
+    return new AgentClient(
+      config,
+      runtimeState,
+      readMcpInstructions,
+      store,
+      workspacePaths,
+      undefined,
+      undefined,
+      instructions,
+    );
+  };
 }
 
 /**
@@ -147,12 +185,12 @@ export function buildAgentClientFactory(): (
  * @requirement:REQ-016
  * @pseudocode createAgent.md steps 24-26
  */
-export function wrapSchedulerFactory(
+export function wrapSchedulerFactory<T extends ToolSchedulerContract>(
   factory: AgentSchedulerFactory,
-  buildRealScheduler: ToolSchedulerFactory,
+  buildRealScheduler: (options: ToolSchedulerFactoryOptions) => T,
   createdHandles: AgentSchedulerHandle[],
-): ToolSchedulerFactory {
-  return (options: ToolSchedulerFactoryOptions): ToolSchedulerContract => {
+): (options: ToolSchedulerFactoryOptions) => T {
+  return (options: ToolSchedulerFactoryOptions): T => {
     const scheduler = buildRealScheduler(options);
     const handle = factory({
       sessionId: options.config.getSessionId(),
@@ -160,7 +198,18 @@ export function wrapSchedulerFactory(
         ? { interactiveMode: options.toolContextInteractiveMode }
         : {}),
     });
-    createdHandles.push(handle);
+    if (handle instanceof Promise) {
+      const acquisition = Promise.allSettled([handle]);
+      createdHandles.push({
+        dispose: async () => {
+          const [result] = await acquisition;
+          if (result.status === 'rejected') throw result.reason;
+          await result.value.dispose();
+        },
+      });
+    } else {
+      createdHandles.push(handle);
+    }
     return scheduler;
   };
 }
@@ -351,123 +400,18 @@ export function toPartListUnion(input: AgentInput): AgentMessageInput {
   return input.text;
 }
 
-/**
- * A session/recording lock the facade owns and releases on dispose. The
- * headless harness acquires none, so {@link OwnershipRecord.sessionLocks} is
- * empty by default and the release loop is a vacuous no-op (dispose.md lines
- * 81-83).
- * @plan:PLAN-20260617-COREAPI.P24
- * @requirement:REQ-016
- */
-export interface SessionLock {
-  release: () => Promise<void> | void;
-}
-
-/** Ownership record retained on the facade for disposal + T13 harness probes. */
+/** Ownership retained by the facade until shutdown. */
 export interface OwnershipRecord {
+  readonly disposeMcpRuntime: () => Promise<void>;
   disposed: boolean;
-  runtimeHandle: {
-    cleanup: () => Promise<void> | void;
-  };
-  config: Config;
-  messageBus: unknown;
-  loopHolder: {
-    current?: unknown;
-    activeRunController?: AbortController;
-    subscriptions?: ReadonlyArray<() => void>;
-  };
-  runtimeState: AgentRuntimeState;
-  /**
-   * Scheduler handles created through a caller-injected
-   * {@link AgentSchedulerFactory} and retained by the facade. Agent.dispose()
-   * disposes each handle (dispose.md lines 40-47). Empty when no injected
-   * factory was supplied (the common case). The caller-owned factory FUNCTION
-   * is never disposed — only these created handle instances.
-   * @plan:PLAN-20260617-COREAPI.P23
-   * @requirement:REQ-016
-   */
-  injectedSchedulerHandles: AgentSchedulerHandle[];
-  /**
-   * Session/recording locks the facade owns; each is released on dispose
-   * (dispose.md lines 81-83). Empty in headless mode.
-   * @plan:PLAN-20260617-COREAPI.P24
-   * @requirement:REQ-016
-   */
-  sessionLocks: SessionLock[];
-  /**
-   * Completion marker set true after the NET-NEW LSP shutdown step succeeds
-   * (dispose.md line 70). The real LspState has no boolean and the harness never
-   * starts LSP, so this is the GREEN-reachable disposed-observable T13 reads.
-   * @plan:PLAN-20260617-COREAPI.P24
-   * @requirement:REQ-016
-   */
-  lspShutDown?: boolean;
-  /**
-   * Completion marker set true after the NET-NEW extensions teardown step
-   * succeeds (dispose.md line 80). Config has no extensionsManager field and the
-   * harness creates none, so this is the GREEN-reachable disposed-observable.
-   * @plan:PLAN-20260617-COREAPI.P24
-   * @requirement:REQ-016
-   */
-  extensionsDisposed?: boolean;
-  /**
-   * Completion marker set true after the NET-NEW session-lock release loop
-   * completes (dispose.md lines 81-83). With zero locks the marker still flips
-   * true (vacuously "all released"); this is the GREEN-reachable observable.
-   * @plan:PLAN-20260617-COREAPI.P24
-   * @requirement:REQ-016
-   */
-  sessionLocksReleased?: boolean;
-  /**
-   * The Config ownership origin. 'agent' when createAgent constructed the
-   * Config (Agent.dispose() tears it down); 'caller' when fromConfig adopted
-   * an external Config (Agent.dispose() SKIPS the Config.dispose() +
-   * shutdownLspService() teardown so the caller retains the lifecycle).
-   * @plan:PLAN-20260621-COREAPIREMED.P09
-   * @requirement:REQ-001.3
-   */
-  configOwnership: 'agent' | 'caller';
+  readonly injectedSchedulerHandles: AgentSchedulerHandle[];
 }
 
-/**
- * Builds the ownership record retained on the facade.
- * @pseudocode createAgent.md steps 150-153
- */
 export function recordOwnership(deps: {
-  runtimeHandle: OwnershipRecord['runtimeHandle'];
-  config: Config;
-  messageBus: unknown;
-  loopHolder: OwnershipRecord['loopHolder'];
-  runtimeState: AgentRuntimeState;
-  injectedSchedulerHandles: AgentSchedulerHandle[];
-  sessionLocks?: SessionLock[];
-  // @plan:PLAN-20260621-COREAPIREMED.P09 @requirement:REQ-001.3
-  // Optional for backward compatibility with existing callers that construct
-  // an agent-owned Config (the historical default); defaults to 'agent'.
-  configOwnership?: 'agent' | 'caller';
+  readonly disposeMcpRuntime: () => Promise<void>;
+  readonly injectedSchedulerHandles: AgentSchedulerHandle[];
 }): OwnershipRecord {
-  return {
-    disposed: false,
-    runtimeHandle: deps.runtimeHandle,
-    config: deps.config,
-    messageBus: deps.messageBus,
-    loopHolder: deps.loopHolder,
-    runtimeState: deps.runtimeState,
-    injectedSchedulerHandles: deps.injectedSchedulerHandles,
-    // @plan:PLAN-20260617-COREAPI.P24 @requirement:REQ-016
-    // Headless agents acquire no session locks; the release loop is a vacuous
-    // no-op that still flips sessionLocksReleased true (dispose.md lines 81-83).
-    sessionLocks: deps.sessionLocks ?? [],
-    // @plan:PLAN-20260617-COREAPI.P24 @requirement:REQ-016
-    // NET-NEW teardown completion markers (dispose.md lines 70/80/83). Each is
-    // set true inside dispose()'s safe() closure AFTER its teardown await
-    // succeeds; pre-dispose they read false (not-yet-torn-down).
-    lspShutDown: false,
-    extensionsDisposed: false,
-    sessionLocksReleased: false,
-    // @plan:PLAN-20260621-COREAPIREMED.P09 @requirement:REQ-001.3
-    configOwnership: deps.configOwnership ?? 'agent',
-  };
+  return { disposed: false, ...deps };
 }
 
 /** Result of draining stream() into a chat result. */
@@ -725,4 +669,35 @@ export function buildToolInfos(
         : {}),
     };
   });
+}
+
+export function buildFacadeState(
+  parsed: Pick<AgentConfig, 'provider' | 'model' | 'modelParams' | 'sessionId'>,
+  baseUrl: string | undefined,
+  runtimeId: string,
+): ReturnType<typeof createAgentRuntimeState> {
+  return createAgentRuntimeState({
+    runtimeId,
+    provider: parsed.provider.trim() || UNCONFIGURED_PROVIDER,
+    model: parsed.model.trim() || PLACEHOLDER_MODEL,
+    baseUrl,
+    modelParams: parsed.modelParams,
+    sessionId: parsed.sessionId,
+  });
+}
+
+export function bindTelemetry(
+  client: AgentClientContract,
+  config: Config,
+  settings: SessionSettingsOwner,
+  manager: RuntimeProviderManager,
+): void {
+  client.bindTelemetry(
+    settings.telemetry,
+    captureProviderRequestDiagnostics(
+      config,
+      settings,
+      manager.accumulateSessionTokens.bind(manager),
+    ),
+  );
 }

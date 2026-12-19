@@ -35,6 +35,7 @@ import type {
   OAuthManager,
   ISettingsService as AuthISettingsService,
 } from '@vybestack/llxprt-code-auth';
+import { ProviderKeyStorage } from '../storage/provider-key-storage.js';
 import { KeyringTokenStore } from '@vybestack/llxprt-code-auth';
 
 const bunIt = it;
@@ -49,9 +50,6 @@ function assertFactoryAcceptsCoreTypes(
   _config: AuthPrecedenceConfig,
   _settingsService: AuthISettingsService,
   _oauthManager?: OAuthManager,
-  _getActiveRuntimeContext?: () => {
-    settingsService: AuthISettingsService;
-  } | null,
 ): void {
   // Intentionally empty — compile-time signature check only.
   // If the factory signature changes to reject these types, compilation fails.
@@ -160,7 +158,11 @@ describe('Core auth-factories integration', () => {
         off: () => {},
       } as unknown as AuthISettingsService;
 
-      const resolver = createAuthPrecedenceResolver(config, settingsService);
+      const resolver = createAuthPrecedenceResolver(config, {
+        settingsService,
+        oauthManager: undefined,
+        providerKeyStorage: new ProviderKeyStorage(),
+      });
       expect(typeof resolver.resolveAuthentication).toBe('function');
 
       // Resolve auth — should return the direct API key
@@ -168,7 +170,7 @@ describe('Core auth-factories integration', () => {
       expect(auth).toBe('factory-test-key');
     });
 
-    it('createAuthPrecedenceResolver works without optional oauthManager and getActiveRuntimeContext', async () => {
+    it('createAuthPrecedenceResolver works without an optional oauthManager', async () => {
       const config: AuthPrecedenceConfig = {
         apiKey: 'minimal-factory-key',
         envKeyNames: [],
@@ -183,7 +185,11 @@ describe('Core auth-factories integration', () => {
         off: () => {},
       } as unknown as AuthISettingsService;
 
-      const resolver = createAuthPrecedenceResolver(config, settingsService);
+      const resolver = createAuthPrecedenceResolver(config, {
+        settingsService,
+        oauthManager: undefined,
+        providerKeyStorage: new ProviderKeyStorage(),
+      });
       const auth = await resolver.resolveAuthentication();
       expect(auth).toBe('minimal-factory-key');
     });

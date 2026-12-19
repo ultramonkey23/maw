@@ -22,6 +22,7 @@
  * - Respects ephemeral settings (retries, retrywait)
  */
 
+import type { ProviderRetryOperations } from '@vybestack/llxprt-code-core/runtime/contracts/ProviderRetryOperations.js';
 import {
   type IProvider,
   type GenerateChatOptions,
@@ -30,7 +31,7 @@ import {
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import type { IModel } from './IModel.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { BucketFailoverHandler } from '@vybestack/llxprt-code-core/config/config.js';
+
 import { AllBucketsExhaustedError } from './errors.js';
 import type { StructuredErrorCategory } from '@vybestack/llxprt-code-core/core/turn.js';
 import {
@@ -51,7 +52,6 @@ import {
 import {
   createLinkedAbortController,
   getRequestSignal,
-  raceWithAbort,
   withRequestSignal,
 } from './utils/abortSignal.js';
 import {
@@ -59,6 +59,25 @@ import {
   getRequestCommitState,
   type RetryRequestContext,
 } from './retryRequestContext.js';
+import {
+  readAdmittedOAuthBinding,
+  type AdmittedOAuthBinding,
+  type BucketRequestSession,
+} from './auth/admittedOAuthBinding.js';
+import {
+  admitRoutedBucketRecovery,
+  dispatchBoundWithoutRecovery,
+  countsUnsentFailure,
+  isUnreadableSlotCredential,
+  refundUnsentSlotAttempt,
+  recordCurrentSlotSuccess,
+  recordSlotQuotaExhaustion,
+  skipUnreadableSlot,
+  explainMissingCredentials,
+  slotFailoverThreshold,
+  type AdmittedRecovery,
+  type RecoveryLimits,
+} from './retryBucketRecovery.js';
 import {
   accountProviderAttempt,
   beginProviderTransportAttempt,
@@ -74,9 +93,14 @@ import {
   updateRetryErrorCounters,
 } from './retryErrorClassification.js';
 import { decodeRetryFailure } from './retryFailureTaxonomy.js';
+import { buildFailureReport } from './retryFailureReport.js';
+import { invokeAuthErrorHandler } from './retryAuthErrorHandler.js';
 import type { TransportAttemptBudget } from './transportAttemptBudget.js';
 import {
   attemptBucketFailover,
+  bucketRejectionReason,
+  isCredentialSpecificReason,
+  consumeSwitchedSendDelay,
   shouldFailoverNow,
 } from './retryFailoverLogic.js';
 import { decideCommittedFailure } from './retryCommitGate.js';
@@ -84,25 +108,31 @@ import {
   createRetriesExhaustedError,
   throwIfEmptyStreamExhaustsBudget,
 } from './retryExhaustion.js';
-import {
-  shouldRetryError,
-  getDelayDuration,
-  hasRetryAfterHeader,
-} from './retryDelayPolicy.js';
+import { decideRetryOrThrow } from './retryDelayPolicy.js';
 import { getAttemptLifecycleObserver } from './logging/attemptLifecycle.js';
-import type {
-  AttemptLifecycleObserver,
-  AttemptStatus,
-} from './logging/attemptLifecycle.js';
+import type { AttemptStatus } from './logging/attemptLifecycle.js';
 import { AttemptNotificationContext } from './retryAttemptNotifier.js';
-import type { AttemptFailureReport } from './retryLifecycleNotifier.js';
 import {
-  getBucketFailoverHandlerFromOptions,
-  getOnAuthErrorHandlerFromOptions,
-  hasAuthRecoveryHandler,
-} from './retryConfigHandlers.js';
-import { resolveAuthTokenFromOptions } from './retryAuthTokenResolver.js';
+  describeSlotRefreshFailure,
+  openSlotAttempt,
+  readRoutingMemberTrace,
+  observeRoutingRequest,
+  type RoutingTraceStore,
+} from './routingTrace.js';
+
 import { randomUUID } from 'node:crypto';
+
+function selectBucketRetryOperations(
+  operations: ProviderRetryOperations,
+): ProviderRetryOperations {
+  return {
+    tryBucketFailover: operations.tryBucketFailover,
+    readLastSwitchRevisited: operations.readLastSwitchRevisited,
+    readFailoverBuckets: operations.readFailoverBuckets,
+    readFailoverReasons: operations.readFailoverReasons,
+    resetBucketSession: operations.resetBucketSession,
+  };
+}
 
 function extractSignal(options: GenerateChatOptions): AbortSignal | undefined {
   return getRequestSignal(options);
@@ -138,7 +168,15 @@ export class RetryOrchestrator implements IProvider {
   private readonly logger = new DebugLogger('llxprt:retry:orchestrator');
   private readonly config: Required<RetryOrchestratorConfig>;
 
-  constructor(provider: IProvider, config?: RetryOrchestratorConfig) {
+  get transportAttemptOwnership(): IProvider['transportAttemptOwnership'] {
+    return this.wrappedProvider.transportAttemptOwnership;
+  }
+
+  constructor(
+    provider: IProvider,
+    config?: RetryOrchestratorConfig,
+    private readonly routing?: RoutingTraceStore,
+  ) {
     this.wrappedProvider = provider;
     this.name = provider.name;
 
@@ -279,7 +317,13 @@ export class RetryOrchestrator implements IProvider {
   private async *generateChatCompletionWithRetry(
     options: GenerateChatOptions,
   ): AsyncIterableIterator<IContent> {
-    if (options.metadata?.loadBalancerDelegate === true) {
+    // A router member without an admitted OAuth selection keeps the router's
+    // own recovery; a member with one is recovered here, in one place.
+    const binding = readAdmittedOAuthBinding(options.metadata);
+    if (
+      options.metadata?.loadBalancerDelegate === true &&
+      binding === undefined
+    ) {
       yield* this.wrappedProvider.generateChatCompletion(options);
       return;
     }
@@ -287,7 +331,7 @@ export class RetryOrchestrator implements IProvider {
     if (isSignalAborted(signal)) throw createAbortError(signal?.reason);
     const request = resolveRetryRequestContext(options, this.config);
     try {
-      yield* this.runRetryRequest(request, signal);
+      yield* this.runRetryRequest(request, signal, binding);
     } finally {
       request.releaseBudget();
     }
@@ -311,29 +355,59 @@ export class RetryOrchestrator implements IProvider {
   private async *runRetryRequest(
     request: RetryRequestContext,
     signal: AbortSignal | undefined,
+    binding: AdmittedOAuthBinding | undefined,
   ): AsyncIterableIterator<IContent> {
-    const { maxAttempts, initialDelayMs, authRetryTimeoutMs, budget } = request;
-    const requestOptions = request.options;
-    const bucketFailoverHandler =
-      getBucketFailoverHandlerFromOptions(requestOptions);
-    const lifecycleObserver = getAttemptLifecycleObserver(
-      requestOptions.metadata,
+    const pending = admitRoutedBucketRecovery(
+      request,
+      binding,
+      this.routing,
+      this,
+      () => this.getDefaultModel(),
     );
-    const modelName =
-      requestOptions.resolved?.model ??
-      safeGetDefaultModel(this.wrappedProvider);
+    const { admitted, trace } =
+      pending instanceof Promise ? await pending : pending;
+    if (
+      binding !== undefined &&
+      request.options.metadata?.loadBalancerDelegate === true &&
+      !admitted.rotates
+    ) {
+      yield* dispatchBoundWithoutRecovery(
+        this.wrappedProvider,
+        request,
+        admitted.recovery,
+        binding,
+      );
+      return;
+    }
+    const attempts = this.runAttemptLoop(request, signal, binding, admitted);
+    yield* trace === undefined
+      ? attempts
+      : observeRoutingRequest(trace, attempts);
+  }
+
+  private async *runAttemptLoop(
+    request: RetryRequestContext,
+    signal: AbortSignal | undefined,
+    binding: AdmittedOAuthBinding | undefined,
+    admitted: AdmittedRecovery,
+  ): AsyncGenerator<IContent> {
+    const { budget, options: requestOptions } = request;
+    const { recovery, limits } = admitted;
+    const ownership = this.transportAttemptOwnership;
+    const bucketFailoverHandler = selectBucketRetryOperations(requestOptions);
     let lastError: unknown;
-    const retryState = createInitialRetryState(initialDelayMs);
+    const retryState = createInitialRetryState(limits.initialDelayMs);
     const envelopeRefresh = new RetryPromptEnvelopeRefresh(budget.used);
     while (envelopeRefresh.canRetry(budget)) {
       if (isSignalAborted(signal)) throw createAbortError(signal?.reason);
+      requestOptions.modelParameters?.route?.assertCurrent?.();
       request.recordTarget(this.name);
+      const routing = openSlotAttempt(requestOptions, recovery);
       const usedBefore = budget.used;
       const linked = createLinkedAbortController(signal);
       const notification = this.createAttemptNotification(
-        lifecycleObserver,
+        requestOptions,
         budget.used,
-        modelName,
       );
       notification.maybeNotifyStart();
       let attemptError: unknown;
@@ -345,13 +419,17 @@ export class RetryOrchestrator implements IProvider {
           linked,
           retryState,
           bucketFailoverHandler,
+          recovery,
+          binding,
         );
         terminalStatus = 'success';
         return;
       } catch (error) {
         attemptError = error;
         terminalStatus = this.resolveTerminalStatus(error);
+        refundUnsentSlotAttempt(error, recovery, budget, usedBefore);
       } finally {
+        routing?.end(terminalStatus, attemptError);
         this.finalizeAttempt(
           linked,
           envelopeRefresh.options,
@@ -364,24 +442,22 @@ export class RetryOrchestrator implements IProvider {
         );
         await envelopeRefresh.settle(
           budget.used - usedBefore,
+          countsUnsentFailure(ownership, attemptError, recovery),
           terminalStatus === 'success',
           attemptError,
         );
       }
       lastError = attemptError;
       if (attemptError === undefined) continue;
-      const action = await this.handleRetryError(
+      const action = await this.recoverFromAttemptError(
         attemptError,
         request,
-        requestOptions,
         signal,
         retryState,
-        maxAttempts,
-        initialDelayMs,
-        1,
+        limits,
         bucketFailoverHandler,
-        authRetryTimeoutMs,
         envelopeRefresh.recoveryConsumption,
+        recovery,
       );
       if (action.type === 'throw') throw action.error;
     }
@@ -401,17 +477,22 @@ export class RetryOrchestrator implements IProvider {
       consecutiveNetworkErrors: number;
       consecutiveServerErrors: number;
     },
-    bucketFailoverHandler: BucketFailoverHandler | undefined,
+    bucketFailoverHandler: ProviderRetryOperations,
+    recovery: BucketRequestSession | undefined,
+    binding: AdmittedOAuthBinding | undefined,
   ): AsyncIterableIterator<IContent> {
     const { budget } = request;
     const attemptOptions = await envelopeRefresh.prepare(
       this,
       request.options,
       linked.controller.signal,
+      recovery,
     );
     if (linked.controller.signal.aborted) {
       throw createAbortError(linked.controller.signal.reason);
     }
+    attemptOptions.modelParameters?.route?.assertCurrent?.();
+    binding?.assertCurrent();
     beginProviderTransportAttempt(
       providerOwnsTransportAttempts(this.wrappedProvider),
       attemptOptions,
@@ -434,7 +515,8 @@ export class RetryOrchestrator implements IProvider {
       budget.limit,
     );
     resetRetryErrorCounters(retryState);
-    bucketFailoverHandler?.resetSession?.();
+    bucketFailoverHandler.resetBucketSession?.();
+    await recordCurrentSlotSuccess(attemptOptions, recovery, binding);
   }
 
   /**
@@ -465,7 +547,7 @@ export class RetryOrchestrator implements IProvider {
       notification.notifyEnd(
         terminalStatus,
         resolveAttemptErrorMessage(terminalStatus, attemptError),
-        this.buildFailureReport(request, terminalStatus, attemptError),
+        buildFailureReport(request, terminalStatus, attemptError, this.logger),
       );
       return;
     }
@@ -478,61 +560,21 @@ export class RetryOrchestrator implements IProvider {
     notification.notifyEnd(
       terminalStatus,
       resolveAttemptErrorMessage(terminalStatus, attemptError),
-      this.buildFailureReport(request, terminalStatus, attemptError),
+      buildFailureReport(request, terminalStatus, attemptError, this.logger),
     );
   }
 
-  /**
-   * Build the taxonomy/commitment/budget report for attempt telemetry
-   * (issue #2532 AC-07). Failure kind/phase decode only applies to failed
-   * attempts; commitment and budget are reported for every attempt.
-   */
-  private buildFailureReport(
-    request: RetryRequestContext,
-    status: AttemptStatus,
-    error: unknown,
-  ): AttemptFailureReport {
-    const budgetFacts = {
-      committed: request.committed,
-      exposure: request.exposure,
-      budgetUsed: request.budget.used,
-      budgetLimit: request.budget.limit,
-      totalWaitMs: request.totalWaitMs,
-      visitedTargetCount: request.visitedTargets.length,
-      visitedCredentialCount: request.visitedCredentialCount,
-      deadlineRemainingMs: request.deadlineRemainingMs,
-    };
-    if (error === undefined) {
-      return budgetFacts;
-    }
-    // Telemetry must never mask the attempt error: a decoding failure
-    // degrades the report to budget facts only.
-    try {
-      const failure = decodeRetryFailure(error);
-      return {
-        kind: failure.kind,
-        phase: failure.phase,
-        ...budgetFacts,
-      };
-    } catch (decodeError) {
-      this.logger.debug(
-        () => `Failure decode for telemetry threw: ${String(decodeError)}`,
-      );
-      return budgetFacts;
-    }
-  }
-
   private createAttemptNotification(
-    observer: AttemptLifecycleObserver | undefined,
+    options: GenerateChatOptions,
     attemptIndex: number,
-    modelName: string,
   ): AttemptNotificationContext {
+    const observer = getAttemptLifecycleObserver(options.metadata);
     return new AttemptNotificationContext(
       observer,
       observer !== undefined,
       attemptIndex,
       randomUUID(),
-      modelName,
+      options.resolved?.model ?? safeGetDefaultModel(this.wrappedProvider),
       performance.now(),
       this.name,
       this.logger,
@@ -586,11 +628,13 @@ export class RetryOrchestrator implements IProvider {
         // The gate swallows repair failures by design (the committed
         // error surfaces either way); log them so the silent catch is
         // observable in debug output.
-        this.invokeAuthErrorHandler(
+        invokeAuthErrorHandler(
           authError,
           authOptions,
           errorStatus,
           authSignal,
+          this.name,
+          this.logger,
         ).catch((repairError: unknown) => {
           this.logger.debug(
             () => `Post-commitment auth repair failed: ${String(repairError)}`,
@@ -603,23 +647,15 @@ export class RetryOrchestrator implements IProvider {
   private async handleRetryError(
     error: unknown,
     request: RetryRequestContext,
-    options: GenerateChatOptions,
     signal: AbortSignal | undefined,
-    state: {
-      attempt: number;
-      currentDelay: number;
-      consecutive429s: number;
-      consecutiveAuthErrors: number;
-      consecutiveNetworkErrors: number;
-      consecutiveServerErrors: number;
-    },
-    maxAttempts: number,
-    initialDelayMs: number,
-    failoverThreshold: number,
-    bucketFailoverHandler: BucketFailoverHandler | undefined,
-    authRetryTimeoutMs: number,
+    state: ReturnType<typeof createInitialRetryState>,
+    limits: RecoveryLimits,
+    bucketFailoverHandler: ProviderRetryOperations,
     recoveryAttempt: number,
+    recovery: BucketRequestSession | undefined,
   ): Promise<{ type: 'throw'; error: unknown } | { type: 'continue' }> {
+    const { maxAttempts, initialDelayMs, failoverThreshold } = limits;
+    const { options, authRetryTimeoutMs, budget } = request;
     state.attempt = recoveryAttempt;
     const committedFailure = await this.resolveCommittedFailureAction(
       error,
@@ -630,11 +666,8 @@ export class RetryOrchestrator implements IProvider {
     const classification = classifyRetryError(error);
     const { status: errorStatus, category, ...f } = classification;
     this.observeProviderError(options, error, errorStatus, category);
-    this.logger.debug(
-      () =>
-        `[attempt ${state.attempt}/${maxAttempts}] Error: status=${errorStatus}, is429=${f.is429}, is402=${f.is402}, isAuth=${f.isAuthError}, isNetwork=${f.isNetworkError}, is5xx=${f.is5xxServerError}`,
-    );
-    updateRetryErrorCounters(state, classification);
+    this.recordRetryClassification(classification, state, maxAttempts);
+    await recordSlotQuotaExhaustion(error, recovery);
 
     const shouldAttemptRefreshRetry = await this.maybeRefreshAuth(
       f.isAuthError,
@@ -645,17 +678,24 @@ export class RetryOrchestrator implements IProvider {
       options,
       errorStatus,
       signal,
+      recovery,
     );
 
-    const shouldAttemptFailover = shouldFailoverNow(
+    this.advanceUnrecoveredAuth(
       state,
-      maxAttempts,
-      error,
-      bucketFailoverHandler,
-      failoverThreshold,
+      f.isAuthError,
+      shouldAttemptRefreshRetry,
+      options,
     );
-
-    if (shouldAttemptFailover && bucketFailoverHandler) {
+    if (
+      shouldFailoverNow(
+        state,
+        maxAttempts,
+        error,
+        bucketFailoverHandler,
+        slotFailoverThreshold(error, budget, recovery, failoverThreshold),
+      )
+    ) {
       return this.handleFailoverDecision(
         errorStatus,
         f.is429,
@@ -671,7 +711,7 @@ export class RetryOrchestrator implements IProvider {
       );
     }
 
-    return this.decideRetryOrThrow(
+    return decideRetryOrThrow(
       error,
       state,
       maxAttempts,
@@ -681,7 +721,74 @@ export class RetryOrchestrator implements IProvider {
       category,
       errorStatus,
       request,
+      this.config,
+      this.logger,
     );
+  }
+
+  /** A bound slot with no readable credential is skipped; any other failure is recovered normally. */
+  private recoverFromAttemptError(
+    error: unknown,
+    request: RetryRequestContext,
+    signal: AbortSignal | undefined,
+    state: ReturnType<typeof createInitialRetryState>,
+    limits: RecoveryLimits,
+    bucketFailoverHandler: ProviderRetryOperations,
+    recoveryAttempt: number,
+    recovery: BucketRequestSession | undefined,
+  ): Promise<{ type: 'throw'; error: unknown } | { type: 'continue' }> {
+    if (
+      recovery !== undefined &&
+      !request.committed &&
+      isUnreadableSlotCredential(error)
+    ) {
+      resetRetryErrorCounters(state);
+      return this.moveOffUnreadableSlot(
+        error,
+        recovery,
+        request,
+        signal,
+        bucketFailoverHandler,
+        request.authRetryTimeoutMs,
+      );
+    }
+    return this.handleRetryError(
+      error,
+      request,
+      signal,
+      state,
+      limits,
+      bucketFailoverHandler,
+      recoveryAttempt,
+      recovery,
+    );
+  }
+
+  /** The bound slot has no readable credential: skip it without a send. */
+  private async moveOffUnreadableSlot(
+    error: unknown,
+    recovery: BucketRequestSession,
+    request: RetryRequestContext,
+    signal: AbortSignal | undefined,
+    bucketFailoverHandler: ProviderRetryOperations,
+    authRetryTimeoutMs: number,
+  ): Promise<{ type: 'throw'; error: unknown } | { type: 'continue' }> {
+    if (await skipUnreadableSlot(recovery, error, authRetryTimeoutMs, signal)) {
+      return { type: 'continue' };
+    }
+    const lastError = await explainMissingCredentials(
+      recovery,
+      error as Error,
+      bucketFailoverHandler.readFailoverReasons?.() ?? {},
+    );
+    return {
+      type: 'throw',
+      error: this.createAllBucketsExhaustedError(
+        bucketFailoverHandler,
+        lastError,
+        request.options.runtimeKind,
+      ),
+    };
   }
 
   private async handleFailoverDecision(
@@ -698,12 +805,13 @@ export class RetryOrchestrator implements IProvider {
       currentDelay: number;
     },
     initialDelayMs: number,
-    bucketFailoverHandler: BucketFailoverHandler,
+    bucketFailoverHandler: ProviderRetryOperations,
     error: unknown,
     authRetryTimeoutMs: number,
     signal: AbortSignal | undefined,
     request: RetryRequestContext,
   ): Promise<{ type: 'throw'; error: unknown } | { type: 'continue' }> {
+    const reason = bucketRejectionReason(error);
     const failoverResult = await attemptBucketFailover(
       errorStatus,
       is429,
@@ -714,12 +822,20 @@ export class RetryOrchestrator implements IProvider {
       authRetryTimeoutMs,
       signal,
       this.logger,
+      reason,
     );
     if (failoverResult === 'continue') {
-      const ms = getDelayDuration(error, state.currentDelay);
-      await delay(ms, signal);
-      request.recordWait(ms);
-      this.config.trackThrottleWaitTime(ms);
+      const ms = consumeSwitchedSendDelay(
+        bucketFailoverHandler,
+        state,
+        { error, credentialSpecific: isCredentialSpecificReason(reason) },
+        this.config.maxDelayMs,
+      );
+      if (ms > 0) {
+        await delay(ms, signal);
+        request.recordWait(ms);
+        this.config.trackThrottleWaitTime(ms);
+      }
       return { type: 'continue' };
     }
     return {
@@ -727,60 +843,33 @@ export class RetryOrchestrator implements IProvider {
       error: this.createAllBucketsExhaustedError(
         bucketFailoverHandler,
         error as Error,
+        request.options.runtimeKind,
       ),
     };
   }
 
-  private async decideRetryOrThrow(
-    error: unknown,
-    state: {
-      attempt: number;
-      currentDelay: number;
-    },
+  private recordRetryClassification(
+    classification: ReturnType<typeof classifyRetryError>,
+    state: ReturnType<typeof createInitialRetryState>,
     maxAttempts: number,
-    initialDelayMs: number,
-    shouldAttemptRefreshRetry: boolean,
-    signal: AbortSignal | undefined,
-    category: StructuredErrorCategory | undefined,
-    status: number | undefined,
-    request: RetryRequestContext,
-  ): Promise<{ type: 'throw'; error: unknown } | { type: 'continue' }> {
-    const shouldRetry = shouldRetryError(error);
-    if (!shouldRetry && !shouldAttemptRefreshRetry) {
-      return { type: 'throw', error };
-    }
-    if (state.attempt >= maxAttempts) {
-      return {
-        type: 'throw',
-        error: createRetriesExhaustedError(
-          error,
-          state.attempt,
-          category,
-          status,
-        ),
-      };
-    }
-
-    const delayMs = getDelayDuration(error, state.currentDelay);
+  ): void {
+    const { status: errorStatus, ...f } = classification;
     this.logger.debug(
       () =>
-        `Retrying after ${delayMs}ms (attempt ${state.attempt}/${maxAttempts})`,
+        `[attempt ${state.attempt}/${maxAttempts}] Error: status=${errorStatus}, is429=${f.is429}, is402=${f.is402}, isAuth=${f.isAuthError}, isNetwork=${f.isNetworkError}, is5xx=${f.is5xxServerError}`,
     );
+    updateRetryErrorCounters(state, classification);
+  }
 
-    await delay(delayMs, signal);
-    request.recordWait(delayMs);
-    this.config.trackThrottleWaitTime(delayMs);
-
-    if (hasRetryAfterHeader(error)) {
-      state.currentDelay = initialDelayMs;
-    } else {
-      state.currentDelay = Math.min(
-        this.config.maxDelayMs,
-        state.currentDelay * 2,
-      );
+  private advanceUnrecoveredAuth(
+    state: { consecutiveAuthErrors: number },
+    isAuthError: boolean,
+    recovered: boolean,
+    options: GenerateChatOptions,
+  ): void {
+    if (isAuthError && !recovered && options.tryBucketFailover) {
+      state.consecutiveAuthErrors = Math.max(2, state.consecutiveAuthErrors);
     }
-
-    return { type: 'continue' };
   }
 
   /**
@@ -799,48 +888,31 @@ export class RetryOrchestrator implements IProvider {
     options: GenerateChatOptions,
     errorStatus: number | undefined,
     signal: AbortSignal | undefined,
+    recovery: BucketRequestSession | undefined,
   ): Promise<boolean> {
     if (!(isAuthError && consecutiveAuthErrors === 1 && attempt < maxAttempts))
       return false;
-    if (!hasAuthRecoveryHandler(options)) return false;
-    await this.invokeAuthErrorHandler(error, options, errorStatus, signal);
-    return true;
-  }
-
-  /**
-   * Invoke the auth error handler to allow cache invalidation and force-refresh.
-   */
-  private async invokeAuthErrorHandler(
-    error: unknown,
-    options: GenerateChatOptions,
-    errorStatus: number | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<void> {
-    const authErrorHandler = getOnAuthErrorHandlerFromOptions(options);
-    if (authErrorHandler) {
-      try {
-        const failedAccessToken = await raceWithAbort(
-          resolveAuthTokenFromOptions(options),
-          signal,
-        );
-        const providerId = this.name;
-        await raceWithAbort(
-          authErrorHandler.handleAuthError({
-            failedAccessToken,
-            providerId,
-            errorStatus: errorStatus ?? 401,
-            signal,
-          }),
-          signal,
-        );
-      } catch (handlerError) {
-        if (signal?.aborted === true) throw handlerError;
-        this.logger.debug(
-          () =>
-            `Auth error handler failed, continuing with retry: ${handlerError}`,
-        );
-      }
-    }
+    if (!options.handleAuthError) return false;
+    return invokeAuthErrorHandler(
+      error,
+      options,
+      errorStatus,
+      signal,
+      this.name,
+      this.logger,
+      (error) => {
+        const result = describeSlotRefreshFailure(error);
+        const trace = readRoutingMemberTrace(options.metadata);
+        if (result !== undefined && trace !== undefined) {
+          trace.request.record(
+            trace.ordinal,
+            recovery?.currentSlotOrdinal() ?? null,
+            'refresh',
+            result,
+          );
+        }
+      },
+    );
   }
 
   /**
@@ -849,15 +921,22 @@ export class RetryOrchestrator implements IProvider {
    * @requirement REQ-1598-IC09
    */
   private createAllBucketsExhaustedError(
-    handler: BucketFailoverHandler,
+    handler: ProviderRetryOperations,
     lastError: Error,
+    runtimeKind: GenerateChatOptions['runtimeKind'],
   ): AllBucketsExhaustedError {
-    const buckets = handler.getBuckets();
+    const buckets = handler.readFailoverBuckets?.() ?? [];
 
     // Get failure reasons if available
-    const reasons = handler.getLastFailoverReasons?.() ?? {};
+    const reasons = handler.readFailoverReasons?.() ?? {};
 
-    return new AllBucketsExhaustedError(this.name, buckets, lastError, reasons);
+    return new AllBucketsExhaustedError(
+      this.name,
+      buckets,
+      lastError,
+      reasons,
+      runtimeKind,
+    );
   }
 }
 function resolveAttemptErrorMessage(

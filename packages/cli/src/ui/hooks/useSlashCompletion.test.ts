@@ -3,6 +3,9 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'bun:test';
 import { renderHook, waitFor } from '../../__tests__/render.js';
@@ -11,15 +14,17 @@ import * as path from 'path';
 import * as os from 'os';
 import { act } from 'react';
 import { useSlashCompletion } from './useSlashCompletion.js';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import type { SlashCommand } from '../commands/types.js';
 import type { Config } from '@vybestack/llxprt-code-core';
-import { FileDiscoveryService } from '@vybestack/llxprt-code-storage';
 import { useTextBuffer } from '../components/shared/text-buffer.js';
 
 describe('useSlashCompletion', () => {
   let testRootDir: string;
+  const composeFixtureRuntime = installWorkspaceRuntimeFixture(
+    () => testRootDir,
+  );
   let mockConfig: Config;
-  const mockCommandContext = {} as CommandContext;
+  const mockCommandContext = {} as CommandOwnerFixture;
   let testDirs: string[];
 
   function useTextBufferForTest(text: string, cursorOffset?: number) {
@@ -38,17 +43,15 @@ describe('useSlashCompletion', () => {
     );
     testDirs = [testRootDir];
     mockConfig = {
+      getMcpServers: () => undefined,
       getTargetDir: () => testRootDir,
-      getWorkspaceContext: () => ({
-        getDirectories: () => testDirs,
-      }),
+
       getProjectRoot: () => testRootDir,
       getFileFilteringOptions: vi.fn(() => ({
         respectGitIgnore: true,
         respectLlxprtIgnore: true,
       })),
       getEnableRecursiveFileSearch: vi.fn(() => true),
-      getFileService: vi.fn(() => new FileDiscoveryService(testRootDir)),
     } as unknown as Config;
 
     vi.clearAllMocks();
@@ -67,13 +70,14 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest(''),
             testDirs,
             testRootDir,
             slashCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -102,13 +106,14 @@ describe('useSlashCompletion', () => {
         // Test with regular text (not a command)
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('hello world'),
             testDirs,
             testRootDir,
             slashCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -129,13 +134,14 @@ describe('useSlashCompletion', () => {
 
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('/help'),
             testDirs,
             testRootDir,
             slashCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -168,13 +174,14 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest(''),
             testDirs,
             testRootDir,
             slashCommands,
             mockCommandContext,
             false,
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -191,6 +198,7 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest(''),
             testDirs,
             testRootDir,
@@ -198,7 +206,7 @@ describe('useSlashCompletion', () => {
             mockCommandContext,
             false,
 
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -218,6 +226,7 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('/h'),
             testDirs,
             testRootDir,
@@ -225,7 +234,7 @@ describe('useSlashCompletion', () => {
             mockCommandContext,
             false,
 
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -248,6 +257,7 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('/h'),
             testDirs,
             testRootDir,
@@ -255,7 +265,7 @@ describe('useSlashCompletion', () => {
             mockCommandContext,
             false,
 
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -279,6 +289,7 @@ describe('useSlashCompletion', () => {
         ] as unknown as SlashCommand[];
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('/'),
             testDirs,
             testRootDir,
@@ -286,7 +297,7 @@ describe('useSlashCompletion', () => {
             mockCommandContext,
             false,
 
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 
@@ -327,6 +338,7 @@ describe('useSlashCompletion', () => {
 
         const { result } = renderHook(() =>
           useSlashCompletion(
+            true,
             useTextBufferForTest('/command'),
             testDirs,
             testRootDir,
@@ -334,7 +346,7 @@ describe('useSlashCompletion', () => {
             mockCommandContext,
             false,
 
-            mockConfig,
+            composeFixtureRuntime(mockConfig),
           ),
         );
 

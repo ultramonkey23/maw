@@ -20,6 +20,10 @@ import { createRuntimeConfigStub } from './testSupport.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { GeminiProvider } from '../gemini/GeminiProvider.js';
 import { createProviderCallOptions } from './testSupport.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const googleGenAIState = {
   instances: [] as Array<{ options: Record<string, unknown> }>,
@@ -121,20 +125,20 @@ ${TEST_USER_MEMORY}`;
     const provider = new GeminiProvider(
       process.env.GEMINI_API_KEY,
       undefined,
-      config,
+      { defaultModel: config.getModel() },
       injectedClientFactory,
     );
 
     // Create call options with runtime context
     const runtime = createProviderRuntimeContext({
-      settingsService,
-      config,
       runtimeId: 'test-runtime-api-key',
     });
 
     const invocation = createRuntimeInvocationContext({
-      runtime,
-      settings: settingsService,
+      fetch: requestFetch,
+      runtimeId: runtime.runtimeId,
+      runtimeMetadata: runtime.metadata,
+
       providerName: 'gemini',
       userMemory: TEST_USER_MEMORY,
       ephemeralsSnapshot: {},
@@ -190,19 +194,19 @@ ${TEST_USER_MEMORY}`;
     const provider1 = new GeminiProvider(
       process.env.GEMINI_API_KEY,
       undefined,
-      config,
+      { defaultModel: config.getModel() },
       injectedClientFactory,
     );
 
     const runtime1 = createProviderRuntimeContext({
-      settingsService,
-      config,
       runtimeId: 'test-runtime-switch-1',
     });
 
     const invocation1 = createRuntimeInvocationContext({
-      runtime: runtime1,
-      settings: settingsService,
+      fetch: requestFetch,
+      runtimeId: runtime1.runtimeId,
+      runtimeMetadata: runtime1.metadata,
+
       providerName: 'gemini',
       userMemory: TEST_USER_MEMORY,
       ephemeralsSnapshot: {},
@@ -254,19 +258,20 @@ ${TEST_USER_MEMORY}`;
     const provider2 = new GeminiProvider(
       'different-api-key',
       undefined,
-      config, // Same config instance with userMemory
+      { defaultModel: config.getModel() }, // Same config instance with userMemory
       injectedClientFactory,
     );
 
     const runtime2 = createProviderRuntimeContext({
-      settingsService,
-      config, // Same config
+      // Same config
       runtimeId: 'test-runtime-switch-2',
     });
 
     const invocation2 = createRuntimeInvocationContext({
-      runtime: runtime2,
-      settings: settingsService,
+      fetch: requestFetch,
+      runtimeId: runtime2.runtimeId,
+      runtimeMetadata: runtime2.metadata,
+
       providerName: 'gemini',
       userMemory: TEST_USER_MEMORY, // Should come from config
       ephemeralsSnapshot: {},

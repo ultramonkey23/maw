@@ -3,6 +3,7 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import { advanceTimersByTimeAsync } from '@vybestack/llxprt-code-test-utils';
 import {
@@ -14,11 +15,13 @@ import {
   afterEach,
   type Mock,
 } from 'bun:test';
-import { skillsCommand } from './skillsCommand.js';
+import { createMockAgent } from '../../__tests__/mockAgent.js';
+import { Config } from '@vybestack/llxprt-code-core';
+import { registerSkillsCommand } from '../../__tests__/skills-command-test-owner.js';
 import { MessageType } from '../types.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
-import type { CommandContext } from './types.js';
-import type { Config, SkillDefinition } from '@vybestack/llxprt-code-core';
+
+import type { SkillDefinition } from '@vybestack/llxprt-code-core';
 import {
   SettingScope,
   type LoadedSettings,
@@ -33,8 +36,8 @@ void vi.mock('../../config/settings.js', () => ({
 }));
 
 function getConfig(
-  context: CommandContext,
-): NonNullable<CommandContext['services']['config']> {
+  context: CommandOwnerFixture,
+): NonNullable<CommandOwnerFixture['services']['config']> {
   if (context.services.config === null) {
     throw new Error('Expected test config');
   }
@@ -44,14 +47,14 @@ function getConfig(
 function findSkill(
   skills: readonly SkillDefinition[],
   name: string,
-): SkillDefinition | null {
-  return skills.find((skill) => skill.name === name) ?? null;
+): SkillDefinition | undefined {
+  return skills.find((skill) => skill.name === name) ?? undefined;
 }
 
 describe('skillsCommand', () => {
-  let context: CommandContext;
+  let context: CommandOwnerFixture;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
     const skills = [
       {
@@ -69,17 +72,26 @@ describe('skillsCommand', () => {
     ];
     context = createMockCommandContext({
       services: {
+        agent: await createMockAgent(
+          new Config({
+            sessionId: crypto.randomUUID(),
+            targetDir: process.cwd(),
+            cwd: process.cwd(),
+            debugMode: false,
+            model: 'ui-test-model',
+          }),
+        ),
         config: {
-          getSkillManager: vi.fn().mockReturnValue({
-            getAllSkills: vi.fn().mockReturnValue(skills),
-            getSkills: vi.fn().mockReturnValue(skills),
-            getSkill: vi
+          skillOperations: {
+            list: vi.fn().mockReturnValue(skills),
+            find: vi
               .fn()
-              .mockImplementation(
-                (name: string) => skills.find((s) => s.name === name) ?? null,
+              .mockImplementation((name: string) =>
+                skills.find((skill) => skill.name === name),
               ),
             isAdminEnabled: vi.fn().mockReturnValue(true),
-          }),
+            reload: vi.fn().mockResolvedValue(undefined),
+          },
         } as unknown as Config,
         settings: {
           merged: createTestMergedSettings({ skills: { disabled: [] } }),
@@ -96,7 +108,7 @@ describe('skillsCommand', () => {
   });
 
   it('should add a SKILLS_LIST item to UI with descriptions by default', async () => {
-    await skillsCommand.action!(context, '');
+    await registerSkillsCommand(context).action!(context, '');
 
     expect(context.ui.addItem).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -123,7 +135,9 @@ describe('skillsCommand', () => {
   });
 
   it('should list skills when "list" subcommand is used', async () => {
-    const listCmd = skillsCommand.subCommands!.find((s) => s.name === 'list')!;
+    const listCmd = registerSkillsCommand(context).subCommands!.find(
+      (s) => s.name === 'list',
+    )!;
     await listCmd.action!(context, '');
 
     expect(context.ui.addItem).toHaveBeenCalledWith(
@@ -151,7 +165,9 @@ describe('skillsCommand', () => {
   });
 
   it('should disable descriptions if "nodesc" arg is provided to list', async () => {
-    const listCmd = skillsCommand.subCommands!.find((s) => s.name === 'list')!;
+    const listCmd = registerSkillsCommand(context).subCommands!.find(
+      (s) => s.name === 'list',
+    )!;
     await listCmd.action!(context, 'nodesc');
 
     expect(context.ui.addItem).toHaveBeenCalledWith(
@@ -198,7 +214,7 @@ describe('skillsCommand', () => {
     });
 
     it('should disable a skill', async () => {
-      const disableCmd = skillsCommand.subCommands!.find(
+      const disableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'disable',
       )!;
       await disableCmd.action!(context, 'skill1');
@@ -218,7 +234,7 @@ describe('skillsCommand', () => {
     });
 
     it('should enable a skill', async () => {
-      const enableCmd = skillsCommand.subCommands!.find(
+      const enableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'enable',
       )!;
       (
@@ -254,7 +270,7 @@ describe('skillsCommand', () => {
     });
 
     it('should enable a skill across multiple scopes', async () => {
-      const enableCmd = skillsCommand.subCommands!.find(
+      const enableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'enable',
       )!;
       (
@@ -294,7 +310,7 @@ describe('skillsCommand', () => {
     });
 
     it('should show error if skill not found during disable', async () => {
-      const disableCmd = skillsCommand.subCommands!.find(
+      const disableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'disable',
       )!;
       await disableCmd.action!(context, 'non-existent');
@@ -311,14 +327,14 @@ describe('skillsCommand', () => {
 
   describe('reload', () => {
     it('should reload skills successfully and show success message', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
+      const reloadCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'reload',
       )!;
       // Make reload take some time so timer can fire
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
         await new Promise((resolve) => setTimeout(resolve, 200));
       });
-      getConfig(context).reloadSkills = reloadSkillsMock;
+      getConfig(context).skillOperations!.reload = reloadSkillsMock;
 
       const actionPromise = reloadCmd.action!(context, '');
 
@@ -354,20 +370,18 @@ describe('skillsCommand', () => {
     });
 
     it('should show new skills count after reload', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
+      const reloadCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'reload',
       )!;
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
-        const skillManager = context.services.config!.getSkillManager();
-        (
-          skillManager.getSkills as Mock<typeof skillManager.getSkills>
-        ).mockReturnValue([
+        const skillManager = context.services.config!.skillOperations!;
+        (skillManager.list as Mock<typeof skillManager.list>).mockReturnValue([
           { name: 'skill1' },
           { name: 'skill2' },
           { name: 'skill3' },
         ] as SkillDefinition[]);
       });
-      getConfig(context).reloadSkills = reloadSkillsMock;
+      getConfig(context).skillOperations!.reload = reloadSkillsMock;
 
       await reloadCmd.action!(context, '');
 
@@ -381,16 +395,16 @@ describe('skillsCommand', () => {
     });
 
     it('should show removed skills count after reload', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
+      const reloadCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'reload',
       )!;
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
-        const skillManager = context.services.config!.getSkillManager();
-        (
-          skillManager.getSkills as Mock<typeof skillManager.getSkills>
-        ).mockReturnValue([{ name: 'skill1' }] as SkillDefinition[]);
+        const skillManager = context.services.config!.skillOperations!;
+        (skillManager.list as Mock<typeof skillManager.list>).mockReturnValue([
+          { name: 'skill1' },
+        ] as SkillDefinition[]);
       });
-      getConfig(context).reloadSkills = reloadSkillsMock;
+      getConfig(context).skillOperations!.reload = reloadSkillsMock;
 
       await reloadCmd.action!(context, '');
 
@@ -404,19 +418,17 @@ describe('skillsCommand', () => {
     });
 
     it('should show both added and removed skills count after reload', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
+      const reloadCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'reload',
       )!;
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
-        const skillManager = context.services.config!.getSkillManager();
-        (
-          skillManager.getSkills as Mock<typeof skillManager.getSkills>
-        ).mockReturnValue([
+        const skillManager = context.services.config!.skillOperations!;
+        (skillManager.list as Mock<typeof skillManager.list>).mockReturnValue([
           { name: 'skill2' }, // skill1 removed, skill3 added
           { name: 'skill3' },
         ] as SkillDefinition[]);
       });
-      getConfig(context).reloadSkills = reloadSkillsMock;
+      getConfig(context).skillOperations!.reload = reloadSkillsMock;
 
       await reloadCmd.action!(context, '');
 
@@ -430,12 +442,12 @@ describe('skillsCommand', () => {
     });
 
     it('should show error if configuration is missing', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
-        (s) => s.name === 'reload',
-      )!;
       context.services.config = null;
+      const unavailable = registerSkillsCommand(context).subCommands!.find(
+        (entry) => entry.name === 'reload',
+      )!;
 
-      await reloadCmd.action!(context, '');
+      await unavailable.action!(context, '');
 
       expect(context.ui.addItem).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -447,14 +459,14 @@ describe('skillsCommand', () => {
     });
 
     it('should show error if reload fails', async () => {
-      const reloadCmd = skillsCommand.subCommands!.find(
+      const reloadCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'reload',
       )!;
       const error = new Error('Reload failed');
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
         await new Promise((_, reject) => setTimeout(() => reject(error), 200));
       });
-      getConfig(context).reloadSkills = reloadSkillsMock;
+      getConfig(context).skillOperations!.reload = reloadSkillsMock;
 
       const actionPromise = reloadCmd.action!(context, '');
       await advanceTimersByTimeAsync(100);
@@ -474,10 +486,10 @@ describe('skillsCommand', () => {
 
   describe('completions', () => {
     it('should provide completions for disable (only enabled skills)', async () => {
-      const disableCmd = skillsCommand.subCommands!.find(
+      const disableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'disable',
       )!;
-      const skillManager = context.services.config!.getSkillManager();
+      const skillManager = context.services.config!.skillOperations!;
       const mockSkills = [
         {
           name: 'skill1',
@@ -494,22 +506,22 @@ describe('skillsCommand', () => {
           body: 'body2',
         },
       ];
-      (
-        skillManager.getAllSkills as Mock<typeof skillManager.getAllSkills>
-      ).mockReturnValue(mockSkills);
-      (
-        skillManager.getSkill as Mock<typeof skillManager.getSkill>
-      ).mockImplementation((name: string) => findSkill(mockSkills, name));
+      (skillManager.list as Mock<typeof skillManager.list>).mockReturnValue(
+        mockSkills,
+      );
+      (skillManager.find as Mock<typeof skillManager.find>).mockImplementation(
+        (name: string) => findSkill(mockSkills, name),
+      );
 
       const completions = await disableCmd.completion!(context, 'sk');
       expect(completions).toStrictEqual(['skill1']);
     });
 
     it('should provide completions for enable (only disabled skills)', async () => {
-      const enableCmd = skillsCommand.subCommands!.find(
+      const enableCmd = registerSkillsCommand(context).subCommands!.find(
         (s) => s.name === 'enable',
       )!;
-      const skillManager = context.services.config!.getSkillManager();
+      const skillManager = context.services.config!.skillOperations!;
       const mockSkills = [
         {
           name: 'skill1',
@@ -526,12 +538,12 @@ describe('skillsCommand', () => {
           body: 'body2',
         },
       ];
-      (
-        skillManager.getAllSkills as Mock<typeof skillManager.getAllSkills>
-      ).mockReturnValue(mockSkills);
-      (
-        skillManager.getSkill as Mock<typeof skillManager.getSkill>
-      ).mockImplementation((name: string) => findSkill(mockSkills, name));
+      (skillManager.list as Mock<typeof skillManager.list>).mockReturnValue(
+        mockSkills,
+      );
+      (skillManager.find as Mock<typeof skillManager.find>).mockImplementation(
+        (name: string) => findSkill(mockSkills, name),
+      );
 
       const completions = await enableCmd.completion!(context, 'sk');
       expect(completions).toStrictEqual(['skill2']);

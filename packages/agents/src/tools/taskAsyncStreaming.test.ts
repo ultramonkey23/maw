@@ -1,8 +1,10 @@
+import { createTaskPolicyFixture } from './__tests__/task-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { TaskLaunchOwner } from '../session/task-launch-owner.js';
 
 /**
  * Async streaming behavioral coverage through the real TaskTool async path.
@@ -13,14 +15,14 @@
  * would miss.
  */
 
-import { describe, it, expect, vi } from 'bun:test';
-import { TaskTool, type TaskToolParams } from './task.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
 import { SubagentTerminateMode } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
 import type { AsyncTaskManager } from '@vybestack/llxprt-code-core/services/asyncTaskManager.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { describe, expect, it, vi } from 'bun:test';
+import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
+import { TaskTool, type TaskToolParams } from './task.js';
 
 interface AsyncStreamingHarness {
   tool: TaskTool;
@@ -130,11 +132,17 @@ function createAsyncStreamingHarness(
       getSettingsService: () => new SettingsService(),
     } as unknown as Config,
     {
+      ...createTaskPolicyFixture({}),
+
       messageBus: new MessageBus(),
-      orchestratorFactory: () =>
-        ({ launch }) as unknown as SubagentOrchestrator,
-      getAsyncTaskManager: () =>
+      launchChild: (request, signal) =>
+        (({ launch }) as unknown as SubagentOrchestrator).launch(
+          request,
+          signal,
+        ),
+      taskLaunchOwner: new TaskLaunchOwner(
         mockAsyncTaskManager as unknown as AsyncTaskManager,
+      ),
       isInteractiveEnvironment: () => false,
     },
   );

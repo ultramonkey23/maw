@@ -23,7 +23,6 @@ import {
   isNetworkTransientError,
   isOverloadError,
 } from '../../utils/retry.js';
-import type { AgentRuntimeContext } from '../../runtime/AgentRuntimeContext.js';
 import type { AgentRuntimeState } from '../../runtime/AgentRuntimeState.js';
 import type { DebugLogger } from '../../debug/DebugLogger.js';
 import type { RuntimeProvider as IProvider } from '../../runtime/contracts/RuntimeProvider.js';
@@ -31,7 +30,8 @@ import type { RuntimeGenerateChatOptions } from '../../runtime/contracts/Runtime
 import type { PromptResolver } from '../../prompt-config/prompt-resolver.js';
 import type { PromptContext } from '../../prompt-config/types.js';
 import type { Config } from '../../config/config.js';
-import type { ProviderRuntimeContext } from '../../runtime/providerRuntimeContext.js';
+import type { ProviderRequestCollaborators } from '../../runtime/providerRuntimeContext.js';
+import type { AdmittedModelParameters } from '../../runtime/admittedModelParameters.js';
 
 // ---------------------------------------------------------------------------
 // Strategy trigger
@@ -126,7 +126,7 @@ export type CompressionStrategyName = (typeof COMPRESSION_STRATEGIES)[number];
  */
 export interface CompressionProviderResult {
   readonly provider: IProvider;
-  readonly runtime: ProviderRuntimeContext;
+  readonly runtime: ProviderRequestCollaborators;
   readonly config?: Config;
   readonly resolved?: RuntimeGenerateChatOptions['resolved'];
   readonly invocation?: RuntimeGenerateChatOptions['invocation'];
@@ -136,9 +136,29 @@ export interface CompressionProviderResult {
 // Core interfaces
 // ---------------------------------------------------------------------------
 
+/**
+ * What a compression strategy reads from the session runtime: the settings
+ * that bound the split, the headroom it may leave, and the provider runtime
+ * snapshot a verification call needs. Strategies resolve these through
+ * {@link CompressionContext.runtimeContext}; no strategy reads the wider
+ * agent runtime.
+ */
+export interface CompressionStrategyRuntime {
+  readonly ephemerals: {
+    compressionThreshold(): number;
+    contextLimit(): number;
+    preserveThreshold(): number;
+    topPreserveThreshold(): number;
+    compressionProfile(): string | undefined;
+    densityCompressHeadroom(): number;
+  };
+  readonly providerRuntime: ProviderRequestCollaborators;
+}
+
 export interface CompressionContext {
+  readonly modelParameters?: AdmittedModelParameters;
   readonly history: readonly IContent[];
-  readonly runtimeContext: AgentRuntimeContext;
+  readonly runtimeContext: CompressionStrategyRuntime;
   readonly runtimeState: AgentRuntimeState;
   readonly estimateTokens: (contents: readonly IContent[]) => Promise<number>;
   readonly currentTokenCount: number;
@@ -259,6 +279,12 @@ export interface CompressionResult {
   metadata: CompressionResultMetadata;
 }
 
+export interface CompressionAuditProvenance {
+  readonly summaryAuthorModel: string | null;
+  readonly summaryAuthorProvider: string | null;
+  readonly compressionStrategy: CompressionStrategyName;
+}
+
 export interface CompressionResultMetadata {
   originalMessageCount: number;
   compressedMessageCount: number;
@@ -267,6 +293,8 @@ export interface CompressionResultMetadata {
   topPreserved?: number;
   bottomPreserved?: number;
   middleCompressed?: number;
+  /** Actual author of the summary-producing call; null for structural compression. */
+  auditProvenance?: CompressionAuditProvenance;
   /** Actual token usage returned by the LLM during compression, if available. */
   usage?: UsageStats;
 }

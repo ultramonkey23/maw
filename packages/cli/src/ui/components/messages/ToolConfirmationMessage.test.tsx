@@ -3,14 +3,38 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { createUiSessionOwner } from '../../../__tests__/uiSessionOwner.js';
+
+import { installWorkspaceRuntimeFixture } from '../../../__tests__/workspace-runtime-fixture.js';
+const _workspaceFixture = installWorkspaceRuntimeFixture();
+async function composeFixtureRuntime(
+  _source: Parameters<typeof _workspaceFixture>[0],
+  trusted = true,
+) {
+  const owner = await createUiSessionOwner(
+    new Config({
+      sessionId: crypto.randomUUID(),
+      targetDir: process.cwd(),
+      cwd: process.cwd(),
+      model: 'confirmation-fixture',
+      debugMode: false,
+      trustedFolder: trusted,
+    }),
+  );
+  return {
+    isTrustedFolder: owner.ide.isTrustedFolder(),
+    readIdeMode: owner.ide.getIdeMode.bind(owner.ide),
+    readIdeDiffingEnabled: () => owner.ide.readConnection().diffingEnabled,
+    subscribeIdeDiffing: (listener: () => void) =>
+      owner.ide.subscribeConnection(() => listener()),
+    resolveIdeDiff: owner.ide.resolveDiff.bind(owner.ide),
+  };
+}
 
 import { describe, it, expect, vi } from 'bun:test';
 import { ToolConfirmationMessage } from './ToolConfirmationMessage.js';
-import { ToolConfirmationOutcome } from '@vybestack/llxprt-code-core';
-import type {
-  ToolCallConfirmationDetails,
-  Config,
-} from '@vybestack/llxprt-code-core';
+import { Config, ToolConfirmationOutcome } from '@vybestack/llxprt-code-core';
+import type { ToolCallConfirmationDetails } from '@vybestack/llxprt-code-core';
 import {
   renderWithProviders,
   createMockSettings,
@@ -38,7 +62,7 @@ describe('ToolConfirmationMessage', () => {
     getIdeMode: () => false,
   } as unknown as Config;
 
-  it('should not display urls if prompt and url are the same', () => {
+  it('should not display urls if prompt and url are the same', async () => {
     const confirmationDetails: ToolCallConfirmationDetails = {
       type: 'info',
       title: 'Confirm Web Fetch',
@@ -50,7 +74,7 @@ describe('ToolConfirmationMessage', () => {
     const { lastFrame } = renderWithProviders(
       <ToolConfirmationMessage
         confirmationDetails={confirmationDetails}
-        config={mockConfig}
+        {...await composeFixtureRuntime(mockConfig)}
         availableTerminalHeight={30}
         terminalWidth={80}
       />,
@@ -59,7 +83,7 @@ describe('ToolConfirmationMessage', () => {
     expect(lastFrame()).not.toContain('URLs to fetch:');
   });
 
-  it('should display urls if prompt and url are different', () => {
+  it('should display urls if prompt and url are different', async () => {
     const confirmationDetails: ToolCallConfirmationDetails = {
       type: 'info',
       title: 'Confirm Web Fetch',
@@ -74,7 +98,7 @@ describe('ToolConfirmationMessage', () => {
     const { lastFrame } = renderWithProviders(
       <ToolConfirmationMessage
         confirmationDetails={confirmationDetails}
-        config={mockConfig}
+        {...await composeFixtureRuntime(mockConfig)}
         availableTerminalHeight={30}
         terminalWidth={80}
       />,
@@ -149,7 +173,7 @@ describe('ToolConfirmationMessage', () => {
         alwaysAllowText: 'Allow tool for this session',
       },
     ])('$description', ({ details, alwaysAllowText }) => {
-      it('should show "allow always" when folder is trusted', () => {
+      it('should show "allow always" when folder is trusted', async () => {
         const mockConfig = {
           isTrustedFolder: () => true,
           getIdeMode: () => false,
@@ -158,7 +182,7 @@ describe('ToolConfirmationMessage', () => {
         const { lastFrame } = renderWithProviders(
           <ToolConfirmationMessage
             confirmationDetails={details}
-            config={mockConfig}
+            {...await composeFixtureRuntime(mockConfig)}
             availableTerminalHeight={30}
             terminalWidth={80}
           />,
@@ -167,7 +191,7 @@ describe('ToolConfirmationMessage', () => {
         expect(lastFrame()).toContain(alwaysAllowText);
       });
 
-      it('should NOT show "allow always" when folder is untrusted', () => {
+      it('should NOT show "allow always" when folder is untrusted', async () => {
         const mockConfig = {
           isTrustedFolder: () => false,
           getIdeMode: () => false,
@@ -176,7 +200,7 @@ describe('ToolConfirmationMessage', () => {
         const { lastFrame } = renderWithProviders(
           <ToolConfirmationMessage
             confirmationDetails={details}
-            config={mockConfig}
+            {...await composeFixtureRuntime(mockConfig, false)}
             availableTerminalHeight={30}
             terminalWidth={80}
           />,
@@ -186,7 +210,7 @@ describe('ToolConfirmationMessage', () => {
       });
     });
 
-    it('should render confirmation question with theme-respecting color', () => {
+    it('should render confirmation question with theme-respecting color', async () => {
       const mockConfig = {
         isTrustedFolder: () => true,
         getIdeMode: () => false,
@@ -195,7 +219,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={execConfirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -218,7 +242,7 @@ describe('ToolConfirmationMessage', () => {
       onConfirm: vi.fn(),
     };
 
-    it('should NOT show "Allow for all future sessions" when setting is false (default)', () => {
+    it('should NOT show "Allow for all future sessions" when setting is false (default)', async () => {
       const mockConfig = {
         isTrustedFolder: () => true,
         getIdeMode: () => false,
@@ -227,7 +251,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={editConfirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -241,7 +265,7 @@ describe('ToolConfirmationMessage', () => {
       expect(lastFrame()).not.toContain('Allow for all future sessions');
     });
 
-    it('should show "Allow for all future sessions" when setting is true', () => {
+    it('should show "Allow for all future sessions" when setting is true', async () => {
       const mockConfig = {
         isTrustedFolder: () => true,
         getIdeMode: () => false,
@@ -250,7 +274,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={editConfirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -265,8 +289,50 @@ describe('ToolConfirmationMessage', () => {
     });
   });
 
+  it('scrolls exec approval details on typed brackets but not pasted brackets', async () => {
+    const { lastFrame, stdin, unmount } = renderWithProviders(
+      <ToolConfirmationMessage
+        confirmationDetails={{
+          type: 'exec',
+          title: 'Confirm Shell Command',
+          command: [
+            'echo pager-start',
+            ...Array.from({ length: 20 }, (_, index) => `echo detail-${index}`),
+          ].join('\n'),
+          rootCommand: 'echo',
+          rootCommands: ['echo'],
+          onConfirm: async () => {},
+        }}
+        {...await composeFixtureRuntime(mockConfig)}
+        availableTerminalHeight={13}
+        terminalWidth={60}
+        boundExecBody
+      />,
+    );
+
+    try {
+      const firstPage = lastFrame();
+      expect(firstPage).toContain('[ / ] to scroll command details');
+      expect(firstPage).toContain('pager-start');
+      await act(async () => stdin.write('\x1b[200~[]\x1b[201~'));
+      expect(lastFrame()).toBe(firstPage);
+      await act(async () => stdin.write('\x1b[200~]\x1b[201~'));
+      expect(lastFrame()).toBe(firstPage);
+
+      await act(async () => stdin.write(']'));
+      const secondPage = lastFrame();
+      expect(secondPage).not.toContain('pager-start');
+      await act(async () => stdin.write('\x1b[200~[\x1b[201~'));
+      expect(lastFrame()).toBe(secondPage);
+      await act(async () => stdin.write('['));
+      expect(lastFrame()).toBe(firstPage);
+    } finally {
+      unmount();
+    }
+  });
+
   describe('exec confirmation background note', () => {
-    it('renders the background note when isBackground is true (T23 / AC-9)', () => {
+    it('renders the background note when isBackground is true (T23 / AC-9)', async () => {
       const confirmationDetails: ToolCallConfirmationDetails = {
         type: 'exec',
         title: 'Confirm Shell Command',
@@ -280,7 +346,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={confirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -292,7 +358,7 @@ describe('ToolConfirmationMessage', () => {
       );
     });
 
-    it('renders no background note when the flag is absent (T24 / AC-9)', () => {
+    it('renders no background note when the flag is absent (T24 / AC-9)', async () => {
       const confirmationDetails: ToolCallConfirmationDetails = {
         type: 'exec',
         title: 'Confirm Shell Command',
@@ -305,7 +371,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={confirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -316,7 +382,7 @@ describe('ToolConfirmationMessage', () => {
       );
     });
 
-    it('renders both notes with one blank line before the block and none between them (G2a)', () => {
+    it('renders both notes with one blank line before the block and none between them (G2a)', async () => {
       const confirmationDetails: ToolCallConfirmationDetails = {
         type: 'exec',
         title: 'Confirm Shell Command',
@@ -330,7 +396,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={confirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -370,7 +436,7 @@ describe('ToolConfirmationMessage', () => {
       expect(maximumConsecutiveBlankLines(lines)).toBeLessThanOrEqual(1);
     });
 
-    it('renders a background-only note with a single leading blank line (G2b)', () => {
+    it('renders a background-only note with a single leading blank line (G2b)', async () => {
       const confirmationDetails: ToolCallConfirmationDetails = {
         type: 'exec',
         title: 'Confirm Shell Command',
@@ -384,7 +450,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={confirmationDetails}
-          config={mockConfig}
+          {...await composeFixtureRuntime(mockConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -436,7 +502,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame, stdin } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -463,7 +529,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame, stdin } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -493,7 +559,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame, stdin } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -529,7 +595,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame, stdin } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -554,7 +620,7 @@ describe('ToolConfirmationMessage', () => {
       const { lastFrame, stdin } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
         />,
@@ -582,7 +648,7 @@ describe('ToolConfirmationMessage', () => {
       const { stdin, lastFrame } = renderWithProviders(
         <ToolConfirmationMessage
           confirmationDetails={createExecConfirmationDetails(onConfirm)}
-          config={trustedConfig}
+          {...await composeFixtureRuntime(trustedConfig)}
           availableTerminalHeight={30}
           terminalWidth={80}
           isFocused={false}

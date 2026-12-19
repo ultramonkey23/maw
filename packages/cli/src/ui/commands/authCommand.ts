@@ -11,18 +11,46 @@
 
 import type {
   SlashCommand,
-  CommandContext,
   SlashCommandActionReturn,
   MessageActionReturn,
 } from './types.js';
 import { CommandKind } from './types.js';
-import {
-  interactiveAuthCoordinator,
-  type OAuthManager,
-} from '@vybestack/llxprt-code-providers/auth.js';
-import { invalidateProviderRuntimeCache } from '@vybestack/llxprt-code-auth';
+import type { OAuthControl } from '../contexts/OAuthControlContext.js';
+
+/**
+ * The OAuth operations /auth uses. The host binds one session's control at
+ * registration; the command never selects an owner from the invocation.
+ */
+export type AuthCommandControl = Pick<
+  OAuthControl,
+  | 'getInteractiveAuthSessions'
+  | 'cancelInteractiveAuth'
+  | 'getSupportedProviders'
+  | 'listBuckets'
+  | 'isOAuthEnabled'
+  | 'isAuthenticated'
+  | 'peekStoredToken'
+  | 'getHigherPriorityAuth'
+  | 'toggleOAuthEnabled'
+  | 'authenticate'
+  | 'activateNamedLoginBucket'
+  | 'logoutAllBuckets'
+  | 'logout'
+  | 'clearSessionBucket'
+  | 'getAuthStatusWithBuckets'
+  | 'setSessionBucket'
+  | 'selectStartingSlot'
+  | 'getAuthStatus'
+  | 'clearBrowserProfileAssociation'
+  | 'setBrowserProfileAssociation'
+  | 'inspectAuthLock'
+  | 'forceRecoverAuthLock'
+  | 'recoverAuthLock'
+>;
+
+export type AuthCommandOperations = AuthCommandControl &
+  Pick<OAuthControl, 'clearProviderClientCache'>;
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import { getRuntimeApi } from '../contexts/RuntimeContext.js';
 import {
   handleLockCommand as handleLockCommandFn,
   handleUnlockCommand as handleUnlockCommandFn,
@@ -48,9 +76,14 @@ function isCancelSubcommand(args: string | undefined): boolean {
  * @plan PLAN-20260827-ISSUE2562.P05
  * @requirement REQ-2562-4
  */
-function cancelInteractiveAuthentication(): MessageActionReturn {
-  const activeSessions = interactiveAuthCoordinator.getActiveSessions();
-  const cancelledCount = interactiveAuthCoordinator.cancelActiveSessions();
+function cancelInteractiveAuthentication(
+  control: Pick<
+    OAuthControl,
+    'getInteractiveAuthSessions' | 'cancelInteractiveAuth'
+  >,
+): MessageActionReturn {
+  const activeSessions = control.getInteractiveAuthSessions();
+  const cancelledCount = control.cancelInteractiveAuth();
   if (cancelledCount === 0) {
     return {
       type: 'message',
@@ -78,12 +111,14 @@ function cancelInteractiveAuthentication(): MessageActionReturn {
 }
 
 /**
- * Get the OAuth manager instance
  * @plan:PLAN-20250214-CREDPROXY.P33
  */
-function getOAuthManager(): OAuthManager {
+function requireOAuthRuntime<
+  T extends Pick<OAuthControl, 'getSupportedProviders'>,
+>(control: T): T {
   try {
-    return getRuntimeApi().getCliOAuthManager();
+    control.getSupportedProviders();
+    return control;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(
@@ -92,173 +127,202 @@ function getOAuthManager(): OAuthManager {
   }
 }
 
-/**
- * Completer for provider names
- */
-const providerCompleter: CompleterFn = withFuzzyFilter(async () => {
-  try {
-    const oauthManager = getOAuthManager();
-    const providers = oauthManager.getSupportedProviders();
-    return providers.map((provider) => ({
-      value: provider,
-      description: `Configure ${provider} OAuth`,
-    }));
-  } catch {
-    return [];
-  }
-});
-
-/**
- * Completer for bucket names for a given provider
- */
-const bucketCompleter: CompleterFn = withFuzzyFilter(
-  async (_ctx, _partial, tokens) => {
+function createCompleters(
+  control: AuthCommandOperations,
+  readFuzzyFiltering: () => boolean,
+): {
+  readonly providerCompleter: CompleterFn;
+  readonly bucketCompleter: CompleterFn;
+  readonly logoutCompleter: CompleterFn;
+} {
+  /** Completer for provider names */
+  const providerCompleter: CompleterFn = withFuzzyFilter(async () => {
     try {
-      const provider = tokens.tokens[0];
-      if (!provider) return [];
-
-      const oauthManager = getOAuthManager();
-      const buckets = await oauthManager.listBuckets(provider);
-      return buckets.map((bucket) => ({
-        value: bucket,
-        description: `OAuth bucket: ${bucket}`,
+      const providers = requireOAuthRuntime(control).getSupportedProviders();
+      return providers.map((provider) => ({
+        value: provider,
+        description: `Configure ${provider} OAuth`,
       }));
     } catch {
       return [];
     }
-  },
-);
+  }, readFuzzyFiltering);
 
-/**
- * Completer for logout command (buckets + --all flag)
- */
-const logoutCompleter: CompleterFn = withFuzzyFilter(
-  async (_ctx, _partial, tokens) => {
-    try {
-      const provider = tokens.tokens[0];
-      if (!provider) return [];
+  /** Completer for bucket names for a given provider */
+  const bucketCompleter: CompleterFn = withFuzzyFilter(
+    async (_ctx, _partial, tokens) => {
+      try {
+        const provider = tokens.tokens[0];
+        if (!provider) return [];
 
-      const oauthManager = getOAuthManager();
-      const buckets = await oauthManager.listBuckets(provider);
-      const options = [
-        { value: '--all', description: 'Logout from all buckets' },
-        ...buckets.map((bucket) => ({
+        const buckets =
+          await requireOAuthRuntime(control).listBuckets(provider);
+        return buckets.map((bucket) => ({
           value: bucket,
-          description: `Logout from bucket: ${bucket}`,
-        })),
-      ];
-      return options;
-    } catch {
-      return [];
-    }
-  },
-);
+          description: `OAuth bucket: ${bucket}`,
+        }));
+      } catch {
+        return [];
+      }
+    },
+    readFuzzyFiltering,
+  );
+
+  /** Completer for logout command (buckets + --all flag) */
+  const logoutCompleter: CompleterFn = withFuzzyFilter(
+    async (_ctx, _partial, tokens) => {
+      try {
+        const provider = tokens.tokens[0];
+        if (!provider) return [];
+
+        const buckets =
+          await requireOAuthRuntime(control).listBuckets(provider);
+        return [
+          { value: '--all', description: 'Logout from all buckets' },
+          ...buckets.map((bucket) => ({
+            value: bucket,
+            description: `Logout from bucket: ${bucket}`,
+          })),
+        ];
+      } catch {
+        return [];
+      }
+    },
+    readFuzzyFiltering,
+  );
+
+  return { providerCompleter, bucketCompleter, logoutCompleter };
+}
+
+type SchemaNode = CommandArgumentSchema[number];
+
+function buildBucketSchemaEntries(
+  bucketCompleter: CompleterFn,
+  logoutCompleter: CompleterFn,
+): SchemaNode[] {
+  return [
+    {
+      kind: 'literal',
+      value: 'login',
+      description: 'Login to provider with optional bucket',
+      next: [
+        {
+          kind: 'value',
+          name: 'bucket',
+          description: 'Bucket name (optional)',
+          completer: bucketCompleter,
+        },
+      ],
+    },
+    {
+      kind: 'literal',
+      value: 'logout',
+      description: 'Logout from provider',
+      next: [
+        {
+          kind: 'value',
+          name: 'bucket-or-flag',
+          description: 'Bucket name or --all',
+          completer: logoutCompleter,
+        },
+      ],
+    },
+    {
+      kind: 'literal',
+      value: 'status',
+      description: 'Show authentication status and buckets',
+    },
+    {
+      kind: 'literal',
+      value: 'switch',
+      description: 'Switch to a different bucket',
+      next: [
+        {
+          kind: 'value',
+          name: 'bucket',
+          description: 'Bucket name to switch to',
+          completer: bucketCompleter,
+        },
+      ],
+    },
+  ];
+}
+
+function buildProfileSchemaEntries(bucketCompleter: CompleterFn): SchemaNode[] {
+  return [
+    {
+      kind: 'literal',
+      value: 'create',
+      description: 'Discover browser profiles for bucket association setup',
+      next: [
+        {
+          kind: 'value',
+          name: 'bucket',
+          description: 'Bucket name (defaults to default)',
+        },
+      ],
+    },
+    {
+      kind: 'literal',
+      value: 'profile',
+      description: 'Associate or clear a browser profile for a bucket',
+      next: [
+        {
+          kind: 'value',
+          name: 'bucket',
+          description: 'Bucket name',
+          completer: bucketCompleter,
+          next: [
+            {
+              kind: 'value',
+              name: 'selector',
+              description: 'Profile number, directory name, or --clear',
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
 
 /**
  * Command schema for auth command autocomplete
  */
-const authCommandSchema: CommandArgumentSchema = [
-  {
-    kind: 'value',
-    name: 'provider',
-    description: 'Select OAuth provider',
-    completer: providerCompleter,
-    next: [
-      {
-        kind: 'literal',
-        value: 'login',
-        description: 'Login to provider with optional bucket',
-        next: [
-          {
-            kind: 'value',
-            name: 'bucket',
-            description: 'Bucket name (optional)',
-            completer: bucketCompleter,
-          },
-        ],
-      },
-      {
-        kind: 'literal',
-        value: 'logout',
-        description: 'Logout from provider',
-        next: [
-          {
-            kind: 'value',
-            name: 'bucket-or-flag',
-            description: 'Bucket name or --all',
-            completer: logoutCompleter,
-          },
-        ],
-      },
-      {
-        kind: 'literal',
-        value: 'status',
-        description: 'Show authentication status and buckets',
-      },
-      {
-        kind: 'literal',
-        value: 'switch',
-        description: 'Switch to a different bucket',
-        next: [
-          {
-            kind: 'value',
-            name: 'bucket',
-            description: 'Bucket name to switch to',
-            completer: bucketCompleter,
-          },
-        ],
-      },
-      {
-        kind: 'literal',
-        value: 'create',
-        description: 'Discover browser profiles for bucket association setup',
-        next: [
-          {
-            kind: 'value',
-            name: 'bucket',
-            description: 'Bucket name (defaults to default)',
-          },
-        ],
-      },
-      {
-        kind: 'literal',
-        value: 'profile',
-        description: 'Associate or clear a browser profile for a bucket',
-        next: [
-          {
-            kind: 'value',
-            name: 'bucket',
-            description: 'Bucket name',
-            completer: bucketCompleter,
-            next: [
-              {
-                kind: 'value',
-                name: 'selector',
-                description: 'Profile number, directory name, or --clear',
-              },
-            ],
-          },
-        ],
-      },
-      {
-        kind: 'literal',
-        value: 'enable',
-        description: 'Enable OAuth for provider',
-      },
-      {
-        kind: 'literal',
-        value: 'disable',
-        description: 'Disable OAuth for provider',
-      },
-      ...buildLockUnlockSchemaEntries(bucketCompleter),
-    ],
-  },
-  {
-    kind: 'literal',
-    value: 'cancel',
-    description: 'Cancel active interactive authentication sessions',
-  },
-];
+function buildAuthCommandSchema(
+  control: AuthCommandOperations,
+  readFuzzyFiltering: () => boolean,
+): CommandArgumentSchema {
+  const { providerCompleter, bucketCompleter, logoutCompleter } =
+    createCompleters(control, readFuzzyFiltering);
+  return [
+    {
+      kind: 'value',
+      name: 'provider',
+      description: 'Select OAuth provider',
+      completer: providerCompleter,
+      next: [
+        ...buildBucketSchemaEntries(bucketCompleter, logoutCompleter),
+        ...buildProfileSchemaEntries(bucketCompleter),
+        {
+          kind: 'literal',
+          value: 'enable',
+          description: 'Enable OAuth for provider',
+        },
+        {
+          kind: 'literal',
+          value: 'disable',
+          description: 'Disable OAuth for provider',
+        },
+        ...buildLockUnlockSchemaEntries(bucketCompleter),
+      ],
+    },
+    {
+      kind: 'literal',
+      value: 'cancel',
+      description: 'Cancel active interactive authentication sessions',
+    },
+  ];
+}
 
 interface BucketStatus {
   bucket: string;
@@ -319,16 +383,16 @@ function anthropicRedirectMessage(): SlashCommandActionReturn {
 }
 
 export class AuthCommandExecutor {
-  constructor(private oauthManager: OAuthManager) {}
+  constructor(
+    private oauthManager: AuthCommandControl,
+    private clearProviderClientCache: OAuthControl['clearProviderClientCache'],
+  ) {}
 
-  async execute(
-    context: CommandContext,
-    args?: string,
-  ): Promise<SlashCommandActionReturn> {
+  async execute(args?: string): Promise<SlashCommandActionReturn> {
     // Parse args while preserving original parts for error messages
     const trimmedArgs = args?.trim() ?? '';
     if (isCancelSubcommand(trimmedArgs)) {
-      return cancelInteractiveAuthentication();
+      return cancelInteractiveAuthentication(this.oauthManager);
     }
     const parts = trimmedArgs.split(/\s+/).filter((p) => p.length > 0);
     const rawProvider = parts[0];
@@ -551,21 +615,7 @@ export class AuthCommandExecutor {
    */
   private clearProviderCache(provider: string): void {
     try {
-      const providerManager = getRuntimeApi().getCliProviderManager();
-
-      // Get the provider instance
-      const providerInstance = providerManager.getProviderByName(provider);
-      if (!providerInstance) return;
-
-      // If it's an OpenAI provider (which Qwen uses), clear its cache
-      if (
-        'clearClientCache' in providerInstance &&
-        typeof providerInstance.clearClientCache === 'function'
-      ) {
-        (
-          providerInstance as { clearClientCache: () => void }
-        ).clearClientCache();
-      }
+      this.clearProviderClientCache(provider);
     } catch (error) {
       // Failing to clear cache is not critical, just log it
       logger.debug(`Failed to clear provider cache for ${provider}:`, error);
@@ -584,46 +634,23 @@ export class AuthCommandExecutor {
       await this.oauthManager.authenticate(provider, bucket, {
         signalAuthCompletion: true,
       });
-      if (bucket) {
-        try {
-          await this.oauthManager.activateNamedLoginBucket(provider, bucket);
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : String(error);
-          return {
-            type: 'message',
-            messageType: 'error',
-            content: `Authenticated ${provider}, but failed to activate bucket ${bucket}: ${errorMessage}. Run /auth ${provider} switch ${bucket}.`,
-          };
-        }
+      try {
+        await this.oauthManager.activateNamedLoginBucket(
+          provider,
+          bucket ?? 'default',
+        );
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        return {
+          type: 'message',
+          messageType: 'error',
+          content: `Authenticated ${provider}, but failed to activate bucket ${bucket ?? 'default'}: ${errorMessage}. Run /auth ${provider} switch ${bucket ?? 'default'}.`,
+        };
       }
 
-      // Re-sync in-process auth state after a successful login. This closes a
-      // real structural gap: the NAMED-bucket branch above invalidates via
-      // `activateNamedLoginBucket`, but the DEFAULT-bucket path (no `bucket`
-      // arg) previously invalidated nothing at all. (Note that `logoutWithBucket`
-      // clears the provider cache but does NOT call
-      // `invalidateProviderRuntimeCache`, so this is not a mirror of logout.)
-      //
-      // Note (issue #2891): this is defensive hardening, NOT the mechanism
-      // behind the reported "login succeeds but the next prompt still fails".
-      // There is no negative caching to flush — a failed lookup is never cached
-      // (auth-precedence-resolver `fetchAndCacheOAuthToken` returns null without
-      // storing, and `storeRuntimeScopedToken` stores only real tokens), so on a
-      // first-ever login these calls are no-ops. They matter when a PREVIOUS
-      // real token is cached for this provider and is being replaced.
-      //
-      // The `profileId` argument is deliberately omitted so invalidation spans
-      // every profile and runtime scope for this provider. A successful login
-      // REPLACES the provider's persisted credential, so any profile still
-      // holding the superseded token in memory would otherwise keep serving it.
-      // Invalidation only drops in-memory cache entries (see
-      // `invalidateEntry` in packages/auth/src/precedence.ts) — it does not
-      // revoke anything on disk, so the worst case for an unrelated profile is
-      // one extra re-read from the token store. This matches the existing
-      // unscoped call in `token-force-refresh-helper.ts`.
+      // Drop any cached provider client so the next request uses the new credential.
       this.clearProviderCache(provider);
-      invalidateProviderRuntimeCache(provider);
 
       const bucketInfo = bucket ? ` (bucket: ${bucket})` : '';
       return {
@@ -795,13 +822,32 @@ export class AuthCommandExecutor {
         };
       }
 
-      // Set session bucket
-      this.oauthManager.setSessionBucket(provider, bucket);
+      const selection = await this.oauthManager.selectStartingSlot(
+        provider,
+        bucket,
+      );
+      if (selection.status === 'ambiguous') {
+        return {
+          type: 'message',
+          messageType: 'error',
+          content: `Bucket ${bucket} is listed by ${selection.candidates} profiles or load-balancer members that use ${provider}, so the switch could apply to more than one. Nothing was changed. Switch from a profile that uses only one of them.`,
+        };
+      }
+      if (selection.status === 'ineligible') {
+        return {
+          type: 'message',
+          messageType: 'error',
+          content: `Bucket ${bucket} is not in the bucket list of any active ${provider} profile, so it was not selected. Nothing was changed.`,
+        };
+      }
+      if (selection.status === 'unscoped') {
+        this.oauthManager.setSessionBucket(provider, bucket);
+      }
 
       return {
         type: 'message',
         messageType: 'info',
-        content: `Session bucket for ${provider} set to: ${bucket} (temporary override)`,
+        content: `Session bucket for ${provider} set to: ${bucket} (temporary override). New requests start there; failover to the other buckets still applies.`,
       };
     } catch (error) {
       const errorMessage =
@@ -831,19 +877,26 @@ export class AuthCommandExecutor {
   }
 }
 
-export const authCommand: SlashCommand = {
-  name: 'auth',
-  description: 'Manage OAuth authentication for providers',
-  kind: CommandKind.BUILT_IN,
-  autoExecute: true,
-  schema: authCommandSchema,
-  action: async (context, args) => {
-    if (isCancelSubcommand(args)) {
-      return cancelInteractiveAuthentication();
-    }
-    const oauthManager = getOAuthManager();
-
-    const executor = new AuthCommandExecutor(oauthManager);
-    return executor.execute(context, args);
-  },
-};
+export function createAuthCommand(
+  control: AuthCommandOperations,
+  readFuzzyFiltering: () => boolean,
+): SlashCommand {
+  return {
+    name: 'auth',
+    description: 'Manage OAuth authentication for providers',
+    kind: CommandKind.BUILT_IN,
+    autoExecute: true,
+    schema: buildAuthCommandSchema(control, readFuzzyFiltering),
+    action: async (_context, args) => {
+      if (isCancelSubcommand(args)) {
+        return cancelInteractiveAuthentication(control);
+      }
+      const oauthManager = requireOAuthRuntime(control);
+      const executor = new AuthCommandExecutor(
+        oauthManager,
+        control.clearProviderClientCache,
+      );
+      return executor.execute(args);
+    },
+  };
+}

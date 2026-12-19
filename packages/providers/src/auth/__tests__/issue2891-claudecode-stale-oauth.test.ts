@@ -37,10 +37,7 @@ import type {
 } from '@vybestack/llxprt-code-auth';
 
 import { OAuthManager } from '../oauth-manager.js';
-import {
-  registerStandardOAuthProviders,
-  resetRegisteredProviders,
-} from '../../composition/oauth-provider-registration.js';
+import { registerStandardOAuthProviders } from '../../composition/oauth-provider-registration.js';
 import { AnthropicProvider } from '../../anthropic/AnthropicProvider.js';
 
 // ─── File-backed ISecureStore (temp directory, never touches keychain) ──────
@@ -167,7 +164,7 @@ function buildObjectGraph(
   const oauthManager = new OAuthManager(tokenStore, settings);
 
   // Register the REAL AnthropicOAuthProvider (and Codex).
-  registerStandardOAuthProviders(oauthManager, tokenStore);
+  registerStandardOAuthProviders(oauthManager, globalThis.fetch, tokenStore);
 
   // Build the REAL AnthropicProvider with the SAME OAuthManager instance,
   // the way createAnthropicAliasProvider does.
@@ -257,7 +254,6 @@ describe('Issue #2891 — in-session stale OAuth state', () => {
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'issue2891-'));
-    resetRegisteredProviders();
   });
 
   afterEach(() => {

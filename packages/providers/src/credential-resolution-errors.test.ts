@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { BaseProvider } from './BaseProvider.js';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { CredentialResolutionError } from '@vybestack/llxprt-code-auth';
 import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import { createProviderCallOptions } from '@vybestack/llxprt-code-test-utils/core/providerCallOptions.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { AnthropicProvider } from './anthropic/AnthropicProvider.js';
-import { resetFactorySingletons } from './auth/proxy/credential-store-factory.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { NormalizedGenerateChatOptions } from './BaseProvider.js';
 import type { IProvider } from './IProvider.js';
@@ -39,7 +39,6 @@ function createSettings(providerName: string): SettingsService {
 
 function createOptions(providerName: string, settings: SettingsService) {
   const runtime = createProviderRuntimeContext({
-    settingsService: settings,
     runtimeId: RUNTIME_ID,
     metadata: { source: 'credential-resolution-errors.test.ts' },
   });
@@ -77,6 +76,8 @@ async function captureProviderFailure(
   provider: IProvider,
   settings: SettingsService,
 ): Promise<CredentialResolutionError> {
+  if (provider instanceof BaseProvider)
+    provider.setRuntimeSettingsService(settings);
   const options = createOptions(provider.name, settings);
   try {
     await provider.generateChatCompletion(options).next();
@@ -112,11 +113,9 @@ describe('Provider credential-resolution error surface', () => {
     process.env.LLXPRT_CREDENTIAL_SOCKET = UNUSED_PROXY_SOCKET;
     delete process.env.OPENAI_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
-    resetFactorySingletons();
   });
 
   afterEach(() => {
-    resetFactorySingletons();
     if (originalSocket === undefined) {
       delete process.env.LLXPRT_CREDENTIAL_SOCKET;
     } else {
@@ -183,6 +182,7 @@ describe('Provider credential-resolution error surface', () => {
     const settings = createSettings('anthropic');
     settings.setProviderSetting('anthropic', 'base-url', baseURL);
     const provider = new AnthropicProvider(undefined, baseURL);
+    provider.setRuntimeSettingsService(settings);
     const options = createOptions('anthropic', settings);
 
     const error = await captureError(provider.generateChatCompletion(options));

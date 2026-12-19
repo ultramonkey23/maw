@@ -3,6 +3,10 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
 
 import {
   vi,
@@ -16,18 +20,33 @@ import {
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { restoreCommand } from './restoreCommand.js';
-import { type CommandContext } from './types.js';
+import { bindRestoreCommand } from './restoreCommandHost.js';
+
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import type { Config, GitService } from '@vybestack/llxprt-code-core';
 import { createCompletionHandler } from './schema/index.js';
 import { assertDefined } from '../../__tests__/assertions.js';
 
 describe('restoreCommand', () => {
-  let mockContext: CommandContext;
+  let mockContext: CommandOwnerFixture;
   let mockConfig: Config;
   let mockGitService: GitService;
   let mockSetHistory: ReturnType<typeof vi.fn>;
+  function registerRestore(config: Parameters<typeof bindRestoreCommand>[0]) {
+    return bindRestoreCommand(
+      config,
+      async (history) => {
+        const agent = mockContext.services.agent;
+        if (agent === null) throw new Error('Session agent is unavailable');
+        await agent.setHistory(history);
+      },
+      mockContext.services.git,
+      () => mockContext.services.settings.merged.enableFuzzyFiltering ?? true,
+      (history) => mockContext.ui.loadHistory(history),
+      (...input) => mockContext.ui.addItem(...input),
+    );
+  }
+
   let testRootDir: string;
   let agentTempDir: string;
   let checkpointsDir: string;
@@ -48,19 +67,16 @@ describe('restoreCommand', () => {
     } as unknown as GitService;
 
     mockConfig = {
+      getMcpServers: () => undefined,
       getCheckpointingEnabled: vi.fn().mockReturnValue(true),
-      storage: {
-        getProjectTempCheckpointsDir: vi.fn().mockReturnValue(checkpointsDir),
-        getProjectTempDir: vi.fn().mockReturnValue(agentTempDir),
-      },
-      getAgentClient: vi.fn().mockReturnValue({
-        setHistory: mockSetHistory,
-      }),
+      projectCheckpointsDir: checkpointsDir,
+      projectTempDir: agentTempDir,
     } as unknown as Config;
 
     mockContext = createMockCommandContext({
       services: {
         config: mockConfig,
+        agent: { setHistory: mockSetHistory },
         git: mockGitService,
       },
     });
@@ -78,11 +94,11 @@ describe('restoreCommand', () => {
       >
     ).mockReturnValue(false);
 
-    expect(restoreCommand(mockConfig)).toBeNull();
+    expect(registerRestore(composeFixtureRuntime(mockConfig))).toBeNull();
   });
 
   it('should return the command if checkpointing is enabled', () => {
-    expect(restoreCommand(mockConfig)).toStrictEqual(
+    expect(registerRestore(composeFixtureRuntime(mockConfig))).toStrictEqual(
       expect.objectContaining({
         name: 'restore',
         description: expect.any(String),
@@ -94,14 +110,22 @@ describe('restoreCommand', () => {
 
   describe('action', () => {
     it('should return an error if temp dir is not found', async () => {
-      (
-        mockConfig.storage.getProjectTempCheckpointsDir as Mock<
-          typeof mockConfig.storage.getProjectTempCheckpointsDir
-        >
-      ).mockReturnValue('');
+      mockContext = createMockCommandContext({
+        services: {
+          config: {
+            ...composeFixtureRuntime(mockConfig),
+            projectCheckpointsDir: '',
+          },
+          agent: { setHistory: mockSetHistory },
+          git: mockGitService,
+        },
+      });
 
       expect(
-        await restoreCommand(mockConfig)?.action?.(mockContext, ''),
+        await registerRestore({
+          ...composeFixtureRuntime(mockConfig),
+          projectCheckpointsDir: '',
+        })?.action?.(mockContext, ''),
       ).toStrictEqual({
         type: 'message',
         messageType: 'error',
@@ -112,7 +136,7 @@ describe('restoreCommand', () => {
     it('should inform when no checkpoints are found if no args are passed', async () => {
       // Remove the directory to ensure the command creates it.
       await fs.rm(checkpointsDir, { recursive: true, force: true });
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(await command?.action?.(mockContext, '')).toStrictEqual({
         type: 'message',
@@ -126,7 +150,7 @@ describe('restoreCommand', () => {
     it('should list available checkpoints if no args are passed', async () => {
       await fs.writeFile(path.join(checkpointsDir, 'test1.json'), '{}');
       await fs.writeFile(path.join(checkpointsDir, 'test2.json'), '{}');
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(await command?.action?.(mockContext, '')).toStrictEqual({
         type: 'message',
@@ -137,7 +161,7 @@ describe('restoreCommand', () => {
 
     it('should return an error if the specified file is not found', async () => {
       await fs.writeFile(path.join(checkpointsDir, 'test1.json'), '{}');
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(await command?.action?.(mockContext, 'test2')).toStrictEqual({
         type: 'message',
@@ -154,7 +178,7 @@ describe('restoreCommand', () => {
       );
       // Create a directory instead of a file to cause a read error.
       await fs.mkdir(checkpointPath);
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(
         await command?.action?.(mockContext, checkpointName),
@@ -172,20 +196,20 @@ describe('restoreCommand', () => {
         history: [{ type: 'user', text: 'do a thing' }],
         clientHistory: [{ role: 'user', parts: [{ text: 'do a thing' }] }],
         commitHash: 'abcdef123',
-        toolCall: { name: 'run_shell_command', args: 'ls' },
+        toolCall: { name: 'run_shell_command', args: { command: 'ls' } },
       };
       await fs.writeFile(
         path.join(checkpointsDir, 'my-checkpoint.json'),
         JSON.stringify(toolCallData),
       );
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(
         await command?.action?.(mockContext, 'my-checkpoint'),
       ).toStrictEqual({
         type: 'tool',
         toolName: 'run_shell_command',
-        toolArgs: 'ls',
+        toolArgs: { command: 'ls' },
       });
       expect(mockContext.ui.loadHistory).toHaveBeenCalledWith(
         toolCallData.history,
@@ -205,21 +229,21 @@ describe('restoreCommand', () => {
 
     it('should restore even if only toolCall is present', async () => {
       const toolCallData = {
-        toolCall: { name: 'run_shell_command', args: 'ls' },
+        toolCall: { name: 'run_shell_command', args: { command: 'ls' } },
       };
       await fs.writeFile(
         path.join(checkpointsDir, 'my-checkpoint.json'),
         JSON.stringify(toolCallData),
       );
 
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
 
       expect(
         await command?.action?.(mockContext, 'my-checkpoint'),
       ).toStrictEqual({
         type: 'tool',
         toolName: 'run_shell_command',
-        toolArgs: 'ls',
+        toolArgs: { command: 'ls' },
       });
 
       expect(mockContext.ui.loadHistory).not.toHaveBeenCalled();
@@ -234,7 +258,7 @@ describe('restoreCommand', () => {
       path.join(checkpointsDir, `${checkpointName}.json`),
       JSON.stringify({ history: [] }), // An object that is valid JSON but missing the 'toolCall' property
     );
-    const command = restoreCommand(mockConfig);
+    const command = registerRestore(composeFixtureRuntime(mockConfig));
 
     expect(await command?.action?.(mockContext, checkpointName)).toStrictEqual({
       type: 'message',
@@ -249,10 +273,10 @@ describe('restoreCommand', () => {
       partialArg: string,
       fullLine: string = `/restore ${partialArg}`,
     ): Promise<string[]> => {
-      const command = restoreCommand(mockConfig);
+      const command = registerRestore(composeFixtureRuntime(mockConfig));
       assertDefined(command?.schema);
 
-      const handler = createCompletionHandler(command.schema);
+      const handler = createCompletionHandler(command.schema, true);
       const result = await handler(
         mockContext,
         {
@@ -267,11 +291,16 @@ describe('restoreCommand', () => {
     };
 
     it('returns an empty array if temp dir is not found', async () => {
-      (
-        mockConfig.storage.getProjectTempDir as Mock<
-          typeof mockConfig.storage.getProjectTempDir
-        >
-      ).mockReturnValueOnce('');
+      mockContext = createMockCommandContext({
+        services: {
+          config: {
+            ...composeFixtureRuntime(mockConfig),
+            projectCheckpointsDir: '',
+          },
+          agent: { setHistory: mockSetHistory },
+          git: mockGitService,
+        },
+      });
       expect(await runCompletion('')).toStrictEqual([]);
     });
 

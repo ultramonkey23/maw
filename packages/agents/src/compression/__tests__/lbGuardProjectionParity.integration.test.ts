@@ -1,3 +1,4 @@
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -27,17 +28,11 @@
  *   BEFORE the provider call, so the LB guard callback is never invoked.
  */
 
-import { describe, it, expect, beforeEach, vi } from 'bun:test';
-import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import { PerformCompressionResult } from '@vybestack/llxprt-code-core/core/turn.js';
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import type { RuntimeTokenizerFactory } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeTokenizerFactory.js';
-import {
-  createChatSessionRuntime,
-  createRuntimeConfigStub,
-} from '@vybestack/llxprt-code-test-utils/core/runtime.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import {
   LoadBalancerContextLimitError,
   LoadBalancingProvider,
@@ -50,13 +45,18 @@ import type {
   IProvider,
   ProviderToolset,
 } from '@vybestack/llxprt-code-providers/IProvider.js';
-import { computeMarginAdjustedLimit } from '../contextLimitPolicy.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { createRuntimeConfigStub } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import {
   buildMockContentGenerator,
   buildRuntimeContext,
 } from '../../core/__tests__/chatSession-density-helpers.js';
 import { ChatSession } from '../../core/chatSession.js';
+import { chatSessionPorts } from '../../core/chatSessionPorts.js';
 import { preparePromptEnvelopeAfterEnforcement } from '../../core/promptEnvelopeSendSeam.js';
+import { makeLoadBalancerInvocation } from '../../../../providers/src/__tests__/loadBalancerTestHelpers.js';
+import { computeMarginAdjustedLimit } from '../contextLimitPolicy.js';
 
 const MODEL = 'test-model';
 const HISTORY_MESSAGES = 14;
@@ -99,13 +99,9 @@ function makePending(): IContent {
  */
 const TOOLSET: ProviderToolset = [
   {
-    functionDeclarations: [
-      {
-        name: 'search',
-        description: `tool-schema-payload ${'schema-text '.repeat(300)}`,
-        parametersJsonSchema: { type: 'object', properties: {} },
-      },
-    ],
+    name: 'search',
+    description: `tool-schema-payload ${'schema-text '.repeat(300)}`,
+    parametersJsonSchema: { type: 'object', properties: {} },
   },
 ];
 
@@ -134,7 +130,6 @@ const tokenizerFactory: RuntimeTokenizerFactory = {
  * normalization works) whose tokenizer factory defers to the projection's
  * legacyEstimate.
  */
-const seamConfig = createChatSessionRuntime({}).config;
 
 interface DelegateTransport {
   payloads: IContent[][];
@@ -151,6 +146,7 @@ function createProjectingDelegate(options: {
   name: string;
   historyService: HistoryService;
   growGap?: boolean;
+  fixedEstimate?: number;
 }): { provider: IProvider; transport: DelegateTransport } {
   const transport: DelegateTransport = { payloads: [] };
   let baselineContentsTokens: number | null = null;
@@ -189,7 +185,7 @@ function createProjectingDelegate(options: {
         unsupportedMedia: [],
         transportToken: Object.freeze({}),
         finalizedProjection: request.contents,
-        legacyEstimate: () => Promise.resolve(total),
+        legacyEstimate: () => Promise.resolve(options.fixedEstimate ?? total),
       };
     },
   };
@@ -210,23 +206,57 @@ function createResolvedSubProfile(providerName: string): ResolvedSubProfile {
   };
 }
 
+const ownedReleases: Array<() => void | Promise<void>> = [];
+
 function createLoadBalancer(options: {
   contextLimit: number;
   delegate: IProvider;
+  secondDelegate?: IProvider;
+  maxOutputTokens?: number;
 }): LoadBalancingProvider {
   const settingsService = new SettingsService();
-  const providerManager = new ProviderManager({
+  const config = createRuntimeConfigStub(settingsService);
+  const settingsOwner = new SessionSettingsOwner(settingsService);
+  settingsOwner.bindTelemetry(config);
+  const providerManager = new ProviderManager(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
     settingsService,
-    config: createRuntimeConfigStub(settingsService),
-  });
+    config,
+    undefined,
+    undefined,
+    settingsOwner,
+  );
+  ownedReleases.push(
+    () => providerManager.dispose(),
+    () => settingsOwner.dispose(),
+    () => config.dispose(),
+  );
   providerManager.setTokenizerFactory(tokenizerFactory);
   providerManager.registerProvider(options.delegate);
+  if (options.secondDelegate !== undefined) {
+    providerManager.registerProvider(options.secondDelegate);
+  }
+  const firstMember = {
+    ...createResolvedSubProfile(options.delegate.name),
+    ephemeralSettings:
+      options.maxOutputTokens === undefined
+        ? {}
+        : { maxOutputTokens: options.maxOutputTokens },
+  };
   return new LoadBalancingProvider(
     {
       profileName: 'lb-parity-test',
       strategy: 'round-robin',
       contextLimit: options.contextLimit,
-      subProfiles: [createResolvedSubProfile(options.delegate.name)],
+      subProfiles: [
+        firstMember,
+        ...(options.secondDelegate === undefined
+          ? []
+          : [createResolvedSubProfile(options.secondDelegate.name)]),
+      ],
     },
     providerManager,
   );
@@ -281,26 +311,49 @@ async function consume(
 function createEnforcementSession(options: {
   historyService: HistoryService;
   contextLimit: number;
-}): { handler: ChatSession['compressionHandler'] } {
+}) {
   const runtimeContext = buildRuntimeContext(options.historyService, {
     contextLimit: options.contextLimit,
     compressionThreshold: 0.8,
   });
   const chat = new ChatSession(
-    runtimeContext,
+    chatSessionPorts(runtimeContext),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
     buildMockContentGenerator(),
     {},
     [],
   );
   const handler = chat['compressionHandler'];
-  vi.spyOn(handler, 'performCompression').mockImplementation(async () => {
-    await Promise.resolve();
-    return PerformCompressionResult.NOOP;
-  });
-  return { handler };
+  const performCompression = vi
+    .spyOn(handler, 'performCompression')
+    .mockImplementation(async () => {
+      await Promise.resolve();
+      return PerformCompressionResult.NOOP;
+    });
+  return { handler, performCompression };
 }
 
 describe('LB guard projection parity through real pre-send enforcement (issue #3507)', () => {
+  afterEach(async () => {
+    const releases = ownedReleases.splice(0);
+    const results = await Promise.allSettled(
+      releases.map(async (release) => release()),
+    );
+    const failures = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length > 0)
+      throw new AggregateError(
+        failures,
+        'Load balancer fixture cleanup failed',
+      );
+  });
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -343,7 +396,7 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
     const projection = await lb.projectPromptEnvelope({
       contents,
       tools: TOOLSET,
-      config: seamConfig,
+      invocation: makeLoadBalancerInvocation(),
     });
     expect(projection).toBeDefined();
     const envelopeTokens = await projection!.legacyEstimate();
@@ -351,7 +404,11 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
     expect(envelopeTokens).toBeGreaterThan(contextLimit);
 
     const chunks = await consume(
-      lb.generateChatCompletion({ contents, tools: TOOLSET }),
+      lb.generateChatCompletion({
+        contents,
+        tools: TOOLSET,
+        invocation: makeLoadBalancerInvocation(),
+      }),
     );
 
     // The guard handed its real estimate and limit to the real callback.
@@ -411,6 +468,7 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
       for await (const chunk of lb.generateChatCompletion({
         contents,
         tools: TOOLSET,
+        invocation: makeLoadBalancerInvocation(),
       })) {
         chunks.push(chunk);
       }
@@ -467,6 +525,7 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
     });
 
     const { contents: reduced } = await preparePromptEnvelopeAfterEnforcement({
+      tokenizerFactory,
       provider: lb as unknown as Parameters<
         typeof preparePromptEnvelopeAfterEnforcement
       >[0]['provider'],
@@ -474,7 +533,7 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
       buildOptions: (candidate) => ({
         contents: candidate,
         tools: TOOLSET,
-        config: seamConfig,
+        invocation: makeLoadBalancerInvocation(),
       }),
       enforce: (candidate, estimate) =>
         handler.enforceProviderContents(
@@ -494,7 +553,11 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
     expect(reducedTokens).toBeLessThan(contentsOnlyTokens);
 
     const chunks = await consume(
-      lb.generateChatCompletion({ contents: reduced, tools: TOOLSET }),
+      lb.generateChatCompletion({
+        contents: reduced,
+        tools: TOOLSET,
+        invocation: makeLoadBalancerInvocation(),
+      }),
     );
 
     // The ordinary pre-send ladder already brought the envelope under the
@@ -508,5 +571,74 @@ describe('LB guard projection parity through real pre-send enforcement (issue #3
       MODEL,
     );
     expect(sentTokens).toBe(reducedTokens);
+  });
+
+  it('applies the admitted member output cap to real preflight compression decisions', async () => {
+    const runPreflight = async (estimatedTokens: number) => {
+      const historyService = new HistoryService();
+      seedHistory(historyService);
+      await historyService.waitForTokenUpdates();
+      const delegate = createProjectingDelegate({
+        name: `budget-delegate-${String(estimatedTokens)}`,
+        historyService,
+        fixedEstimate: estimatedTokens,
+      });
+      const backup = createProjectingDelegate({
+        name: `backup-delegate-${String(estimatedTokens)}`,
+        historyService,
+      });
+      const lb = createLoadBalancer({
+        contextLimit: 131_072,
+        delegate: delegate.provider,
+        secondDelegate: backup.provider,
+        maxOutputTokens: 32_768,
+      });
+      const { handler, performCompression } = createEnforcementSession({
+        historyService,
+        contextLimit: 131_072,
+      });
+      const pending = makePending();
+      const options = {
+        contents: [pending],
+        invocation: makeLoadBalancerInvocation(),
+      };
+      const historyTokensBefore = historyService.getTotalTokens();
+      const prepared = await preparePromptEnvelopeAfterEnforcement({
+        tokenizerFactory,
+        provider: lb as unknown as Parameters<
+          typeof preparePromptEnvelopeAfterEnforcement
+        >[0]['provider'],
+        contents: options.contents,
+        buildOptions: (contents) => ({ ...options, contents }),
+        enforce: (contents, finalizedEstimate) =>
+          handler.enforceProviderContents(
+            { contents, pendingContents: [pending] },
+            `prompt-budget-${String(estimatedTokens)}`,
+            lb,
+            finalizedEstimate,
+          ),
+        fallbackEstimate: (contents) =>
+          historyService.estimateTokensForContents(contents, MODEL),
+      });
+      const projected = prepared.prepared.estimate?.estimatedPromptTokens;
+      await consume(lb.generateChatCompletion(prepared.prepared.options));
+      const historyTokensAfter = historyService.getTotalTokens();
+      await prepared.preparer.releaseUnused();
+      return {
+        historyTokensBefore,
+        historyTokensAfter,
+        projected,
+        maxOutputTokens: prepared.prepared.estimate?.maxOutputTokens,
+        compressionCalls: performCompression.mock.calls.length,
+      };
+    };
+
+    const underThreshold = await runPreflight(65_000);
+    expect(underThreshold.maxOutputTokens).toBe(32_768);
+    expect(underThreshold.projected).toBe(65_000);
+    expect(underThreshold.compressionCalls).toBe(0);
+
+    const overThreshold = await runPreflight(84_000);
+    expect(overThreshold.compressionCalls).toBeGreaterThan(0);
   });
 });

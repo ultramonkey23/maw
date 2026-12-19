@@ -132,17 +132,20 @@ void vi.mock('@anthropic-ai/sdk', () => ({
 
 describe('AnthropicProvider', () => {
   let settingsService: AnthropicTestSetup['settingsService'];
+  let config: AnthropicTestSetup['config'];
   let runtimeContext: AnthropicTestSetup['runtimeContext'];
 
   beforeEach(() => {
     vi.clearAllMocks();
     const setup = setupAnthropicProvider();
     settingsService = setup.settingsService;
+    config = setup.config;
     runtimeContext = setup.runtimeContext;
   });
 
   describe('OAuth Compatibility', () => {
     it('should prefix tool names with llxprt_ for OAuth requests', async () => {
+      settingsService.set('auth-key', 'sk-ant-oat-test-token');
       // Create provider with OAuth token
       const oauthProvider = new AnthropicProvider(
         'sk-ant-oat-test-token',
@@ -179,13 +182,9 @@ describe('AnthropicProvider', () => {
 
       const tools = [
         {
-          functionDeclarations: [
-            {
-              name: 'read_file',
-              description: 'Read a file',
-              parametersJsonSchema: { type: 'object', properties: {} },
-            },
-          ],
+          name: 'read_file',
+          description: 'Read a file',
+          parametersJsonSchema: { type: 'object', properties: {} },
         },
       ];
 
@@ -194,7 +193,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
         tools,
       });
 
@@ -228,13 +227,9 @@ describe('AnthropicProvider', () => {
 
       const tools = [
         {
-          functionDeclarations: [
-            {
-              name: 'read_file',
-              description: 'Read a file',
-              parametersJsonSchema: { type: 'object', properties: {} },
-            },
-          ],
+          name: 'read_file',
+          description: 'Read a file',
+          parametersJsonSchema: { type: 'object', properties: {} },
         },
       ];
 
@@ -256,7 +251,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
         tools,
       });
 
@@ -275,6 +270,7 @@ describe('AnthropicProvider', () => {
     });
 
     it('should unprefix tool names in streaming responses for OAuth', async () => {
+      settingsService.set('auth-key', 'sk-ant-oat-test-token');
       // Create provider with OAuth token
       const oauthProvider = new AnthropicProvider(
         'sk-ant-oat-test-token',
@@ -332,7 +328,8 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
+        resolved: { streaming: true },
       });
 
       const generator = oauthProvider.generateChatCompletion(callOptions);
@@ -356,6 +353,7 @@ describe('AnthropicProvider', () => {
     });
 
     it('should unprefix tool names in non-streaming responses for OAuth', async () => {
+      settingsService.set('auth-key', 'sk-ant-oat-test-token');
       // Create provider with OAuth token
       const oauthProvider = new AnthropicProvider(
         'sk-ant-oat-test-token',
@@ -403,7 +401,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
       });
 
       const generator = oauthProvider.generateChatCompletion(callOptions);
@@ -423,6 +421,7 @@ describe('AnthropicProvider', () => {
     });
 
     it('should include User-Agent header for OAuth requests', async () => {
+      settingsService.set('auth-key', 'sk-ant-oat-test-token');
       // Create provider with OAuth token
       const oauthProvider = new AnthropicProvider(
         'sk-ant-oat-test-token',
@@ -462,7 +461,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
       });
 
       const generator = oauthProvider.generateChatCompletion(callOptions);
@@ -474,12 +473,32 @@ describe('AnthropicProvider', () => {
       const options = call[1];
       expect(options).toBeDefined();
       expect(options?.headers).toBeDefined();
-      expect(options?.headers?.['User-Agent']).toBe(
-        'claude-cli/2.1.257 (external, cli)',
+      const userAgent = options?.headers?.['User-Agent'];
+      expect(userAgent).toBe('claude-cli/2.1.293 (external, cli)');
+      const match = userAgent?.match(
+        /^claude-cli\/(\d+)\.(\d+)\.(\d+) \(external, cli\)$/,
       );
+      expect(match).not.toBeNull();
+      const version = [
+        Number(match?.[1]),
+        Number(match?.[2]),
+        Number(match?.[3]),
+      ];
+      const minimum = [2, 1, 280];
+      const compareVersions = (left: number[], right: number[]): number => {
+        for (const [index, component] of left.entries()) {
+          const difference = component - (right[index] ?? 0);
+          if (difference !== 0) {
+            return difference;
+          }
+        }
+        return 0;
+      };
+      expect(compareVersions(version, minimum)).toBeGreaterThanOrEqual(0);
     });
 
     it('should include both oauth-2025-04-20 AND interleaved-thinking-2025-05-14 in anthropic-beta headers for OAuth', async () => {
+      settingsService.set('auth-key', 'sk-ant-oat-test-token');
       // Create provider with OAuth token
       const oauthProvider = new AnthropicProvider(
         'sk-ant-oat-test-token',
@@ -519,7 +538,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
       });
 
       const generator = oauthProvider.generateChatCompletion(callOptions);
@@ -570,7 +589,7 @@ describe('AnthropicProvider', () => {
         contents: messages,
         settings: settingsService,
         runtime: runtimeContext,
-        config: runtimeContext.config!,
+        config,
       });
 
       const generator =

@@ -5,7 +5,6 @@
  */
 
 import type { ThinkingBlock } from '@vybestack/llxprt-code-core';
-import type { StreamRuntime } from '../../cliUiRuntime.js';
 
 /**
  * Resets or carries-over per-turn state depending on whether this is a new
@@ -13,32 +12,23 @@ import type { StreamRuntime } from '../../cliUiRuntime.js';
  */
 export async function prepareTurnForQuery(
   isContinuation: boolean,
-  runtime: StreamRuntime,
+  resetBuckets: () => void,
   startNewPrompt: () => void,
   setThought: (t: null) => void,
   thinkingBlocksRef: React.MutableRefObject<ThinkingBlock[]>,
+  resetBucketSession: () => void,
+  ensureBucketsAuthenticated: () => Promise<void>,
 ): Promise<void> {
-  const getBucketFailoverHandler = () =>
-    runtime.bucketFailover.getBucketFailoverHandler();
-
   if (!isContinuation) {
     startNewPrompt();
     setThought(null);
     thinkingBlocksRef.current = [];
-    const handler = getBucketFailoverHandler();
-    handler?.reset?.();
-
-    // Invalidate auth cache at turn boundaries for new turns
-    // This ensures tokens updated by other processes are picked up
-    if (handler?.invalidateAuthCache) {
-      const runtimeId = runtime.session.getSessionId();
-      handler.invalidateAuthCache(runtimeId);
-    }
+    resetBuckets();
   } else {
-    getBucketFailoverHandler()?.resetSession?.();
+    resetBucketSession();
   }
   try {
-    await getBucketFailoverHandler()?.ensureBucketsAuthenticated?.();
+    await ensureBucketsAuthenticated();
   } catch {
     // Swallow — partial auth is acceptable.
   }

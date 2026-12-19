@@ -3,6 +3,10 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
 
 import { automock } from '@vybestack/llxprt-code-test-utils';
 import { renderWithProviders } from '../../__tests__/render.js';
@@ -14,7 +18,7 @@ import type { TextBuffer } from './shared/text-buffer.js';
 import type { Config } from '@vybestack/llxprt-code-core';
 import { ApprovalMode } from '@vybestack/llxprt-code-core';
 import * as path from 'node:path';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import type { SlashCommand } from '../commands/types.js';
 import { CommandKind } from '../commands/types.js';
 import { describe, it, expect, beforeEach, vi, type Mock } from 'bun:test';
 import type { UseShellHistoryReturn } from '../hooks/useShellHistory.js';
@@ -116,7 +120,7 @@ describe('InputPrompt', () => {
   let mockInputHistory: UseInputHistoryReturn;
   let mockReverseSearchCompletion: UseReverseSearchCompletionReturn;
   let mockBuffer: TextBuffer;
-  let mockCommandContext: CommandContext;
+  let mockCommandContext: CommandOwnerFixture;
 
   const mockedUseShellHistory = useShellHistory as Mock<typeof useShellHistory>;
   const mockedUseCommandCompletion = useCommandCompletion as Mock<
@@ -193,6 +197,7 @@ describe('InputPrompt', () => {
     mockedUseShellHistory.mockReturnValue(mockShellHistory);
 
     mockCommandCompletion = {
+      activeHint: '',
       suggestions: [],
       activeSuggestionIndex: -1,
       isLoadingSuggestions: false,
@@ -242,20 +247,20 @@ describe('InputPrompt', () => {
     );
 
     props = {
+      enableFuzzyFiltering: true,
       buffer: mockBuffer,
       onSubmit: vi.fn(),
       userMessages: [],
       onClearScreen: vi.fn(),
-      config: {
+      config: composeFixtureRuntime({
+        getMcpServers: () => undefined,
         getProjectRoot: () => path.join('test', 'project'),
         getTargetDir: () => path.join('test', 'project', 'src'),
         getVimMode: () => false,
-        getWorkspaceContext: () => ({
-          getDirectories: () => ['/test/project/src'],
-        }),
-      } as unknown as Config,
+      } as unknown as Config),
       slashCommands: mockSlashCommands,
       commandContext: mockCommandContext,
+      generatePromptContent: null,
       shellModeActive: false,
       setShellModeActive: vi.fn(),
       approvalMode: ApprovalMode.DEFAULT,
@@ -404,34 +409,51 @@ describe('InputPrompt', () => {
     // User-visible behavior tests
     it.todo(
       'should show path suggestions when typing a tilde path in shell mode',
+      () => {},
     );
-    it.todo('should accept path suggestion on Tab in shell mode');
+    it.todo('should accept path suggestion on Tab in shell mode', () => {});
     it.todo(
       'should navigate path suggestions with Up/Down when suggestions are visible',
+      () => {},
     );
     it.todo(
       'should navigate shell history with Up/Down when NO suggestions are visible',
+      () => {},
     );
-    it.todo('should clear path suggestions when exiting shell mode via Escape');
-    it.todo('should not show path suggestions when reverse search is active');
-    it.todo('should not interfere with @ completion in normal mode');
+    it.todo(
+      'should clear path suggestions when exiting shell mode via Escape',
+      () => {},
+    );
+    it.todo(
+      'should not show path suggestions when reverse search is active',
+      () => {},
+    );
+    it.todo('should not interfere with @ completion in normal mode', () => {});
     it.todo(
       'should not show path suggestions for non-path tokens in shell mode',
+      () => {},
     );
 
     // Key precedence matrix tests
     it.todo(
       'Tab in shell mode with path suggestions: accepts suggestion (not submit)',
+      () => {},
     );
     it.todo(
       'Enter in shell mode with path suggestions: submits command (not accept suggestion)',
+      () => {},
     );
     it.todo(
       'Up/Down in shell mode with path suggestions: navigates suggestions (not history)',
+      () => {},
     );
     it.todo(
       'Up/Down in shell mode without suggestions: navigates shell history',
+      () => {},
     );
-    it.todo('Escape in shell mode with path suggestions: exits shell mode');
+    it.todo(
+      'Escape in shell mode with path suggestions: exits shell mode',
+      () => {},
+    );
   });
 });

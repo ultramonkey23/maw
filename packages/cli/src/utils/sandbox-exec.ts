@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -16,7 +16,10 @@ import {
 } from '@vybestack/llxprt-code-core';
 import { debugLogger } from '@vybestack/llxprt-code-telemetry';
 import type { PortForwardingResult, SshAgentResult } from './sandbox-ssh.js';
-import type { ContainerSandboxPrepared } from './sandbox-containers.js';
+import type {
+  ContainerSandboxPrepared,
+  ProxyContainerWatch,
+} from './sandbox-containers.js';
 import { SandboxLaunchLifecycle } from './sandbox-lifecycle.js';
 import {
   buildContainerRunArgs,
@@ -34,7 +37,6 @@ import {
   validateContainerSandboxEnv,
   LOCAL_DEV_SANDBOX_IMAGE_NAME,
 } from './sandbox-containers.js';
-import { stopProxy } from '@vybestack/llxprt-code-providers/auth.js';
 import { entrypoint } from './sandbox-entrypoint.js';
 import { canonicalizeExistingPath } from './sandbox-path-canonicalization.js';
 import {
@@ -56,6 +58,7 @@ import {
 } from './sandbox-ssh.js';
 import { setupPortForwardingPodmanMacOS } from './sandbox-podman.js';
 import { normalizeExitCode } from './sandbox-seatbelt.js';
+import { forwardSignalsToSandboxProcess } from './sandbox-signal-forwarding.js';
 import {
   getContainerPath,
   isSandboxDebugModeEnabled,
@@ -242,18 +245,16 @@ async function prepareContainerEntrypoint({
 async function planWorkspacesAndDependencies(
   config: SandboxConfig,
   cliConfig: Config | undefined,
+  directories: (() => readonly string[]) | undefined,
 ): Promise<{
   readonly workspacePlan: ContainerWorkspacePlan;
   readonly dependencyMountPlan: DependencyMountPlan;
 }> {
   const workdir = path.resolve(process.cwd());
+  if (cliConfig !== undefined && directories === undefined)
+    throw new Error('Sandbox requires explicit workspace directory operations');
   const acceptedWorkspaceRoots =
-    cliConfig === undefined
-      ? [workdir]
-      : [
-          ...cliConfig.getWorkspaceContext().getDirectories(),
-          ...cliConfig.getConfiguredIncludeDirectories(),
-        ];
+    directories === undefined ? [workdir] : [...directories()];
   const workspacePlan = planContainerWorkspaces(
     workdir,
     acceptedWorkspaceRoots,
@@ -293,10 +294,11 @@ async function prepareContainerSandbox(
   cliConfig: Config | undefined,
   cliArgs: string[],
   lifecycle: SandboxLaunchLifecycle,
+  directories: (() => readonly string[]) | undefined,
 ): Promise<ContainerSandboxPrepared> {
   validateContainerSandboxEnv();
   const { workspacePlan, dependencyMountPlan } =
-    await planWorkspacesAndDependencies(config, cliConfig);
+    await planWorkspacesAndDependencies(config, cliConfig, directories);
   const checkpoint = planCheckpointPersistence(
     config,
     workspacePlan.primaryRoot,
@@ -409,15 +411,38 @@ async function startCredentialProxyGuarded(
     'credential proxy bridge',
     cpResult.credentialProxyBridgeCleanup,
   );
-  lifecycle.own('credential-proxy', 'credential proxy server', () => {
-    void stopProxy().catch((err) => {
-      debugLogger.error(
-        'Credential proxy stop() failed after failed launch:',
-        err,
-      );
+  return cpResult;
+}
+
+/**
+ * Waits for the sandbox child to close and returns its exit status. A sidecar
+ * failure is raised from here, after the child has closed and the volumes are
+ * released, so the cleanup that follows a normal exit also follows this one.
+ */
+export async function awaitSandboxExit(
+  sandboxProcess: ChildProcess,
+  proxyContainerWatch: ProxyContainerWatch,
+  releaseVolumes: () => void,
+): Promise<number> {
+  const exitCode = await new Promise<number>((resolve) => {
+    sandboxProcess.on('close', (code, signal) => {
+      const ec = normalizeExitCode(code, signal);
+      if (ec !== 0) {
+        debugLogger.log(
+          `Sandbox process exited with code: ${code}, signal: ${signal}`,
+        );
+      }
+      resolve(ec);
     });
   });
-  return cpResult;
+
+  // Release volumes after every close listener and its queued I/O have
+  // completed. Docker Desktop can expose a nested destination until teardown
+  // finishes; an early release can leave an engine-created mountpoint behind.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  releaseVolumes();
+  proxyContainerWatch.throwIfFailed();
+  return exitCode;
 }
 
 /** Spawns container and proxy, wires cleanup, and waits for exit. */
@@ -467,11 +492,15 @@ async function executeContainerSandbox(
 
   const { stdinWasPaused, stdinHadRawMode } = handleStdinForSandbox();
   const sandboxProcess = spawn(config.command, args, { stdio: 'inherit' });
+  forwardSignalsToSandboxProcess(sandboxProcess);
   lifecycle.own('main-container', `main container ${containerName}`, () => {
     sandboxProcess.kill('SIGTERM');
   });
   dependencyVolumeLifecycle.recordMainContainerName(containerName);
-  wireProxyContainerCloseHandler(proxyContainerProcess, sandboxProcess);
+  const proxyContainerWatch = wireProxyContainerCloseHandler(
+    proxyContainerProcess,
+    sandboxProcess,
+  );
   restoreStdinAfterSandbox(
     sandboxProcess,
     stdinWasPaused,
@@ -493,23 +522,11 @@ async function executeContainerSandbox(
   // from here the normal session lifecycle performs every release.
   lifecycle.transferToProcessHandlers();
 
-  const exitCode = await new Promise<number>((resolve) => {
-    sandboxProcess.on('close', (code, signal) => {
-      const ec = normalizeExitCode(code, signal);
-      if (ec !== 0) {
-        debugLogger.log(
-          `Sandbox process exited with code: ${code}, signal: ${signal}`,
-        );
-      }
-      resolve(ec);
-    });
-  });
-
-  // Release volumes after every close listener and its queued I/O have
-  // completed. Docker Desktop can expose a nested destination until teardown
-  // finishes; an early release can leave an engine-created mountpoint behind.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  dependencyVolumeLifecycle.release();
+  const exitCode = await awaitSandboxExit(
+    sandboxProcess,
+    proxyContainerWatch,
+    () => dependencyVolumeLifecycle.release(),
+  );
 
   return { exitCode, portForwardingResult, credentialProxyBridgeCleanup };
 }
@@ -520,6 +537,7 @@ export async function runContainerSandbox(
   nodeArgs: string[],
   cliConfig?: Config,
   cliArgs: string[] = [],
+  directories?: () => readonly string[],
 ): Promise<{
   exitCode: number;
   portForwardingResult: PortForwardingResult | undefined;
@@ -537,6 +555,7 @@ export async function runContainerSandbox(
       cliConfig,
       cliArgs,
       lifecycle,
+      directories,
     );
     return await executeContainerSandbox(
       config,
@@ -603,14 +622,18 @@ function buildSandboxImage(
     image,
   );
   try {
-    execFileSync('bun', buildArgsArray, {
-      cwd: gcRoot,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        LLXPRT_SANDBOX: config.command,
+    execFileSync(
+      process.versions.bun ? process.execPath : 'bun',
+      buildArgsArray,
+      {
+        cwd: gcRoot,
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          LLXPRT_SANDBOX: config.command,
+        },
       },
-    });
+    );
   } catch (error) {
     if (
       isNodeError(error) &&

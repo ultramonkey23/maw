@@ -1,22 +1,22 @@
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import { afterEach as closeInvocationRoots } from 'bun:test';
+const retainedInvocationOwners: SessionSettingsOwner[] = [];
+
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { ChatSession } from './chatSession.js';
+import { SessionRecordingService } from '@vybestack/llxprt-code-core/recording/SessionRecordingService.js';
 import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
-import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
 import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
 import type {
   IContent,
@@ -28,8 +28,17 @@ import type {
   GenerateChatOptions,
   IProvider,
 } from '@vybestack/llxprt-code-providers/IProvider.js';
-import { SessionRecordingService } from '@vybestack/llxprt-code-core/recording/SessionRecordingService.js';
-import { resetCliRuntimeRegistryForTesting } from '@vybestack/llxprt-code-providers/runtime/runtimeRegistry.js';
+import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ChatSession } from './chatSession.js';
+import { chatSessionPorts } from './chatSessionPorts.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const INPUT_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=';
@@ -56,6 +65,25 @@ class ReleaseReportingStore extends LocalMediaStore {
   override async release(contentId: string, ownerId: string): Promise<void> {
     await super.release(contentId, ownerId);
     throw new Error('induced media cleanup failure');
+  }
+}
+
+/** Tells the scenario when a reservation for provider output media is held. */
+class OutputReservationReportingStore extends LocalMediaStore {
+  constructor(
+    options: ConstructorParameters<typeof LocalMediaStore>[0],
+    private readonly onOutputReserved: () => void,
+  ) {
+    super(options);
+  }
+
+  override async reserveAndReadVerified(
+    reference: MediaReferenceBlock,
+    ownerId: string,
+  ): Promise<Uint8Array> {
+    const bytes = await super.reserveAndReadVerified(reference, ownerId);
+    if (reference.mimeType === 'image/jpeg') this.onOutputReserved();
+    return bytes;
   }
 }
 
@@ -171,6 +199,8 @@ async function createFixture(
   options: {
     readonly purgeFailure?: boolean;
     readonly releaseFailure?: boolean;
+    /** Runs as soon as the provider's output media has been reserved. */
+    readonly onOutputReserved?: () => void;
   } = {},
 ): Promise<TurnMediaFixture> {
   let markProviderStarted = (): void => undefined;
@@ -235,28 +265,39 @@ async function createFixture(
       throw new Error('semantic purge persistence failed');
     };
   }
-  const setup = createChatSessionRuntime({
-    provider,
-    ...(recording === undefined
-      ? {}
-      : {
-          configOverrides: {
-            getSessionRecordingService: () => recording,
-          },
-        }),
-  });
+  const setup = createChatSessionRuntime({ provider });
   if (recording !== undefined) {
     setup.settingsService.set('media.semantic-purge', 'remove');
   }
   const rootDirectory = join(directory, `media-${behavior}`);
   const Store =
     options.releaseFailure === true ? ReleaseReportingStore : LocalMediaStore;
-  const store = new Store({
-    rootDirectory,
-    quotaBytes: 1024 * 1024,
-  });
+  const storeOptions = { rootDirectory, quotaBytes: 1024 * 1024 };
+  const store =
+    options.onOutputReserved === undefined
+      ? new Store(storeOptions)
+      : new OutputReservationReportingStore(
+          storeOptions,
+          options.onOutputReserved,
+        );
   const history = new HistoryService();
+  const invocationOwner = new SessionSettingsOwner(setup.settingsService);
+  retainedInvocationOwners.push(invocationOwner);
   const runtime = createAgentRuntimeContext({
+    prepareProviderInvocation: (name, parameters, signal) =>
+      invocationOwner.prepareProviderInvocation(
+        createAgentRuntimeState({
+          runtimeId: `turn-media-${behavior}`,
+          provider: provider.name,
+          model: 'turn-media-model',
+          sessionId: `turn-media-${behavior}`,
+        }).runtimeId,
+        name,
+        parameters,
+        signal,
+        undefined,
+        requestFetch,
+      ),
     state: createAgentRuntimeState({
       runtimeId: `turn-media-${behavior}`,
       provider: provider.name,
@@ -271,12 +312,18 @@ async function createFixture(
       telemetry: { enabled: false, target: null },
       'media.semantic-purge': recording === undefined ? 'off' : 'remove',
     },
-    provider: createProviderAdapterFromManager(
-      setup.config.getProviderManager(),
+    provider: createProviderAdapterFromManager(setup.providerManager),
+    telemetry: createTelemetryAdapter(
+      setup.config,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'isolated-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
     ),
-    telemetry: createTelemetryAdapterFromConfig(setup.config),
     tools: createToolRegistryViewFromRegistry(),
-    providerRuntime: { ...setup.runtime, config: setup.config },
+    providerRuntime: { ...setup.runtime },
     mediaStore: store,
     mediaAdmission: new MediaAdmissionService(store),
   });
@@ -287,7 +334,19 @@ async function createFixture(
     embedContent: vi.fn(),
   };
   return {
-    chat: new ChatSession(runtime, contentGenerator, {}, []),
+    chat: new ChatSession(
+      chatSessionPorts(runtime),
+      setup.config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      contentGenerator,
+      {},
+      [],
+    ),
     store,
     rootDirectory,
     providerStarted,
@@ -313,6 +372,11 @@ async function assertReleasedToBaseline(
 }
 
 describe('turn media admission terminal lifecycle', () => {
+  closeInvocationRoots(async () => {
+    for (const owner of retainedInvocationOwners.splice(0))
+      await owner.dispose();
+  });
+
   let directory = '';
 
   beforeEach(async () => {
@@ -320,7 +384,6 @@ describe('turn media admission terminal lifecycle', () => {
   });
 
   afterEach(async () => {
-    resetCliRuntimeRegistryForTesting();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -524,10 +587,53 @@ describe('turn media admission terminal lifecycle', () => {
     });
   });
 
+  it('releases output media admitted while the attempt was being abandoned', async () => {
+    const attempt = new AbortController();
+    const fixture = await createFixture(directory, 'success', {
+      onOutputReserved: () => attempt.abort(),
+    });
+    const baselineOwners = await reservationOwnerCount(fixture.rootDirectory);
+
+    const stream = await fixture.chat.sendMessageStream(
+      {
+        message: [inlineMediaContent(INPUT_PNG, 'image/png')],
+        config: { abortSignal: attempt.signal },
+      },
+      'abandoned-during-output-admission',
+    );
+    const ended = await (async (): Promise<unknown> => {
+      try {
+        for await (const _event of stream) {
+          // Drain until the abandoned attempt ends.
+        }
+        return undefined;
+      } catch (error: unknown) {
+        return error;
+      }
+    })();
+
+    const owners = await reservationOwnerCount(fixture.rootDirectory);
+    const reclamation = await fixture.store.reclaimUnreferenced(
+      new Set(),
+      Date.now(),
+    );
+    expect({
+      endedWithAbort: ended instanceof Error && ended.name === 'AbortError',
+      owners,
+      reclaimed: reclamation.objectsRemoved,
+    }).toStrictEqual({
+      endedWithAbort: true,
+      owners: baselineOwners,
+      reclaimed: 2,
+    });
+  });
+
   it('releases admitted user media when semantic-purge persistence rejects', async () => {
     const fixture = await createFixture(directory, 'success', {
       purgeFailure: true,
     });
+    const recording = fixture.recording;
+    if (recording === undefined) throw new Error('Missing recording');
     await fixture.chat.setHistory([
       inlineMediaContent(OUTPUT_JPEG, 'image/jpeg'),
     ]);
@@ -542,11 +648,18 @@ describe('turn media admission terminal lifecycle', () => {
       fixture.chat.sendMessage(
         { message: [inlineMediaContent(INPUT_PNG, 'image/png')] },
         'purge-failure',
+        {
+          transcriptPath: () => recording.getFilePath() ?? undefined,
+          persistSemanticMediaPurge: async (history, frontier) => {
+            recording.recordSemanticMediaPurge(history, frontier);
+            await recording.flush();
+          },
+        },
       ),
     ).rejects.toThrow('semantic purge persistence failed');
 
     await assertReleasedToBaseline(fixture, baselineOwners, retainedIds);
-    await fixture.recording?.dispose();
+    await recording.dispose();
   });
 
   it('releases admitted user and output media when history commit rejects', async () => {

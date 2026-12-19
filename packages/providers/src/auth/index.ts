@@ -19,6 +19,7 @@ export type {
 } from './types.js';
 export type {
   OAuthManagerRuntimeMessageBusDeps,
+  SessionAuthPolicy,
   OAuthProvider,
   AuthCompletionOptions,
   AuthenticatorInterface,
@@ -50,6 +51,7 @@ export { CodexOAuthProvider } from './codex-oauth-provider.js';
 export {
   getAnthropicUsageInfo,
   getAllAnthropicUsageInfo,
+  getAllAntigravityUsageInfo,
   getAllCodexUsageInfo,
   getAllCodexRateLimitResetCredits,
   getHigherPriorityAuth,
@@ -57,25 +59,14 @@ export {
 
 // ─── Proxy Credential Store Factory ──────────────────────────────────────────
 export {
-  createTokenStore,
+  CredentialAuthority,
+  HostCredentialOwner,
   createProviderKeyStorage,
   createGitHubBrokerSocketClient,
-  resetFactorySingletons,
 } from './proxy/credential-store-factory.js';
 
 // ─── Clipboard Service ───────────────────────────────────────────────────────
 export { ClipboardService } from './ClipboardService.js';
-
-// ─── Runtime Accessor Bridge ─────────────────────────────────────────────────
-/**
- * @plan PLAN-20260827-ISSUE2562.P03
- * @requirement REQ-2562-4
- */
-export {
-  oauthRuntimeBridge,
-  DEFAULT_INTERACTIVE_AUTH_TIMEOUT_MS,
-} from './runtime-accessor-bridge.js';
-export type { OAuthRuntimeAccessors } from './runtime-accessor-bridge.js';
 
 // ─── Interactive Authentication Coordinator ──────────────────────────────────
 /**
@@ -83,12 +74,12 @@ export type { OAuthRuntimeAccessors } from './runtime-accessor-bridge.js';
  * @requirement REQ-2562-4
  */
 export {
+  DEFAULT_INTERACTIVE_AUTH_TIMEOUT_MS,
   InteractiveAuthCoordinator,
   InteractiveAuthError,
   InteractiveAuthUnavailableError,
   InteractiveAuthHostUnavailableError,
   InteractiveAuthCancelledError,
-  interactiveAuthCoordinator,
 } from './interactive-auth-coordinator.js';
 export type {
   InteractiveAuthChallenge,
@@ -98,12 +89,7 @@ export type {
 } from './interactive-auth-coordinator.js';
 
 // ─── Sandbox Proxy Lifecycle ─────────────────────────────────────────────────
-export {
-  createAndStartProxy,
-  stopProxy,
-  getProxySocketPath,
-  getProxyCapabilityToken,
-} from './proxy/sandbox-proxy-lifecycle.js';
+export { createAndStartProxy } from './proxy/sandbox-proxy-lifecycle.js';
 export type {
   SandboxProxyConfig,
   SandboxProxyHandle,
@@ -149,6 +135,3 @@ export type {
   BrowserProfileAssociation,
   AssociationStoreFs,
 } from './browser-profile-association-store.js';
-
-// ─── Browser Profile Association Store Singleton (runtime layer) ─────────────
-export { getBrowserProfileAssociationStore } from '../runtime/browser-profile-association-store-instance.js';

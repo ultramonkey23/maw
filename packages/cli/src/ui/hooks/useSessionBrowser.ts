@@ -15,11 +15,12 @@
 
 import type {
   ContinueTarget,
-  LocalMediaStore,
-  SessionRecordingService,
   SessionSummary,
 } from '@vybestack/llxprt-code-core';
-import type { PerformResumeResult } from '../../services/performResume.js';
+import type {
+  BrowserCatalogReader,
+  BrowserTargetDeleter,
+} from './browserCatalogHost.js';
 import type { Key } from './useKeypress.js';
 import { useSessionBrowserController } from './useSessionBrowserHelpers.js';
 
@@ -57,11 +58,14 @@ export interface UseSessionBrowserProps {
   /** ID of the currently active session (to exclude from list) */
   currentSessionId: string;
   /** Callback to handle unified target selection/resume */
-  onSelect: (target: ContinueTarget) => Promise<PerformResumeResult>;
-  /** Active recording, used to tombstone checkpoints in the current session. */
-  activeRecording?: SessionRecordingService | null;
-  /** Project store used to validate references during discovery. */
-  mediaStore?: LocalMediaStore;
+  onSelect: (
+    target: ContinueTarget,
+  ) => Promise<
+    | { ok: true; history?: unknown; metadata?: unknown; warnings?: unknown }
+    | { ok: false; error: string }
+  >;
+  readCatalog: BrowserCatalogReader;
+  deleteTarget: BrowserTargetDeleter;
   /** Callback to close the browser */
   onClose: () => void;
   /** Whether there's an active conversation that would be abandoned */

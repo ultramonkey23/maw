@@ -29,13 +29,14 @@ import {
   parseErrorResponse,
   type ParseResponsesStreamOptions,
 } from '../openai/parseResponsesStream.js';
-import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
+import type { ResponsesRequest } from './responses-request.js';
 import {
   getErrorStatus,
   isNetworkTransientError,
 } from '@vybestack/llxprt-code-core/utils/retry.js';
 import { delay } from '@vybestack/llxprt-code-core/utils/delay.js';
-import { tryConsumeTransportAttempt } from '../transportAttemptBudget.js';
+import { requirePhysicalTransportAttempt } from '../retryTransportOwnership.js';
+import { hasTransportAttemptRemaining } from '../transportAttemptBudget.js';
 import { getDelayDuration, hasRetryAfterHeader } from '../retryDelayPolicy.js';
 import {
   shouldDumpSDKContext,
@@ -74,6 +75,8 @@ export interface StreamResponsesParams {
    */
   rebuildStateless?: () => Promise<StreamResponsesParams>;
   apiKey: string;
+  /** Identity paired with `apiKey`; headers and dumps never read it elsewhere. */
+  accountId?: string;
   baseURL: string;
   isCodex: boolean;
   request: OpenAIResponsesRequest;
@@ -83,12 +86,13 @@ export interface StreamResponsesParams {
   abortSignal?: AbortSignal;
   maxStreamingAttempts: number;
   streamRetryInitialDelayMs: number;
-  normalizedOptions: NormalizedGenerateChatOptions;
+  normalizedOptions: ResponsesRequest;
   dumpBaseId?: string;
   dumpMode?: DumpMode;
 }
 
 interface FetchStreamParams {
+  isCodex: boolean;
   responsesURL: string;
   headers: Record<string, string>;
   body: BoundedJsonBody;
@@ -97,8 +101,8 @@ interface FetchStreamParams {
   responsesStored: boolean;
   maxStreamingAttempts: number;
   streamRetryInitialDelayMs: number;
-  normalizedOptions: NormalizedGenerateChatOptions;
-  onStreamLiveness?: NormalizedGenerateChatOptions['onStreamLiveness'];
+  normalizedOptions: ResponsesRequest;
+  onStreamLiveness?: ResponsesRequest['onStreamLiveness'];
 }
 
 function resolveResponsesContentType(params: { isCodex: boolean }): string {
@@ -112,16 +116,16 @@ function resolveResponsesContentType(params: { isCodex: boolean }): string {
  * WebSocket-fallback dump (#3159): both record the same physical HTTP send
  * shape, so both call sites must build headers identically.
  */
-export async function buildHttpDumpMetadata(
+export function buildHttpDumpMetadata(
   params: Pick<
     StreamResponsesParams,
-    'apiKey' | 'isCodex' | 'normalizedOptions'
+    'apiKey' | 'accountId' | 'isCodex' | 'normalizedOptions'
   >,
   deps: ResponsesExecutorDeps,
-): Promise<RequestDumpMetadata> {
+): RequestDumpMetadata {
   return {
-    headers: await buildResponsesHeaders(
-      params.apiKey,
+    headers: buildResponsesHeaders(
+      params,
       resolveResponsesContentType(params),
       params.isCodex,
       params.normalizedOptions,
@@ -163,13 +167,13 @@ export async function* streamOverHttp(
     maxEnvelopeBytes: DEFAULT_HTTP_JSON_ENVELOPE_BYTES,
   });
   const headers = {
-    ...(await buildResponsesHeaders(
-      params.apiKey,
+    ...buildResponsesHeaders(
+      params,
       contentType,
       params.isCodex,
       params.normalizedOptions,
       deps,
-    )),
+    ),
     'Content-Length': String(body.byteLength),
   };
   deps.logger.debug(
@@ -220,36 +224,44 @@ export async function* streamOverHttp(
   if (disposalFailed) throw disposalError;
 }
 
-export async function buildResponsesHeaders(
-  apiKey: string,
+/**
+ * Builds the HTTP headers from the request's own credential. Pure: no
+ * credential is read here, so a header (or its dump) can never carry an
+ * identity that differs from the bearer it was built beside.
+ */
+export function buildResponsesHeaders(
+  credential: Pick<StreamResponsesParams, 'apiKey' | 'accountId'>,
   contentType: string,
   isCodex: boolean,
-  options: NormalizedGenerateChatOptions,
+  options: ResponsesRequest,
   deps: ResponsesExecutorDeps,
-): Promise<Record<string, string>> {
+): Record<string, string> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
+    Authorization: `Bearer ${credential.apiKey}`,
     'Content-Type': contentType,
-    ...(deps.getCustomHeaders(options) ?? {}),
+    ...options.headers,
   };
-  if (isCodex) await addCodexHeaders(headers, options, deps);
+  if (isCodex) addCodexHeaders(headers, credential.accountId, options, deps);
   return headers;
 }
 
-async function addCodexHeaders(
+function addCodexHeaders(
   headers: Record<string, string>,
-  options: NormalizedGenerateChatOptions,
+  accountId: string | undefined,
+  options: ResponsesRequest,
   deps: ResponsesExecutorDeps,
-): Promise<void> {
-  const accountId = await deps.getCodexAccountId();
+): void {
+  if (accountId === undefined || accountId === '') {
+    throw new Error('Codex request has no account identity for its credential');
+  }
   headers['ChatGPT-Account-ID'] = accountId;
   headers['originator'] = 'codex_cli_rs';
 
-  const invocationSessionId = options.invocation.runtimeId;
+  const invocationSessionId = options.invocation.sessionId;
   const sessionId =
     typeof invocationSessionId === 'string' && invocationSessionId.trim() !== ''
       ? invocationSessionId
-      : options.runtime?.runtimeId;
+      : undefined;
   const validSessionId =
     typeof sessionId === 'string' && sessionId.trim() !== ''
       ? sessionId
@@ -273,22 +285,19 @@ async function* fetchStreamWithRetries(
 
   while (streamingAttempt < params.maxStreamingAttempts) {
     streamingAttempt += 1;
-    // AC2 (#3049): after the first attempt, consume a slot from the shared
-    // transport budget so internal retries are bounded by the same `retries`
-    // count as the orchestrator, not retries × retries. When no budget is
-    // attached (direct unit tests without an orchestrator),
-    // tryConsumeTransportAttempt returns true and today's
-    // maxStreamingAttempts-only behavior is unchanged.
     if (
       streamingAttempt > 1 &&
-      !tryConsumeTransportAttempt(params.normalizedOptions)
+      !hasTransportAttemptRemaining(params.normalizedOptions)
     ) {
       throw lastError;
     }
 
     const yieldedForAttempt: { value: boolean } = { value: false };
     try {
-      const response = await fetchResponse(params);
+      const response = await fetchResponse(
+        params,
+        params.isCodex || streamingAttempt > 1,
+      );
       yield* parseSuccessfulResponse(response, params, deps, yieldedForAttempt);
       return;
     } catch (error) {
@@ -312,12 +321,16 @@ async function* fetchStreamWithRetries(
   }
 }
 
-async function fetchResponse(params: {
-  responsesURL: string;
-  headers: Record<string, string>;
-  body: BoundedJsonBody;
-  abortSignal?: AbortSignal;
-}): Promise<Response> {
+async function fetchResponse(
+  params: {
+    normalizedOptions: ResponsesRequest;
+    responsesURL: string;
+    headers: Record<string, string>;
+    body: BoundedJsonBody;
+    abortSignal?: AbortSignal;
+  },
+  debitSend: boolean,
+): Promise<Response> {
   const requestBody = params.body.createStreamHandle();
   const requestInit: RequestInit & { duplex: 'half' } = {
     method: 'POST',
@@ -327,7 +340,11 @@ async function fetchResponse(params: {
     duplex: 'half',
   };
   try {
-    return await fetch(params.responsesURL, requestInit);
+    if (debitSend) requirePhysicalTransportAttempt(params.normalizedOptions);
+    return await params.normalizedOptions.invocation.fetch(
+      params.responsesURL,
+      requestInit,
+    );
   } catch (error) {
     try {
       await requestBody.dispose(error);
@@ -524,7 +541,7 @@ export async function dumpFallbackHttpRequest(
       '/responses',
       params.request,
       params.baseURL,
-      await buildHttpDumpMetadata(params, deps),
+      buildHttpDumpMetadata(params, deps),
     ),
   );
   return result?.baseId;

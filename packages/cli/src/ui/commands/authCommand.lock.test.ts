@@ -4,16 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi, beforeEach } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AuthCommandExecutor } from './authCommand.js';
-import type { OAuthManager } from '@vybestack/llxprt-code-providers/auth.js';
-import type {
-  AuthLockStatus,
-  AuthLockRecoveryResult,
+import {
+  OAuthManager,
+  type OAuthProvider,
+  type OAuthToken,
+} from '@vybestack/llxprt-code-providers/auth.js';
+import {
+  KeyringTokenStore,
+  type AuthLockStatus,
+  type AuthLockRecoveryResult,
+  type ISecureStore,
 } from '@vybestack/llxprt-code-auth';
-import type { CommandContext, MessageActionReturn } from './types.js';
-
-const mockContext: CommandContext = {} as CommandContext;
+import type { MessageActionReturn } from './types.js';
 
 function createMockOAuthManager(): OAuthManager & {
   inspectAuthLock: ReturnType<typeof vi.fn>;
@@ -58,6 +66,7 @@ function createMockOAuthManager(): OAuthManager & {
     listBrowserProfileAssociations: vi.fn(),
     getAnthropicUsageInfo: vi.fn(),
     getAllAnthropicUsageInfo: vi.fn(),
+    getAllAntigravityUsageInfo: vi.fn(),
     getAllCodexUsageInfo: vi.fn(),
     getAllCodexRateLimitResetCredits: vi.fn(),
   } as unknown as OAuthManager & {
@@ -99,17 +108,15 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       tokenVisibility: { status: 'invalid' },
     } satisfies AuthLockStatus);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex lock status'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex lock status'));
 
     expect(result.messageType).toBe('info');
     expect(result.content).toContain('No auth lock');
     expect(result.content).not.toContain('--force');
   });
 
-  it('lock status requires acknowledged force for unverifiable legacy residue', async () => {
+  it('lock status suggests explicit force for unverifiable legacy residue', async () => {
     manager.inspectAuthLock.mockResolvedValue({
       provider: 'codex',
       bucket: 'default',
@@ -125,15 +132,14 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       tokenVisibility: { status: 'invalid' },
     } satisfies AuthLockStatus);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex lock status'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex lock status'));
 
     expect(result.messageType).toBe('info');
     expect(result.content).toContain('legacy');
     expect(result.content).toContain('unverifiable');
-    expect(result.content).toContain('--force --i-have-stopped-all-processes');
+    expect(result.content).toContain('unlock default --force');
+    expect(result.content).not.toContain('--i-have-stopped-all-processes');
   });
 
   it('lock status preserves an unknown token visibility diagnostic', async () => {
@@ -155,10 +161,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       },
     } satisfies AuthLockStatus);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex lock status'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex lock status'));
 
     expect(result.content).toContain('unknown (keychain is locked)');
   });
@@ -179,10 +183,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       tokenVisibility: { status: 'valid' },
     } satisfies AuthLockStatus);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex lock status'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex lock status'));
 
     expect(result.messageType).toBe('info');
     expect(result.content).toContain('live');
@@ -200,10 +202,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       canonicalPath: '/tmp/codex-auth.lock',
     } satisfies AuthLockRecoveryResult);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex unlock'));
 
     expect(manager.recoverAuthLock).toHaveBeenCalledWith('codex', 'default');
     expect(result.messageType).toBe('info');
@@ -219,10 +219,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       canonicalPath: '/tmp/codex-auth.lock',
     } satisfies AuthLockRecoveryResult);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex unlock'));
 
     expect(result.messageType).toBe('info');
     expect(result.content).toContain('not recovered');
@@ -238,72 +236,17 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       canonicalPath: '/tmp/codex-work-auth.lock',
     } satisfies AuthLockRecoveryResult);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock work'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex unlock work'));
 
     expect(manager.recoverAuthLock).toHaveBeenCalledWith('codex', 'work');
     expect(result.content).toContain('work');
   });
 
-  it('surfaces the backend acknowledgment requirement for legacy residue', async () => {
-    manager.forceRecoverAuthLock.mockResolvedValue({
-      provider: 'codex',
-      bucket: 'default',
-      recovered: false,
-      reason:
-        'Lock is legacy/unverifiable. Add --i-have-stopped-all-processes to acknowledge that all LLxprt processes sharing this path have been stopped.',
-      canonicalPath: '/tmp/codex-auth.lock',
-    } satisfies AuthLockRecoveryResult);
-
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock default --force'),
-    );
-
-    expect(manager.forceRecoverAuthLock).toHaveBeenCalledWith(
-      'codex',
-      'default',
-      { acknowledgeAllStopped: false },
-    );
-    expect(result.messageType).toBe('info');
-    expect(result.content).toContain('--i-have-stopped-all-processes');
-  });
-
-  it('force unlock succeeds with --i-have-stopped-all-processes flag', async () => {
-    manager.forceRecoverAuthLock.mockResolvedValue({
-      provider: 'codex',
-      bucket: 'default',
-      recovered: true,
-      reason: 'Lock force-removed (legacy/dead)',
-      canonicalPath: '/tmp/codex-auth.lock',
-    } satisfies AuthLockRecoveryResult);
-
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(
-        mockContext,
-        'codex unlock --force --i-have-stopped-all-processes',
-      ),
-    );
-
-    expect(manager.forceRecoverAuthLock).toHaveBeenCalledWith(
-      'codex',
-      'default',
-      { acknowledgeAllStopped: true },
-    );
-    expect(result.messageType).toBe('info');
-    expect(result.content).toContain('succeeded');
-  });
-
   it('rejects the acknowledgment flag without --force', async () => {
-    const executor = new AuthCommandExecutor(manager);
+    const executor = new AuthCommandExecutor(manager, () => {});
     const result = asMessage(
-      await executor.execute(
-        mockContext,
-        'codex unlock --i-have-stopped-all-processes',
-      ),
+      await executor.execute('codex unlock --i-have-stopped-all-processes'),
     );
 
     expect(result).toMatchObject({
@@ -330,8 +273,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       tokenVisibility: { status: 'invalid' },
     } satisfies AuthLockStatus);
 
-    const executor = new AuthCommandExecutor(manager);
-    await executor.execute(mockContext, 'codex lock status --verbose');
+    const executor = new AuthCommandExecutor(manager, () => {});
+    await executor.execute('codex lock status --verbose');
 
     expect(manager.inspectAuthLock).toHaveBeenCalledWith('codex', 'default');
   });
@@ -339,10 +282,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
   it('lock status surfaces inspection errors as command output', async () => {
     manager.inspectAuthLock.mockRejectedValue(new Error('disk I/O error'));
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex lock status'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex lock status'));
 
     expect(result).toMatchObject({
       messageType: 'error',
@@ -355,10 +296,8 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       new Error('lock directory denied'),
     );
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex unlock'));
 
     expect(result).toMatchObject({
       messageType: 'error',
@@ -376,34 +315,193 @@ describe('AuthCommandExecutor lock status/unlock commands (issue #2819)', () => 
       cleanupDiagnostic: 'Recovery fence cleanup failed: permission denied',
     } satisfies AuthLockRecoveryResult);
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(mockContext, 'codex unlock'),
-    );
+    const executor = new AuthCommandExecutor(manager, () => {});
+    const result = asMessage(await executor.execute('codex unlock'));
 
     expect(result.content).toContain(
       'Warning: Recovery fence cleanup failed: permission denied',
     );
   });
+});
 
-  it('force unlock refuses a verified-live owner', async () => {
-    manager.forceRecoverAuthLock.mockResolvedValue({
-      provider: 'codex',
-      bucket: 'default',
-      recovered: false,
-      reason: 'Owner PID 12345 is verified-live — refusing to remove',
-      canonicalPath: '/tmp/codex-auth.lock',
-    } satisfies AuthLockRecoveryResult);
+describe('/auth unlock explicit target and ownership (REQ-5/P06)', () => {
+  const provider = 'codex';
+  const bucket = 'work';
+  let lockDir: string;
+  let owner: KeyringTokenStore;
+  let oauthManager: OAuthManager;
+  let executor: AuthCommandExecutor;
+  let secureStore: ISecureStore;
 
-    const executor = new AuthCommandExecutor(manager);
-    const result = asMessage(
-      await executor.execute(
-        mockContext,
-        'codex unlock default --force --i-have-stopped-all-processes',
-      ),
-    );
-
-    expect(result.messageType).toBe('info');
-    expect(result.content).toContain('verified-live');
+  beforeEach(async () => {
+    lockDir = await fs.mkdtemp(join(tmpdir(), 'auth-unlock-command-'));
+    const credentials = new Map<string, string>();
+    secureStore = {
+      get: async (key): Promise<string | null> => credentials.get(key) ?? null,
+      set: async (key, value): Promise<void> =>
+        void credentials.set(key, value),
+      delete: async (key): Promise<boolean> => credentials.delete(key),
+      list: async (): Promise<string[]> => [...credentials.keys()],
+      has: async (key): Promise<boolean> => credentials.has(key),
+    };
+    owner = new KeyringTokenStore({ secureStore, lockDir });
+    oauthManager = new OAuthManager(owner);
+    const fixtureProvider: OAuthProvider = {
+      name: provider,
+      initiateAuth: async (): Promise<never> => {
+        throw new Error('unlock must not initiate authentication');
+      },
+      getToken: async (): Promise<null> => null,
+      refreshToken: async (): Promise<never> => {
+        throw new Error('unlock must not refresh credentials');
+      },
+    };
+    oauthManager.registerProvider(fixtureProvider);
+    executor = new AuthCommandExecutor(oauthManager, () => {});
   });
+
+  afterEach(async () => {
+    try {
+      await oauthManager.dispose();
+    } finally {
+      await fs.rm(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  async function readFixtureLocks(): Promise<
+    ReadonlyArray<readonly [string, Buffer]>
+  > {
+    const files = await fs.readdir(lockDir);
+    return Promise.all(
+      [...files]
+        .sort()
+        .map(
+          async (file): Promise<readonly [string, Buffer]> => [
+            file,
+            await fs.readFile(join(lockDir, file)),
+          ],
+        ),
+    );
+  }
+
+  const invalidUnlocks: ReadonlyArray<readonly [string, string, RegExp]> = [
+    ['missing bucket', 'codex unlock --force', /bucket|usage/i],
+    [
+      'missing bucket with old flag',
+      'codex unlock --force --i-have-stopped-all-processes',
+      /bucket|usage/i,
+    ],
+    ['missing provider', 'unlock work --force', /provider|usage/i],
+    [
+      'unknown provider',
+      'no-such-provider unlock work --force',
+      /provider|usage/i,
+    ],
+    ['invalid bucket', 'codex unlock {all} --force', /bucket|usage/i],
+    ['unknown flag', 'codex unlock work --force --typo', /--typo|flag|usage/i],
+    [
+      'duplicate force',
+      'codex unlock work --force --force',
+      /--force|flag|usage/i,
+    ],
+    [
+      'duplicate old flag',
+      'codex unlock work --force --i-have-stopped-all-processes --i-have-stopped-all-processes',
+      /flag|usage|duplicate/i,
+    ],
+    [
+      'extra positional',
+      'codex unlock work default --force',
+      /argument|bucket|usage/i,
+    ],
+  ];
+
+  it.each(invalidUnlocks)(
+    'rejects %s without changing lock files',
+    async (_case, args, diagnostic) => {
+      // Use recoverable residue so backend refusal cannot mask an invalid command.
+      for (const file of ['codex-auth.lock', 'codex-work-auth.lock']) {
+        await fs.writeFile(
+          join(lockDir, file),
+          JSON.stringify({
+            version: 1,
+            ownerToken: randomUUID(),
+            pid: 2_147_483_647,
+            hostname: hostname(),
+            startTimeMs: 1,
+            startTimeSource: 'canonical',
+          }),
+        );
+      }
+      const before = await readFixtureLocks();
+
+      const result = asMessage(await executor.execute(args));
+      const after = await readFixtureLocks();
+
+      expect(after).toStrictEqual(before);
+      expect(result.messageType).toBe('error');
+      expect(result.content).toMatch(diagnostic);
+    },
+  );
+
+  it.each(['--force', '--force --i-have-stopped-all-processes'])(
+    'removes only the explicitly named live auth lock with %s and preserves the successor',
+    async (flags) => {
+      const successor = new KeyringTokenStore({ secureStore, lockDir });
+      const targetPath = join(lockDir, 'codex-work-auth.lock');
+      const credential: OAuthToken = {
+        access_token: 'fixture-stored-credential',
+        token_type: 'Bearer',
+        expiry: Math.floor(Date.now() / 1000) + 3600,
+      };
+      await owner.saveToken(provider, credential, bucket);
+      const originalLease = await owner.acquireAuthLock(provider, {
+        bucket,
+        waitMs: 0,
+      });
+      if (originalLease === false) throw new Error('Expected first auth lease');
+      expect(await owner.acquireAuthLock(provider, { waitMs: 0 })).toBeTruthy();
+      expect(
+        await owner.acquireRefreshLock(provider, { bucket, waitMs: 0 }),
+      ).toBeTruthy();
+      expect(await owner.inspectAuthLock(provider, bucket)).toMatchObject({
+        ownerPid: process.pid,
+        liveness: { status: 'live' },
+      });
+      const before = await readFixtureLocks();
+      const original = await fs.readFile(targetPath);
+
+      const plain = asMessage(await executor.execute('codex unlock work'));
+      const afterPlain = await readFixtureLocks();
+      expect(plain.content).toMatch(/live/i);
+      expect(afterPlain).toStrictEqual(before);
+
+      const forced = asMessage(
+        await executor.execute(`codex unlock work ${flags}`),
+      );
+      expect(forced.content).toMatch(/succeeded|removed/i);
+      expect(await readFixtureLocks()).toStrictEqual(
+        before.filter(([file]) => file !== 'codex-work-auth.lock'),
+      );
+      expect(await owner.getToken(provider, bucket)).toStrictEqual(credential);
+
+      const successorLease = await successor.acquireAuthLock(provider, {
+        bucket,
+        waitMs: 0,
+      });
+      if (successorLease === false)
+        throw new Error('Expected successor auth lease');
+      const successorBytes = await fs.readFile(targetPath);
+      expect(successorBytes).not.toStrictEqual(original);
+
+      await originalLease.release();
+
+      const afterOwnerRelease = await fs.readFile(targetPath);
+      expect(afterOwnerRelease).toStrictEqual(successorBytes);
+      await successorLease.release();
+      await expect(fs.stat(targetPath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    },
+  );
 });

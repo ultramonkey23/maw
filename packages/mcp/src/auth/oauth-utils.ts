@@ -3,10 +3,12 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { NetworkFetch } from '@vybestack/llxprt-code-auth/network-fetch.js';
 
 import { type MCPOAuthConfig } from './oauth-provider.js';
 import { getErrorMessage } from '@vybestack/llxprt-code-tools/utils/errors.js';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry/debug/DebugLogger.js';
+import { awaitOAuthOperation } from './oauth-request.js';
 
 const debugLogger = new DebugLogger('llxprt:mcp:oauth');
 
@@ -53,10 +55,16 @@ export interface OAuthProtectedResourceMetadata {
 export const FIVE_MIN_BUFFER_MS = 5 * 60 * 1000;
 
 async function tryAuthServerDiscovery(
+  requestFetch: NetworkFetch,
   authServerUrl: string,
+  signal?: AbortSignal,
 ): Promise<MCPOAuthConfig | null> {
   const authServerMetadata =
-    await OAuthUtils.discoverAuthorizationServerMetadata(authServerUrl);
+    await OAuthUtils.discoverAuthorizationServerMetadata(
+      requestFetch,
+      authServerUrl,
+      signal,
+    );
 
   if (authServerMetadata) {
     const config = OAuthUtils.metadataToOAuthConfig(authServerMetadata);
@@ -119,15 +127,23 @@ export class OAuthUtils {
    * @returns The protected resource metadata or null if not available
    */
   static async fetchProtectedResourceMetadata(
+    requestFetch: NetworkFetch,
     resourceMetadataUrl: string,
+    signal?: AbortSignal,
   ): Promise<OAuthProtectedResourceMetadata | null> {
     try {
-      const response = await fetch(resourceMetadataUrl);
+      const response = await awaitOAuthOperation(signal, () =>
+        requestFetch(resourceMetadataUrl, { signal }),
+      );
       if (!response.ok) {
         return null;
       }
-      return (await response.json()) as OAuthProtectedResourceMetadata;
+      return (await awaitOAuthOperation(signal, () =>
+        response.json(),
+      )) as OAuthProtectedResourceMetadata;
     } catch (error) {
+      signal?.throwIfAborted();
+
       debugLogger.debug(
         `Failed to fetch protected resource metadata from ${resourceMetadataUrl}: ${getErrorMessage(error)}`,
       );
@@ -142,15 +158,22 @@ export class OAuthUtils {
    * @returns The authorization server metadata or null if not available
    */
   static async fetchAuthorizationServerMetadata(
+    requestFetch: NetworkFetch,
     authServerMetadataUrl: string,
+    signal?: AbortSignal,
   ): Promise<OAuthAuthorizationServerMetadata | null> {
     try {
-      const response = await fetch(authServerMetadataUrl);
+      const response = await awaitOAuthOperation(signal, () =>
+        requestFetch(authServerMetadataUrl, { signal }),
+      );
       if (!response.ok) {
         return null;
       }
-      return (await response.json()) as OAuthAuthorizationServerMetadata;
+      return (await awaitOAuthOperation(signal, () =>
+        response.json(),
+      )) as OAuthAuthorizationServerMetadata;
     } catch (error) {
+      signal?.throwIfAborted();
       debugLogger.debug(
         `Failed to fetch authorization server metadata from ${authServerMetadataUrl}: ${getErrorMessage(error)}`,
       );
@@ -183,7 +206,9 @@ export class OAuthUtils {
    * @returns The authorization server metadata or null if not found
    */
   static async discoverAuthorizationServerMetadata(
+    requestFetch: NetworkFetch,
     authServerUrl: string,
+    signal?: AbortSignal,
   ): Promise<OAuthAuthorizationServerMetadata | null> {
     const authServerUrlObj = new URL(authServerUrl);
     const base = `${authServerUrlObj.protocol}//${authServerUrlObj.host}`;
@@ -232,8 +257,11 @@ export class OAuthUtils {
     );
 
     for (const endpoint of endpointsToTry) {
-      const authServerMetadata =
-        await this.fetchAuthorizationServerMetadata(endpoint);
+      const authServerMetadata = await this.fetchAuthorizationServerMetadata(
+        requestFetch,
+        endpoint,
+        signal,
+      );
       if (authServerMetadata) {
         return authServerMetadata;
       }
@@ -252,7 +280,9 @@ export class OAuthUtils {
    * @returns The discovered OAuth configuration or null if not available
    */
   static async discoverOAuthConfig(
+    requestFetch: NetworkFetch,
     serverUrl: string,
+    signal?: AbortSignal,
   ): Promise<MCPOAuthConfig | null> {
     try {
       // First try standard root-based discovery
@@ -260,7 +290,9 @@ export class OAuthUtils {
 
       // Try to get the protected resource metadata at root
       let resourceMetadata = await this.fetchProtectedResourceMetadata(
+        requestFetch,
         wellKnownUrls.protectedResource,
+        signal,
       );
 
       // If root discovery fails and we have a path, try path-based discovery
@@ -269,7 +301,9 @@ export class OAuthUtils {
         if (url.pathname && url.pathname !== '/') {
           const pathBasedUrls = this.buildWellKnownUrls(serverUrl, true);
           resourceMetadata = await this.fetchProtectedResourceMetadata(
+            requestFetch,
             pathBasedUrls.protectedResource,
+            signal,
           );
         }
       }
@@ -292,7 +326,11 @@ export class OAuthUtils {
       ) {
         // Use the first authorization server
         const authServerUrl = resourceMetadata.authorization_servers[0];
-        const config = await tryAuthServerDiscovery(authServerUrl);
+        const config = await tryAuthServerDiscovery(
+          requestFetch,
+          authServerUrl,
+          signal,
+        );
         if (config) {
           return config;
         }
@@ -300,8 +338,11 @@ export class OAuthUtils {
 
       // Fallback: try well-known endpoints at the base URL
       debugLogger.debug(`Trying OAuth discovery fallback at ${serverUrl}`);
-      const authServerMetadata =
-        await this.discoverAuthorizationServerMetadata(serverUrl);
+      const authServerMetadata = await this.discoverAuthorizationServerMetadata(
+        requestFetch,
+        serverUrl,
+        signal,
+      );
 
       if (authServerMetadata) {
         const config = this.metadataToOAuthConfig(authServerMetadata);
@@ -316,6 +357,7 @@ export class OAuthUtils {
 
       return null;
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof ResourceMismatchError) {
         throw error;
       }
@@ -349,8 +391,10 @@ export class OAuthUtils {
    * @returns The discovered OAuth configuration or null if not available
    */
   static async discoverOAuthFromWWWAuthenticate(
+    requestFetch: NetworkFetch,
     wwwAuthenticate: string,
     mcpServerUrl?: string,
+    signal?: AbortSignal,
   ): Promise<MCPOAuthConfig | null> {
     const resourceMetadataUri =
       this.parseWWWAuthenticateHeader(wwwAuthenticate);
@@ -358,8 +402,11 @@ export class OAuthUtils {
       return null;
     }
 
-    const resourceMetadata =
-      await this.fetchProtectedResourceMetadata(resourceMetadataUri);
+    const resourceMetadata = await this.fetchProtectedResourceMetadata(
+      requestFetch,
+      resourceMetadataUri,
+      signal,
+    );
 
     if (resourceMetadata && mcpServerUrl) {
       // Validate resource parameter per RFC 9728 Section 7.3
@@ -379,8 +426,11 @@ export class OAuthUtils {
     }
 
     const authServerUrl = resourceMetadata.authorization_servers[0];
-    const authServerMetadata =
-      await this.discoverAuthorizationServerMetadata(authServerUrl);
+    const authServerMetadata = await this.discoverAuthorizationServerMetadata(
+      requestFetch,
+      authServerUrl,
+      signal,
+    );
 
     if (authServerMetadata) {
       return this.metadataToOAuthConfig(authServerMetadata);

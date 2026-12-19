@@ -1,8 +1,13 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
+import { configureProviderTokenizer } from '@vybestack/llxprt-code-providers/composition.js';
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
 /**
  * @license
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { installModelToolFixture } from './__tests__/model-tool-fixture.js';
+const modelTools = installModelToolFixture();
 
 /**
  * Stream idle timeout behavioral tests for TurnProcessor and
@@ -10,35 +15,41 @@
  * avoid file-level max-lines disable).
  */
 
+import { resolveStreamIdleTimeoutMs } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
 import {
   advanceTimersByTimeAsync,
   assertDefined,
 } from '@vybestack/llxprt-code-test-utils';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { ChatSession } from './chatSession.js';
+import { chatSessionPorts } from './chatSessionPorts.js';
 
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
+import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
 import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
-import { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import {
   createProviderRuntimeContext,
   type ProviderRuntimeContext,
 } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
-import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
-import { createAgentRuntimeStateFromConfig } from '@vybestack/llxprt-code-core/runtime/runtimeStateFactory.js';
-import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
-import { createConfigParams } from './chatSession-runtime-helpers.js';
+import { createAgentRuntimeStateFromConfig } from '@vybestack/llxprt-code-core/runtime/runtimeStateFactory.js';
+import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { waitForCondition } from '../test-utils/eventLoop.js';
+import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
+import { createConfigParams } from './chatSession-runtime-helpers.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 function createContentGeneratorStub(): ContentGenerator {
   return {
@@ -102,22 +113,17 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
 
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting(
-        'stream-idle-timeout-ms',
-        customTimeoutMs,
-      );
+      localSettingsService.set('stream-idle-timeout-ms', customTimeoutMs);
 
       // Verify ChatSession.getConfig() returns a config that provides the setting
       localProviderRuntime = createProviderRuntimeContext({
-        settingsService: localSettingsService,
-        config: localConfig,
         runtimeId: 'test.runtime',
         metadata: { source: 'timeout-test' },
       });
 
       localManager = new TestRuntimeProviderManager(localProviderRuntime);
       localManager.setConfig(localConfig);
-      localConfig.setProviderManager(localManager);
+      const promptEstimator = configureProviderTokenizer(localManager);
 
       const provider: IProvider = {
         name: 'stub',
@@ -131,44 +137,68 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
 
       const contentGenerator = {} as ContentGenerator;
       const chat = new ChatSession(
-        createAgentRuntimeContext({
-          state: createAgentRuntimeStateFromConfig(localConfig),
-          settings: { compressionThreshold: 0.8 },
-          provider: createProviderAdapterFromManager(localManager),
-          telemetry: createTelemetryAdapterFromConfig(localConfig),
-          tools: createToolRegistryViewFromRegistry(
-            localConfig.getToolRegistry(),
-          ),
-          providerRuntime: localProviderRuntime,
-        }),
+        chatSessionPorts(
+          createAgentRuntimeContext({
+            promptEstimator,
+            readRuntimeSettings: fixtureRuntimePolicyReader(
+              localConfig,
+              localSettingsService,
+            ),
+            prepareProviderInvocation: (name, parameters, signal) =>
+              captureProviderInvocation(
+                {
+                  fetch: requestFetch,
+                  runtimeId: localProviderRuntime.runtimeId,
+                  metadata: localProviderRuntime.metadata,
+                  globalSettings: localSettingsService.getAllGlobalSettings(),
+                  providerSettings:
+                    localSettingsService.getProviderSettings(name),
+                },
+                name,
+                parameters,
+                signal,
+              ),
+            state: createAgentRuntimeStateFromConfig(localConfig),
+            settings: { compressionThreshold: 0.8 },
+            provider: createProviderAdapterFromManager(localManager),
+            telemetry: createTelemetryAdapter(
+              localConfig,
+              createSessionSettingsFixture(localConfig).settingsOwner.telemetry,
+            ),
+            tools: createToolRegistryViewFromRegistry(modelTools()),
+            providerRuntime: localProviderRuntime,
+          }),
+        ),
+        localConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         contentGenerator,
         {},
         [],
       );
 
-      // Verify the config is accessible via getConfig()
-      const configFromChat = chat.getConfig();
-      expect(configFromChat).toBeDefined();
-      expect(
-        configFromChat?.getEphemeralSetting('stream-idle-timeout-ms'),
-      ).toBe(customTimeoutMs);
+      expect(resolveStreamIdleTimeoutMs(chat.getStreamTimeoutPolicy())).toBe(
+        customTimeoutMs,
+      );
     });
 
     it('disabled path: setting 0 disables watchdog', async () => {
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting('stream-idle-timeout-ms', 0);
+      localSettingsService.set('stream-idle-timeout-ms', 0);
 
       localProviderRuntime = createProviderRuntimeContext({
-        settingsService: localSettingsService,
-        config: localConfig,
         runtimeId: 'test.runtime',
         metadata: { source: 'disabled-test' },
       });
 
       localManager = new TestRuntimeProviderManager(localProviderRuntime);
       localManager.setConfig(localConfig);
-      localConfig.setProviderManager(localManager);
+      const promptEstimator = configureProviderTokenizer(localManager);
 
       const provider: IProvider = {
         name: 'stub',
@@ -182,25 +212,51 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
 
       const contentGenerator = {} as ContentGenerator;
       const chat = new ChatSession(
-        createAgentRuntimeContext({
-          state: createAgentRuntimeStateFromConfig(localConfig),
-          settings: { compressionThreshold: 0.8 },
-          provider: createProviderAdapterFromManager(localManager),
-          telemetry: createTelemetryAdapterFromConfig(localConfig),
-          tools: createToolRegistryViewFromRegistry(
-            localConfig.getToolRegistry(),
-          ),
-          providerRuntime: localProviderRuntime,
-        }),
+        chatSessionPorts(
+          createAgentRuntimeContext({
+            promptEstimator,
+            readRuntimeSettings: fixtureRuntimePolicyReader(
+              localConfig,
+              localSettingsService,
+            ),
+            prepareProviderInvocation: (name, parameters, signal) =>
+              captureProviderInvocation(
+                {
+                  fetch: requestFetch,
+                  runtimeId: localProviderRuntime.runtimeId,
+                  metadata: localProviderRuntime.metadata,
+                  globalSettings: localSettingsService.getAllGlobalSettings(),
+                  providerSettings:
+                    localSettingsService.getProviderSettings(name),
+                },
+                name,
+                parameters,
+                signal,
+              ),
+            state: createAgentRuntimeStateFromConfig(localConfig),
+            settings: { compressionThreshold: 0.8 },
+            provider: createProviderAdapterFromManager(localManager),
+            telemetry: createTelemetryAdapter(
+              localConfig,
+              createSessionSettingsFixture(localConfig).settingsOwner.telemetry,
+            ),
+            tools: createToolRegistryViewFromRegistry(modelTools()),
+            providerRuntime: localProviderRuntime,
+          }),
+        ),
+        localConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         contentGenerator,
         {},
         [],
       );
 
-      const configFromChat = chat.getConfig();
-      expect(
-        configFromChat?.getEphemeralSetting('stream-idle-timeout-ms'),
-      ).toBe(0);
+      expect(resolveStreamIdleTimeoutMs(chat.getStreamTimeoutPolicy())).toBe(0);
     });
 
     it('starts a second real ChatSession send after timeout while the first provider iterator remains blocked', async () => {
@@ -208,17 +264,14 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
       const timeoutMs = 30_000;
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting('stream-idle-timeout-ms', timeoutMs);
+      localSettingsService.set('stream-idle-timeout-ms', timeoutMs);
       localProviderRuntime = createProviderRuntimeContext({
-        settingsService: localSettingsService,
-        config: localConfig,
         runtimeId: 'test.runtime.deadlock',
         metadata: { source: 'deadlock-test' },
       });
       localManager = new TestRuntimeProviderManager(localProviderRuntime);
       localManager.setConfig(localConfig);
-      localConfig.setProviderManager(localManager);
-      localConfig.setTokenizerFactory({
+      const promptEstimator = configureProviderTokenizer(localManager, {
         getTokenizer: () => undefined,
         async estimatePrompt(request) {
           return {
@@ -294,22 +347,51 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
       localManager.registerProvider(provider);
       localManager.setActiveProvider('stub');
       const chat = new ChatSession(
-        createAgentRuntimeContext({
-          state: createAgentRuntimeState({
-            runtimeId: 'test.runtime.deadlock',
-            provider: 'stub',
-            model: 'stub-model',
-            sessionId: localConfig.getSessionId(),
+        chatSessionPorts(
+          createAgentRuntimeContext({
+            promptEstimator,
+            readRuntimeSettings: fixtureRuntimePolicyReader(
+              localConfig,
+              localSettingsService,
+            ),
+            prepareProviderInvocation: (name, parameters, signal) =>
+              captureProviderInvocation(
+                {
+                  fetch: requestFetch,
+                  runtimeId: localProviderRuntime.runtimeId,
+                  metadata: localProviderRuntime.metadata,
+                  globalSettings: localSettingsService.getAllGlobalSettings(),
+                  providerSettings:
+                    localSettingsService.getProviderSettings(name),
+                },
+                name,
+                parameters,
+                signal,
+              ),
+            state: createAgentRuntimeState({
+              runtimeId: 'test.runtime.deadlock',
+              provider: 'stub',
+              model: 'stub-model',
+              sessionId: localConfig.getSessionId(),
+            }),
+            history: new HistoryService(),
+            settings: { compressionThreshold: 0.8 },
+            provider: createProviderAdapterFromManager(localManager),
+            telemetry: createTelemetryAdapter(
+              localConfig,
+              createSessionSettingsFixture(localConfig).settingsOwner.telemetry,
+            ),
+            tools: createToolRegistryViewFromRegistry(modelTools()),
+            providerRuntime: localProviderRuntime,
           }),
-          history: new HistoryService(),
-          settings: { compressionThreshold: 0.8 },
-          provider: createProviderAdapterFromManager(localManager),
-          telemetry: createTelemetryAdapterFromConfig(localConfig),
-          tools: createToolRegistryViewFromRegistry(
-            localConfig.getToolRegistry(),
-          ),
-          providerRuntime: localProviderRuntime,
-        }),
+        ),
+        localConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         createContentGeneratorStub(),
         {},
         [],
@@ -345,13 +427,17 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
 
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting('stream-idle-timeout-ms', 60_000);
+      localSettingsService.set('stream-idle-timeout-ms', 60_000);
 
       const { resolveStreamIdleTimeoutMs } = await import(
         '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js'
       );
 
-      const result = resolveStreamIdleTimeoutMs(localConfig);
+      const result = resolveStreamIdleTimeoutMs({
+        'stream-idle-timeout-ms': localSettingsService.get(
+          'stream-idle-timeout-ms',
+        ),
+      });
       expect(result).toBe(envTimeoutMs); // Env wins
     });
 
@@ -360,17 +446,14 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
       const timeoutMs = 30_000;
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting('stream-idle-timeout-ms', timeoutMs);
+      localSettingsService.set('stream-idle-timeout-ms', timeoutMs);
       localProviderRuntime = createProviderRuntimeContext({
-        settingsService: localSettingsService,
-        config: localConfig,
         runtimeId: 'test.runtime.concurrent',
         metadata: { source: 'concurrent-test' },
       });
       localManager = new TestRuntimeProviderManager(localProviderRuntime);
       localManager.setConfig(localConfig);
-      localConfig.setProviderManager(localManager);
-      localConfig.setTokenizerFactory({
+      const promptEstimator = configureProviderTokenizer(localManager, {
         getTokenizer: () => undefined,
         async estimatePrompt(request) {
           return {
@@ -395,7 +478,7 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
           (options: GenerateChatOptions): AsyncIterableIterator<IContent> => {
             capturedSignals.push(options.invocation?.signal as AbortSignal);
             return createNoncooperativeStream(() => {
-              const rid = options.runtime?.runtimeId ?? 'unknown';
+              const rid = options.invocation?.runtimeId ?? 'unknown';
               pendingReadsBySession[rid] =
                 (pendingReadsBySession[rid] ?? 0) + 1;
             });
@@ -419,22 +502,51 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
       localManager.setActiveProvider('stub');
 
       const chat = new ChatSession(
-        createAgentRuntimeContext({
-          state: createAgentRuntimeState({
-            runtimeId: 'test.runtime.concurrent',
-            provider: 'stub',
-            model: 'stub-model',
-            sessionId: localConfig.getSessionId(),
+        chatSessionPorts(
+          createAgentRuntimeContext({
+            promptEstimator,
+            readRuntimeSettings: fixtureRuntimePolicyReader(
+              localConfig,
+              localSettingsService,
+            ),
+            prepareProviderInvocation: (name, parameters, signal) =>
+              captureProviderInvocation(
+                {
+                  fetch: requestFetch,
+                  runtimeId: localProviderRuntime.runtimeId,
+                  metadata: localProviderRuntime.metadata,
+                  globalSettings: localSettingsService.getAllGlobalSettings(),
+                  providerSettings:
+                    localSettingsService.getProviderSettings(name),
+                },
+                name,
+                parameters,
+                signal,
+              ),
+            state: createAgentRuntimeState({
+              runtimeId: 'test.runtime.concurrent',
+              provider: 'stub',
+              model: 'stub-model',
+              sessionId: localConfig.getSessionId(),
+            }),
+            history: new HistoryService(),
+            settings: { compressionThreshold: 0.8 },
+            provider: createProviderAdapterFromManager(localManager),
+            telemetry: createTelemetryAdapter(
+              localConfig,
+              createSessionSettingsFixture(localConfig).settingsOwner.telemetry,
+            ),
+            tools: createToolRegistryViewFromRegistry(modelTools()),
+            providerRuntime: localProviderRuntime,
           }),
-          history: new HistoryService(),
-          settings: { compressionThreshold: 0.8 },
-          provider: createProviderAdapterFromManager(localManager),
-          telemetry: createTelemetryAdapterFromConfig(localConfig),
-          tools: createToolRegistryViewFromRegistry(
-            localConfig.getToolRegistry(),
-          ),
-          providerRuntime: localProviderRuntime,
-        }),
+        ),
+        localConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         createContentGeneratorStub(),
         {},
         [],
@@ -480,13 +592,10 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
 
       localSettingsService = new SettingsService();
       localConfig = new Config(createConfigParams(localSettingsService));
-      localConfig.setEphemeralSetting(
-        'stream-idle-timeout-ms',
-        customTimeoutMs,
-      );
+      localSettingsService.set('stream-idle-timeout-ms', customTimeoutMs);
 
       // Verify the config is properly set
-      expect(localConfig.getEphemeralSetting('stream-idle-timeout-ms')).toBe(
+      expect(localSettingsService.get('stream-idle-timeout-ms')).toBe(
         customTimeoutMs,
       );
 
@@ -495,8 +604,23 @@ describe('stream idle timeout behavioral tests for TurnProcessor and DirectMessa
       const { resolveStreamIdleTimeoutMs } = await import(
         '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js'
       );
-      const result = resolveStreamIdleTimeoutMs(localConfig);
+      const result = resolveStreamIdleTimeoutMs({
+        'stream-idle-timeout-ms': localSettingsService.get(
+          'stream-idle-timeout-ms',
+        ),
+      });
       expect(result).toBe(customTimeoutMs);
     });
   });
 });
+
+function fixtureRuntimePolicyReader(
+  config: Config,
+  settingsService: SettingsService,
+) {
+  const { settingsOwner } = createSessionSettingsFixture(
+    config,
+    settingsService,
+  );
+  return () => settingsOwner.readRuntimePolicy();
+}

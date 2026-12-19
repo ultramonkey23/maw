@@ -1,18 +1,24 @@
+import type { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {
+  type Config,
+  OutputFormat,
+  coreEvents,
+} from '@vybestack/llxprt-code-core';
 
 import { writeFileSync } from 'node:fs';
-import { type Config, OutputFormat } from '@vybestack/llxprt-code-core';
 import {
-  uiTelemetryService,
   debugLogger,
+  type SessionMetricReads,
 } from '@vybestack/llxprt-code-telemetry';
 import type {
   Agent,
-  ActivationPreflightToken,
+  AgentForegroundHost,
+  ActivationPreflight,
   ProviderActivationIntent,
 } from '@vybestack/llxprt-code-agents';
 import { ConsolePatcher } from './ui/utils/ConsolePatcher.js';
@@ -26,6 +32,10 @@ import type { LoadedSettings } from './config/settings.js';
 import type { ParsedCliArgs } from './cliBootstrap.js';
 import { registerDynamicToolSettings } from './cliBootstrap.js';
 import { createForegroundAgent } from './cliAgentBootstrap.js';
+import type { ForegroundAdmission } from './cliAgentBootstrap.js';
+import { cliSkillOperations } from './config/configBuilder.js';
+
+export type { ForegroundAdmission };
 
 /**
  * Initialize Config, showing an MCP initialization spinner when interactive and
@@ -114,8 +124,16 @@ async function renderInitializingSpinner(initialTotal: number): Promise<
  */
 export async function constructAgentWithSpinner(
   config: Config,
-  activationPreflightToken?: ActivationPreflightToken,
-  activationPreflightIntent?: ProviderActivationIntent,
+  admission: ForegroundAdmission,
+  token: ActivationPreflight['token'],
+  activationPreflightIntent: ProviderActivationIntent,
+  credentialAuthority: CredentialAuthority,
+  getMcpAuthProviderFactory?: NonNullable<
+    AgentForegroundHost['mcpHost']
+  >['getAuthProviderFactory'],
+  onSkills?: AgentForegroundHost['onSkills'],
+  onExtensionRestart?: AgentForegroundHost['onExtensionRestart'],
+  argv?: ParsedCliArgs,
 ): Promise<Agent> {
   const mcpServers = config.getMcpServers();
   const mcpServersCount = mcpServers ? Object.keys(mcpServers).length : 0;
@@ -129,12 +147,32 @@ export async function constructAgentWithSpinner(
     : undefined;
 
   try {
-    const agent = await createForegroundAgent({
-      config,
-      activationPreflightToken,
+    const skills = cliSkillOperations(config);
+    const agent = await createForegroundAgent(
+      admission,
+      token,
       activationPreflightIntent,
-    });
-    registerDynamicToolSettings(config);
+      credentialAuthority,
+      {
+        mcpHost: {
+          getAuthProviderFactory: getMcpAuthProviderFactory,
+          emitFeedback: (...args) => coreEvents.emitFeedback(...args),
+        },
+        skillPolicy: skills.reloadPolicy,
+        registerSkillTools: skills.registerTools,
+        onSkills,
+        onExtensionRestart,
+      },
+    );
+    if (argv) registerSessionSummaryWriter(argv, agent.metrics);
+    registerDynamicToolSettings(() => agent.tools.describeConfiguration());
+    registerShellJobShutdownNotice(() =>
+      agent.tasks
+        .listRunning()
+        .flatMap((task) =>
+          task.kind === 'shell' ? [{ id: task.id, command: task.command }] : [],
+        ),
+    );
     return agent;
   } finally {
     if (spinnerInstance) {
@@ -146,13 +184,16 @@ export async function constructAgentWithSpinner(
 }
 
 /** Register a cleanup hook that writes session metrics to --session-summary. */
-function registerSessionSummaryWriter(argv: ParsedCliArgs): void {
+function registerSessionSummaryWriter(
+  argv: ParsedCliArgs,
+  metricsSource: SessionMetricReads,
+): void {
   const summaryPath = argv.sessionSummary;
   if (!summaryPath) {
     return;
   }
   registerCleanup(() => {
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricsSource.getMetrics();
     writeFileSync(
       summaryPath,
       JSON.stringify({ sessionMetrics: metrics }, null, 2),
@@ -182,9 +223,9 @@ function patchConsoleForRun(config: Config): void {
 export async function prepareTerminalSession(
   config: Config,
   settings: LoadedSettings,
-  argv: ParsedCliArgs,
+  _argv: ParsedCliArgs,
 ): Promise<void> {
-  registerShellJobShutdownNotice(config);
+  registerShellJobShutdownNotice(() => []);
   const wasRaw = process.stdin.isRaw;
   const stdinManager = new StdinRawModeManager({
     debug: config.getDebugMode(),
@@ -193,7 +234,6 @@ export async function prepareTerminalSession(
 
   await setupTerminalAndTheme(config, settings);
 
-  registerSessionSummaryWriter(argv);
   patchConsoleForRun(config);
 }
 

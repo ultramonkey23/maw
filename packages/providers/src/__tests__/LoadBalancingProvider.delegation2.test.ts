@@ -52,7 +52,14 @@ describe('LoadBalancingProvider', () => {
   beforeEach(() => {
     settingsService = new SettingsService();
     config = createRuntimeConfigStub(settingsService);
-    providerManager = new ProviderManager({ settingsService, config });
+    providerManager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      settingsService,
+      config,
+    );
   });
 
   afterEach(() => {
@@ -409,13 +416,9 @@ describe('LoadBalancingProvider', () => {
 
       const testTools: ProviderToolset = [
         {
-          functionDeclarations: [
-            {
-              name: 'test_tool',
-              description: 'A test tool',
-              parametersJsonSchema: { type: 'object' },
-            },
-          ],
+          name: 'test_tool',
+          description: 'A test tool',
+          parametersJsonSchema: { type: 'object' },
         },
       ];
 

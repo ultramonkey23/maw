@@ -11,14 +11,13 @@ import { Box, Text } from 'ink';
 import type React from 'react';
 import { useCallback } from 'react';
 
-import type {
-  ContinueTarget,
-  LocalMediaStore,
-  SessionRecordingService,
-} from '@vybestack/llxprt-code-core';
+import type { ContinueTarget } from '@vybestack/llxprt-code-core';
 
 import { SemanticColors } from '../colors.js';
-import type { PerformResumeResult } from '../../services/performResume.js';
+import type {
+  BrowserCatalogReader,
+  BrowserTargetDeleter,
+} from '../hooks/browserCatalogHost.js';
 import { useResponsive } from '../hooks/useResponsive.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 import { useSessionBrowser } from '../hooks/useSessionBrowser.js';
@@ -37,9 +36,14 @@ export interface SessionBrowserDialogProps {
   projectHash: string;
   currentSessionId: string;
   hasActiveConversation: boolean;
-  activeRecording?: SessionRecordingService | null;
-  mediaStore?: LocalMediaStore;
-  onSelect: (target: ContinueTarget) => Promise<PerformResumeResult>;
+  readCatalog: BrowserCatalogReader;
+  deleteTarget: BrowserTargetDeleter;
+  onSelect: (
+    target: ContinueTarget,
+  ) => Promise<
+    | { ok: true; history?: unknown; metadata?: unknown; warnings?: unknown }
+    | { ok: false; error: string }
+  >;
   onClose: () => void;
 }
 
@@ -654,8 +658,8 @@ export function SessionBrowserDialog(
     projectHash,
     currentSessionId,
     hasActiveConversation,
-    activeRecording,
-    mediaStore,
+    readCatalog,
+    deleteTarget,
     onSelect,
     onClose,
   } = props;
@@ -666,8 +670,8 @@ export function SessionBrowserDialog(
     projectHash,
     currentSessionId,
     onSelect,
-    activeRecording,
-    mediaStore,
+    readCatalog,
+    deleteTarget,
     onClose,
     hasActiveConversation,
   });

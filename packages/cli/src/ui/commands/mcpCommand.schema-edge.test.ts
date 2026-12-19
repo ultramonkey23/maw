@@ -3,15 +3,12 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { unsupportedApprovalPolicy } from '../../../../mcp/src/client/test-support/approval-policy.js';
 
-import { vi, describe, it, expect, beforeEach, type Mock } from 'bun:test';
-import { mcpCommand } from './mcpCommand.js';
+import { vi, describe, it, expect, beforeEach } from 'bun:test';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
-import {
-  MCPServerStatus,
-  getMCPServerStatus,
-  DiscoveredMCPTool,
-} from '@vybestack/llxprt-code-mcp';
+import { registerMcpCommand } from '../../__tests__/credential-command-test-owner.js';
+import { MCPServerStatus, DiscoveredMCPTool } from '@vybestack/llxprt-code-mcp';
 import type { MessageActionReturn } from './types.js';
 import type {
   Agent,
@@ -25,8 +22,6 @@ void vi.mock('open', () => ({ default: vi.fn() }));
 const actual = { ...(await import('@vybestack/llxprt-code-mcp')) };
 void vi.mock('@vybestack/llxprt-code-mcp', () => ({
   ...actual,
-  getMCPServerStatus: vi.fn(),
-  mcpServerRequiresOAuth: new Map<string, boolean>(),
   MCPOAuthProvider: { authenticate: vi.fn() },
   MCPOAuthTokenStorage: {
     getToken: vi.fn(),
@@ -54,9 +49,10 @@ const createMockMCPTool = (
   description?: string,
 ) =>
   new DiscoveredMCPTool(
+    unsupportedApprovalPolicy(),
     { callTool: vi.fn(), tool: vi.fn() } as unknown as ConstructorParameters<
       typeof DiscoveredMCPTool
-    >[0],
+    >[1],
     serverName,
     serverToolName,
     description === undefined || description === ''
@@ -82,58 +78,66 @@ function projectToolToInfo(tool: DiscoveredMCPTool): ToolInfo {
   };
 }
 
-function createMockAgent(tools: DiscoveredMCPTool[] = []): Agent {
-  const toolsByServer = new Map<string, ToolInfo[]>();
-  for (const tool of tools) {
-    const bucket = toolsByServer.get(tool.serverName) ?? [];
-    bucket.push(projectToolToInfo(tool));
-    toolsByServer.set(tool.serverName, bucket);
-  }
-  const servers: McpServerDetail[] = [...toolsByServer.keys()].map((name) => ({
-    name,
-    authenticated: false,
-    requiresAuth: false,
-    oauthStatus: 'not-required' as const,
-    sessionAuthenticated: false,
-    tools: toolsByServer.get(name) ?? [],
-  }));
-  const detailStatus: McpDetailStatus = { servers, blockedServers: [] };
-  return {
-    mcp: {
-      details: vi.fn().mockResolvedValue(detailStatus),
-      refresh: vi.fn().mockResolvedValue(undefined),
-      status: vi.fn(),
-      listServers: vi.fn().mockReturnValue([]),
-      toolsByServer: vi.fn().mockReturnValue({}),
-      auth: vi.fn(),
-      discoveryState: vi.fn().mockReturnValue('ready'),
-      authenticate: vi.fn(),
-    },
-    tools: {
-      list: vi.fn().mockReturnValue([]),
-      get: vi.fn(),
-      setEnabled: vi.fn(),
-      onConfirmationRequest: vi.fn(),
-      respondToConfirmation: vi.fn(),
-      onToolUpdate: vi.fn(),
-      setEditorCallbacks: vi.fn(),
-      keys: {} as never,
-    },
-  } as unknown as Agent;
-}
-
 describe('mcpCommand', () => {
   let mockConfig: {
     getMcpServers: ReturnType<typeof vi.fn>;
     getBlockedMcpServers: ReturnType<typeof vi.fn>;
   };
 
+  const readServerStatus = vi.fn<(name: string) => MCPServerStatus>();
+
+  function createMockAgent(tools: DiscoveredMCPTool[] = []): Agent {
+    const toolsByServer = new Map<string, ToolInfo[]>();
+    for (const tool of tools) {
+      const bucket = toolsByServer.get(tool.serverName) ?? [];
+      bucket.push(projectToolToInfo(tool));
+      toolsByServer.set(tool.serverName, bucket);
+    }
+    const servers: McpServerDetail[] = [...toolsByServer.keys()].map(
+      (name) => ({
+        name,
+        authenticated: false,
+        requiresAuth: false,
+        oauthStatus: 'not-required' as const,
+        sessionAuthenticated: false,
+        tools: toolsByServer.get(name) ?? [],
+      }),
+    );
+    const detailStatus: McpDetailStatus = { servers, blockedServers: [] };
+    return {
+      mcp: {
+        details: vi.fn().mockResolvedValue(detailStatus),
+        refresh: vi.fn().mockResolvedValue(undefined),
+        status: vi.fn(),
+        listBlockedServers: () => detailStatus.blockedServers,
+        listServers: () =>
+          Object.keys(mockConfig.getMcpServers()).map((name) => ({
+            name,
+            status: readServerStatus(name),
+            config: mockConfig.getMcpServers()[name],
+          })),
+        toolsByServer: vi.fn().mockReturnValue({}),
+        auth: vi.fn(),
+        discoveryState: vi.fn().mockReturnValue('ready'),
+        authenticate: vi.fn(),
+      },
+      tools: {
+        list: vi.fn().mockReturnValue([]),
+        get: vi.fn(),
+        setEnabled: vi.fn(),
+        onConfirmationRequest: vi.fn(),
+        respondToConfirmation: vi.fn(),
+        onToolUpdate: vi.fn(),
+        setEditorCallbacks: vi.fn(),
+        keys: {} as never,
+      },
+    } as unknown as Agent;
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
     delete process.env.SANDBOX;
-    (getMCPServerStatus as Mock<typeof getMCPServerStatus>).mockReturnValue(
-      MCPServerStatus.CONNECTED,
-    );
+    readServerStatus.mockReturnValue(MCPServerStatus.CONNECTED);
     mockConfig = {
       getMcpServers: vi.fn().mockReturnValue({}),
       getBlockedMcpServers: vi.fn().mockReturnValue([]),
@@ -150,10 +154,11 @@ describe('mcpCommand', () => {
       });
 
       const tool1 = new DiscoveredMCPTool(
+        unsupportedApprovalPolicy(),
         {
           callTool: vi.fn(),
           tool: vi.fn(),
-        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[0],
+        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[1],
         'server1',
         'tool1',
         'This is tool 1 description',
@@ -168,10 +173,11 @@ describe('mcpCommand', () => {
       );
 
       const tool2 = new DiscoveredMCPTool(
+        unsupportedApprovalPolicy(),
         {
           callTool: vi.fn(),
           tool: vi.fn(),
-        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[0],
+        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[1],
         'server1',
         'tool2',
         'This is tool 2 description',
@@ -193,7 +199,10 @@ describe('mcpCommand', () => {
         ui: { reloadCommands: vi.fn() },
       });
 
-      const result = await mcpCommand.action!(testContext, 'schema');
+      const result = await registerMcpCommand(testContext).action!(
+        testContext,
+        'schema',
+      );
       assertMessageAction(result);
       const message = result.content;
 
@@ -218,10 +227,11 @@ describe('mcpCommand', () => {
       // exercising the no-parameter-schema path (createMockMCPTool always
       // supplies an object schema, which would not).
       const toolWithoutSchema = new DiscoveredMCPTool(
+        unsupportedApprovalPolicy(),
         {
           callTool: vi.fn(),
           tool: vi.fn(),
-        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[0],
+        } as unknown as ConstructorParameters<typeof DiscoveredMCPTool>[1],
         'server1',
         'tool1',
         'Tool without schema',
@@ -237,7 +247,10 @@ describe('mcpCommand', () => {
         ui: { reloadCommands: vi.fn() },
       });
 
-      const result = await mcpCommand.action!(testContext, 'schema');
+      const result = await registerMcpCommand(testContext).action!(
+        testContext,
+        'schema',
+      );
       assertMessageAction(result);
       const message = result.content;
 
@@ -272,7 +285,10 @@ describe('mcpCommand', () => {
     });
 
     it('should not treat the removed "descriptions" spelling as "desc"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'descriptions');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'descriptions',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -281,7 +297,10 @@ describe('mcpCommand', () => {
     });
 
     it('should not treat the removed "nodescriptions" spelling as "nodesc"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'nodescriptions');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'nodescriptions',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -290,14 +309,20 @@ describe('mcpCommand', () => {
     });
 
     it('should handle mixed case arguments', async () => {
-      const result = await mcpCommand.action!(mockContext, 'DESC');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'DESC',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('Test tool');
       expect(result.content).toContain('Server description');
     });
 
     it('should handle multiple arguments - "schema desc"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'schema desc');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'schema desc',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('Test tool');
       expect(result.content).toContain('Server description');
@@ -305,7 +330,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle multiple arguments - "desc schema"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'desc schema');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'desc schema',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('Test tool');
       expect(result.content).toContain('Server description');
@@ -313,7 +341,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle "schema" alone showing descriptions', async () => {
-      const result = await mcpCommand.action!(mockContext, 'schema');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'schema',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('Test tool');
       expect(result.content).toContain('Server description');
@@ -321,7 +352,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle "nodesc" overriding "schema" - "schema nodesc"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'schema nodesc');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'schema nodesc',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -330,7 +364,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle "nodesc" overriding "desc" - "desc nodesc"', async () => {
-      const result = await mcpCommand.action!(mockContext, 'desc nodesc');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'desc nodesc',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -339,7 +376,7 @@ describe('mcpCommand', () => {
     });
 
     it('should handle "nodesc" overriding both "desc" and "schema" - "desc schema nodesc"', async () => {
-      const result = await mcpCommand.action!(
+      const result = await registerMcpCommand(mockContext).action!(
         mockContext,
         'desc schema nodesc',
       );
@@ -351,7 +388,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle extra whitespace in arguments', async () => {
-      const result = await mcpCommand.action!(mockContext, '  desc   schema  ');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        '  desc   schema  ',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('Test tool');
       expect(result.content).toContain('Server description');
@@ -359,7 +399,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle empty arguments gracefully', async () => {
-      const result = await mcpCommand.action!(mockContext, '');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -368,7 +411,10 @@ describe('mcpCommand', () => {
     });
 
     it('should handle unknown arguments gracefully', async () => {
-      const result = await mcpCommand.action!(mockContext, 'unknown arg');
+      const result = await registerMcpCommand(mockContext).action!(
+        mockContext,
+        'unknown arg',
+      );
       assertMessageAction(result);
       expect(result.content).not.toContain('Test tool');
       expect(result.content).not.toContain('Server description');
@@ -388,7 +434,10 @@ describe('mcpCommand', () => {
         ui: { reloadCommands: vi.fn() },
       });
 
-      const result = await mcpCommand.action!(testContext, '');
+      const result = await registerMcpCommand(testContext).action!(
+        testContext,
+        '',
+      );
       expect(result).toStrictEqual({
         type: 'message',
         messageType: 'info',
@@ -408,7 +457,10 @@ describe('mcpCommand', () => {
         ui: { reloadCommands: vi.fn() },
       });
 
-      const result = await mcpCommand.action!(testContext, '');
+      const result = await registerMcpCommand(testContext).action!(
+        testContext,
+        '',
+      );
       assertMessageAction(result);
       expect(result.content).toContain('server-with-dashes');
       expect(result.content).toContain('server_with_underscores');

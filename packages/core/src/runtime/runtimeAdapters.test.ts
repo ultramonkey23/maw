@@ -1,36 +1,65 @@
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { assembleTaskSchemaPolicy } from '../config/task-schema-policy-assembly.js';
+
+import { RuntimePolicyOwner } from '@vybestack/llxprt-code-core/policy/policy-owner.js';
 
 import { SettingsService } from '@vybestack/llxprt-code-settings';
-import { describe, it, expect, vi } from 'bun:test';
+import { describe, it, expect, vi, afterEach } from 'bun:test';
 import {
+  NoActiveProviderError,
   createProviderAdapterFromManager,
   createToolRegistryViewFromRegistry,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
 } from './runtimeAdapters.js';
 import type { RuntimeProviderManager } from './contracts/RuntimeProviderManager.js';
 import type { RuntimeProvider } from './contracts/RuntimeProvider.js';
+import type { ProviderKeyStorageLike } from '@vybestack/llxprt-code-storage';
 import { ToolRegistry } from '@vybestack/llxprt-code-tools';
 import { MockTool } from '@vybestack/llxprt-code-test-utils/core/tools.js';
-import {
-  makeFakeConfig,
-  getTestRuntimeMessageBus,
-} from '../__tests__/config-test-helpers.js';
+import { makeFakeConfig } from '../__tests__/config-test-helpers.js';
 import * as loggers from '../telemetry/loggers.js';
 
 /**
  * Minimal infrastructure double implementing the RuntimeProviderManager contract.
  * This is infrastructure for the adapter under test, NOT the component under test.
  */
+class MemoryProviderKeys implements ProviderKeyStorageLike {
+  private readonly keys = new Map<string, string>();
+
+  async saveKey(name: string, apiKey: string): Promise<void> {
+    this.keys.set(name, apiKey);
+  }
+
+  async getKey(name: string): Promise<string | null> {
+    return this.keys.get(name) ?? null;
+  }
+
+  async deleteKey(name: string): Promise<boolean> {
+    return this.keys.delete(name);
+  }
+
+  async listKeys(): Promise<string[]> {
+    return [...this.keys.keys()];
+  }
+
+  async hasKey(name: string): Promise<boolean> {
+    return this.keys.has(name);
+  }
+}
+
 function createManagerDouble(
   providersByName: Record<string, RuntimeProvider>,
   activeName?: string,
+  providerKeys: ProviderKeyStorageLike = new MemoryProviderKeys(),
 ): RuntimeProviderManager {
   let active = activeName;
   return {
+    getProviderKeys: () => providerKeys,
     getActiveProvider: () =>
       active ? (providersByName[active] ?? undefined) : undefined,
     getActiveProviderName: () => active,
@@ -41,6 +70,8 @@ function createManagerDouble(
     listProviders: () => Object.keys(providersByName),
     getProviderByName: (name: string) => providersByName[name],
     registerProvider: () => {},
+    checkpointProviderRegistry: () => () => {},
+    setRuntimeContext: () => {},
     getProviderMetrics: () => ({}),
     getSessionTokenUsage: () => ({
       input: 0,
@@ -95,10 +126,11 @@ describe('createProviderAdapterFromManager', () => {
       expect(adapter.getActiveProvider()).toBe(provider);
     });
 
-    it('throws when the manager has no active provider', () => {
+    it('throws NoActiveProviderError when the manager has no active provider', () => {
       const manager = createManagerDouble({}, undefined);
       const adapter = createProviderAdapterFromManager(manager);
 
+      expect(() => adapter.getActiveProvider()).toThrow(NoActiveProviderError);
       expect(() => adapter.getActiveProvider()).toThrow(
         'AgentRuntimeContext provider adapter requires an active provider.',
       );
@@ -120,7 +152,29 @@ describe('createProviderAdapterFromManager', () => {
     });
   });
 
+  describe('getProviderKeys', () => {
+    it('returns the key storage held by the manager contract', async () => {
+      const keys = new MemoryProviderKeys();
+      await keys.saveKey('shared-name', 'manager-held-key');
+      const adapter = createProviderAdapterFromManager(
+        createManagerDouble({}, undefined, keys),
+      );
+
+      expect(adapter.getProviderKeys()).toBe(keys);
+      expect(await adapter.getProviderKeys().getKey('shared-name')).toBe(
+        'manager-held-key',
+      );
+    });
+  });
+
   describe('when no manager is provided', () => {
+    it('getProviderKeys throws a descriptive error', () => {
+      const adapter = createProviderAdapterFromManager(undefined);
+      expect(() => adapter.getProviderKeys()).toThrow(
+        'AgentRuntimeContext provider adapter requires a RuntimeProviderManager instance.',
+      );
+    });
+
     it('getProviderByName throws a descriptive error', () => {
       const adapter = createProviderAdapterFromManager(undefined);
       expect(() => adapter.getProviderByName!('openai')).toThrow(
@@ -128,10 +182,13 @@ describe('createProviderAdapterFromManager', () => {
       );
     });
 
-    it('getActiveProvider throws a descriptive error', () => {
+    it('getActiveProvider throws a descriptive wiring error, not NoActiveProviderError', () => {
       const adapter = createProviderAdapterFromManager(undefined);
       expect(() => adapter.getActiveProvider()).toThrow(
         'AgentRuntimeContext provider adapter requires a RuntimeProviderManager instance.',
+      );
+      expect(() => adapter.getActiveProvider()).not.toThrow(
+        NoActiveProviderError,
       );
     });
 
@@ -145,12 +202,18 @@ describe('createProviderAdapterFromManager', () => {
 });
 
 describe('createToolRegistryViewFromRegistry', () => {
+  const policyOwners: RuntimePolicyOwner[] = [];
+  afterEach(async () => {
+    for (const owner of policyOwners.splice(0)) await owner.dispose();
+  });
   function createRegistryWithTools(): ToolRegistry {
     const config = makeFakeConfig();
+    const policyOwner = new RuntimePolicyOwner(config);
+    policyOwners.push(policyOwner);
     const registry = new ToolRegistry(
       config as never,
-      getTestRuntimeMessageBus(config),
-      new SettingsService(),
+      policyOwner.session.messageBus,
+      assembleTaskSchemaPolicy(new SettingsService()),
     );
     registry.registerTool(
       new MockTool(
@@ -176,7 +239,15 @@ describe('createToolRegistryViewFromRegistry', () => {
     expect(metadata!.parameterSchema!.type).toBe('object');
     // Verify the schema is sourced from the tool's actual parameter schema,
     // not a generic stub — check the MockTool's declared param property.
-    expect(metadata!.parameterSchema!.properties?.['param']).toMatchObject({
+    const properties = metadata!.parameterSchema!.properties;
+    if (
+      properties === undefined ||
+      properties === null ||
+      typeof properties !== 'object' ||
+      !('param' in properties)
+    )
+      throw new Error('Expected parameter schema');
+    expect(properties.param).toMatchObject({
       type: 'string',
     });
   });
@@ -194,7 +265,7 @@ describe('createToolRegistryViewFromRegistry', () => {
   });
 });
 
-describe('createTelemetryAdapterFromConfig', () => {
+describe('createTelemetryAdapter', () => {
   function captureLogCalls(): ReturnType<typeof vi.fn> {
     const fn = vi.fn();
     vi.spyOn(loggers, 'logApiResponse').mockImplementation(fn);
@@ -211,7 +282,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('passes through a caller-provided attemptId in the response adapter', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({
       model: 'test-model',
       durationMs: 100,
@@ -225,7 +304,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('trims whitespace from a padded response attemptId', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({
       model: 'test-model',
       durationMs: 100,
@@ -239,7 +326,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when response attemptId is undefined', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({ model: 'test-model', durationMs: 100 });
 
     expect(spy).toHaveBeenCalledTimes(1);
@@ -253,7 +348,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when response attemptId is empty string', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({
       model: 'test-model',
       durationMs: 100,
@@ -269,7 +372,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when response attemptId is whitespace-only', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({
       model: 'test-model',
       durationMs: 100,
@@ -285,7 +396,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('maps neutral UsageStats onto nonzero usage_data token counts #2627', () => {
     const spy = captureLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiResponse({
       model: 'test-model',
       durationMs: 100,
@@ -310,7 +429,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('passes through a caller-provided attemptId in the error adapter', () => {
     const spy = captureErrorLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiError({
       model: 'test-model',
       durationMs: 100,
@@ -325,7 +452,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('trims whitespace from a padded error attemptId', () => {
     const spy = captureErrorLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiError({
       model: 'test-model',
       durationMs: 100,
@@ -340,7 +475,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when error attemptId is undefined', () => {
     const spy = captureErrorLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiError({
       model: 'test-model',
       durationMs: 100,
@@ -356,7 +499,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when error attemptId is empty string', () => {
     const spy = captureErrorLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiError({
       model: 'test-model',
       durationMs: 100,
@@ -373,7 +524,15 @@ describe('createTelemetryAdapterFromConfig', () => {
 
   it('generates a UUID when error attemptId is whitespace-only', () => {
     const spy = captureErrorLogCalls();
-    const adapter = createTelemetryAdapterFromConfig(baseConfig);
+    const adapter = createTelemetryAdapter(
+      baseConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'runtime-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
+    );
     adapter.logApiError({
       model: 'test-model',
       durationMs: 100,

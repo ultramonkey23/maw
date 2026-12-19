@@ -6,7 +6,7 @@
 
 import type { LiveOutputUpdate } from '@vybestack/llxprt-code-tools';
 import { createStreamNormalizer } from '@vybestack/llxprt-code-tools/utils/textDelta.js';
-import type { SubAgentScope } from '../core/subagent.js';
+import type { ChildTaskRun } from '../core/subagentOrchestrator.js';
 import type { startTaskHeartbeat, TaskHeartbeat } from './taskHeartbeat.js';
 
 /**
@@ -17,6 +17,24 @@ import type { startTaskHeartbeat, TaskHeartbeat } from './taskHeartbeat.js';
 export interface TaskStreamingHandle {
   emitClosingSubagentTag: () => void;
   heartbeat: TaskHeartbeat;
+}
+
+/** Installs an output-reset relay while preserving and later restoring its owner. */
+export function installTaskOutputResetRelay(
+  scope: ChildTaskRun,
+  onReset: () => void,
+): () => void {
+  const existingResetHandler = scope.onOutputReset;
+  const resetRelay = (): void => {
+    onReset();
+    existingResetHandler?.();
+  };
+  scope.onOutputReset = resetRelay;
+  return (): void => {
+    if (scope.onOutputReset === resetRelay) {
+      scope.onOutputReset = existingResetHandler;
+    }
+  };
 }
 
 /**
@@ -58,7 +76,7 @@ function escapeXmlAttributeValue(value: string): string {
 export function setupTaskStreaming(
   subagentName: string,
   agentId: string,
-  scope: SubAgentScope,
+  scope: ChildTaskRun,
   updateOutput: ((update: LiveOutputUpdate) => void) | undefined,
   startHeartbeat: typeof startTaskHeartbeat,
 ): TaskStreamingHandle {
@@ -66,7 +84,7 @@ export function setupTaskStreaming(
   const escapedAgentId = escapeXmlAttributeValue(agentId);
   let xmlOutputOpen = false;
   let restoreScopeHandler: (() => void) | undefined;
-  const normalizer = createStreamNormalizer();
+  let normalizer = createStreamNormalizer();
   const emitAppend = (data: string): void => {
     updateOutput?.({ mode: 'append', data });
   };
@@ -91,6 +109,17 @@ export function setupTaskStreaming(
     xmlOutputOpen = true;
 
     const existingHandler = scope.onMessage;
+    const restoreResetHandler = installTaskOutputResetRelay(scope, () => {
+      if (xmlOutputOpen) {
+        // Published progress is append-only. Mark its invalidation explicitly
+        // and discard any pending CR so it cannot join the replacement attempt.
+        normalizer = createStreamNormalizer();
+        heartbeat.reset();
+        emitAppend(
+          '\n[Subagent response interrupted. Previous attempt output is abandoned; retrying.]\n',
+        );
+      }
+    });
     const relay = (message: string): void => {
       if (xmlOutputOpen) {
         heartbeat.reset();
@@ -107,6 +136,7 @@ export function setupTaskStreaming(
       if (scope.onMessage === relay) {
         scope.onMessage = existingHandler;
       }
+      restoreResetHandler();
     };
     scope.onMessage = relay;
   }

@@ -1,3 +1,4 @@
+import { captureResponsesTestRequest } from '../responses-request.test-helpers.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -53,6 +54,10 @@ import {
   buildOptions,
   metadataOf,
 } from './codexStateful.test-helpers.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 interface FunctionItem {
   readonly type?: string;
@@ -126,7 +131,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         ];
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents),
+            captureResponsesTestRequest(
+              buildOptions(contents),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -168,7 +176,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         };
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents, ephemerals),
+            captureResponsesTestRequest(
+              buildOptions(contents, ephemerals),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -208,7 +219,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         ];
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents),
+            captureResponsesTestRequest(
+              buildOptions(contents),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -252,7 +266,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         };
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents, ephemerals),
+            captureResponsesTestRequest(
+              buildOptions(contents, ephemerals),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -294,7 +311,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         };
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents, ephemerals),
+            captureResponsesTestRequest(
+              buildOptions(contents, ephemerals),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -323,7 +343,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         ];
         const messages = await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents, { 'responses-stateful': false }),
+            captureResponsesTestRequest(
+              buildOptions(contents, { 'responses-stateful': false }),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -380,7 +403,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         ];
         await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(contents),
+            captureResponsesTestRequest(
+              buildOptions(contents),
+              buildDeps({ getWebSocketTransport: () => transport }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport }),
           ),
         );
@@ -432,7 +458,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         ];
         const turn1Output = await drainHarness(
           executeOpenAIResponsesRequest(
-            buildOptions(turn1Contents),
+            captureResponsesTestRequest(
+              buildOptions(turn1Contents),
+              buildDeps({ getWebSocketTransport: () => transport1 }),
+            ),
             buildDeps({ getWebSocketTransport: () => transport1 }),
           ),
         );
@@ -478,7 +507,10 @@ describe('OpenAIResponsesProvider Codex stateful — chain invalidation, request
         try {
           await drainHarness(
             executeOpenAIResponsesRequest(
-              buildOptions(turn2Contents),
+              captureResponsesTestRequest(
+                buildOptions(turn2Contents),
+                buildDeps({ getWebSocketTransport: () => transport2 }),
+              ),
               buildDeps({ getWebSocketTransport: () => transport2 }),
             ),
           );
@@ -538,7 +570,7 @@ class TestableCodexProvider extends OpenAIResponsesProvider {
 
   constructor(oauthManager: OAuthManager) {
     super(
-      'codex-api-key',
+      'codex-token',
       CODEX_BASE_URL,
       undefined,
       oauthManager,
@@ -573,13 +605,13 @@ describe('OpenAIResponsesProvider Codex stateful provider-level remediation @iss
     ];
 
     const runtime = createProviderRuntimeContext({
-      settingsService: settings,
       runtimeId: TEST_RUNTIME_ID,
-      config: createRuntimeConfigStub(settings),
     });
     const invocation = createRuntimeInvocationContext({
-      runtime,
-      settings,
+      fetch: requestFetch,
+      runtimeId: runtime.runtimeId,
+      runtimeMetadata: runtime.metadata,
+
       providerName: provider.name,
       ephemeralsSnapshot: { 'responses-stateful': false },
     });

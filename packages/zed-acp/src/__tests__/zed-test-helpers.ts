@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { installZedFilesystemFixture } from './zed-filesystem-fixture.js';
+const fixtureFilesystem = installZedFilesystemFixture();
+
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 import { vi, type Mock } from 'bun:test';
 import type * as acp from '@agentclientprotocol/sdk';
 import type { AgentEvent, Agent } from '@vybestack/llxprt-code-agents';
@@ -13,7 +18,7 @@ import {
 } from '@vybestack/llxprt-code-tools';
 import type { ApprovalMode, Config } from '@vybestack/llxprt-code-core';
 
-import { Session } from '../zedIntegration.js';
+import { Session } from '../zed-session.js';
 
 export type ConfirmationCapture = {
   confirmationId: string;
@@ -30,7 +35,12 @@ export function buildScriptedAgent(
   confirmations: ConfirmationCapture[];
 } {
   const confirmations: ConfirmationCapture[] = [];
+  const settingsOwner = new SessionSettingsOwner(new SettingsService());
   const agent = {
+    getModel: () => 'scripted-agent-model',
+    getEphemeralSetting: (key: string) => settingsOwner.readNamedParameter(key),
+    setEphemeralSetting: (key: string, value: unknown) =>
+      settingsOwner.writeUserParameter(key, value),
     async *stream(_input: unknown, _opts?: unknown): AsyncIterable<AgentEvent> {
       for (const e of nextEvents()) {
         yield e;
@@ -38,7 +48,11 @@ export function buildScriptedAgent(
     },
     getApprovalMode: (): ApprovalMode => 'default' as ApprovalMode,
     setApprovalMode: vi.fn(),
-    dispose: vi.fn().mockResolvedValue(undefined),
+    session: {
+      getRecordingTitle: () => undefined,
+      recordRecordingTitle: async () => undefined,
+    },
+    dispose: vi.fn(async () => settingsOwner.dispose()),
     tools: {
       get: (name: string) =>
         Object.hasOwn(toolKinds, name) ? { kind: toolKinds[name] } : undefined,
@@ -81,7 +95,12 @@ export function buildBlockingScriptedAgent(
   confirmations: ConfirmationCapture[];
 } {
   const confirmations: ConfirmationCapture[] = [];
+  const settingsOwner = new SessionSettingsOwner(new SettingsService());
   const agent = {
+    getModel: () => 'scripted-agent-model',
+    getEphemeralSetting: (key: string) => settingsOwner.readNamedParameter(key),
+    setEphemeralSetting: (key: string, value: unknown) =>
+      settingsOwner.writeUserParameter(key, value),
     async *stream(_input: unknown, opts?: unknown): AsyncIterable<AgentEvent> {
       for (const e of nextEvents()) {
         yield e;
@@ -100,7 +119,11 @@ export function buildBlockingScriptedAgent(
     },
     getApprovalMode: (): ApprovalMode => 'default' as ApprovalMode,
     setApprovalMode: vi.fn(),
-    dispose: vi.fn().mockResolvedValue(undefined),
+    session: {
+      getRecordingTitle: () => undefined,
+      recordRecordingTitle: async () => undefined,
+    },
+    dispose: vi.fn(async () => settingsOwner.dispose()),
     tools: {
       get: (name: string) =>
         Object.hasOwn(toolKinds, name) ? { kind: toolKinds[name] } : undefined,
@@ -538,21 +561,18 @@ export function buildMinimalConfig(): Config {
     getDebugMode: () => false,
     getApprovalMode: () => 'default' as ApprovalMode,
     setApprovalMode: () => {},
-    getTargetDir: () => '/project',
-    getProjectRoot: () => '/project',
-    getFileService: () => ({ shouldIgnoreFile: () => false }),
+    getTargetDir: () => process.cwd(),
+    getProjectRoot: () => process.cwd(),
     getFileFilteringOptions: () => ({
       respectGitIgnore: true,
       respectLlxprtIgnore: true,
     }),
     getEnableRecursiveFileSearch: () => false,
-    getFileSystemService: () => ({ readTextFile: async () => '' }),
     getMaxSessionTurns: () => 50,
     // usage_update path (issue #1607): sendUsageUpdate resolves the context
     // window via resolveEffectiveContextLimit(model, userLimit, providerLimit).
     getModel: () => 'test-model',
     getContentGeneratorConfig: () => undefined,
-    getSessionRecordingService: () => undefined,
   } as unknown as Config;
 }
 
@@ -561,12 +581,56 @@ export function createSession(
   connection: RecordingConnection,
   config: Config = buildMinimalConfig(),
 ): Session {
-  return new Session(
-    'test-session-id',
-    agent,
-    config,
-    connection as unknown as acp.AgentSideConnection,
-  );
+  const filesystem = fixtureFilesystem();
+  return new Session({
+    id: 'test-session-id',
+    streamTurn: (input, options) => agent.stream(input, options),
+    readModel: () => agent.getModel(),
+    selectModel: (model) => agent.setModel(model),
+    listModels: () => agent.listAvailableModels(),
+    readContextLimit: () => agent.getProviderContextLimit(),
+    readApprovalMode: () => agent.getApprovalMode(),
+    writeApprovalMode: (mode) => agent.setApprovalMode(mode),
+    readHistory: () => agent.getHistory(),
+    compressHistory: (options) => agent.compress(options),
+    retireAgent: () => agent.dispose(),
+    lookupTool: (name) => agent.tools.get(name),
+    listTools: () => agent.tools.list(),
+    replyConfirmation: (id, decision, payload, requiresConfirmation) =>
+      agent.tools.respondToConfirmation(
+        id,
+        decision,
+        payload,
+        requiresConfirmation,
+      ),
+    readTitle: () => agent.session.getRecordingTitle(),
+    writeTitle: (title) => agent.session.recordRecordingTitle(title),
+    readMemoryFiles: () => agent.memory.getFilePaths(),
+    listProfiles: () => agent.profiles.list(),
+    listTasks: () => agent.tasks.list(),
+    readProjectRoot: config.getProjectRoot.bind(config),
+    readMaxTurns: config.getMaxSessionTurns.bind(config),
+    readDebugMode: config.getDebugMode.bind(config),
+    readFiltering: config.getFileFilteringOptions.bind(config),
+    readTargetDir: config.getTargetDir.bind(config),
+    readRecursiveSearch: config.getEnableRecursiveFileSearch.bind(config),
+    readTextFile: filesystem.files.readTextFile.bind(filesystem.files),
+    shouldIgnoreFile: filesystem.ignore.shouldIgnoreFile.bind(
+      filesystem.ignore,
+    ),
+    readIgnorePatterns: filesystem.ignore.getCoreIgnorePatterns.bind(
+      filesystem.ignore,
+    ),
+    readSetting: agent.getEphemeralSetting.bind(agent),
+    writeSetting: agent.setEphemeralSetting.bind(agent),
+    subscribeModelChanges: (listener) =>
+      new SessionSettingsOwner(new SettingsService()).subscribeModelChanges(
+        listener,
+      ),
+    connection: connection as unknown as acp.AgentSideConnection,
+    configOptionsEnabled: false,
+    terminals: null,
+  });
 }
 
 export async function runPrompt(session: Session): Promise<acp.PromptResponse> {

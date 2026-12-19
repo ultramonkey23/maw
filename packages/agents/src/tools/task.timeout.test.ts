@@ -1,3 +1,4 @@
+import { createTaskPolicyFixture } from './__tests__/task-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -9,17 +10,17 @@
  * Sibling to task.test.ts (split to avoid file-level max-lines disable).
  */
 
-import { advanceTimersByTimeAsync } from '@vybestack/llxprt-code-test-utils';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
-import { TaskTool } from './task.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
 import {
   ContextState,
   SubagentTerminateMode,
 } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { advanceTimersByTimeAsync } from '@vybestack/llxprt-code-test-utils';
 import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
+import { TaskTool } from './task.js';
 
 describe('TaskTool', () => {
   let config: Config;
@@ -68,8 +69,13 @@ describe('TaskTool', () => {
         }),
       } as unknown as Config;
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': 120,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
       });
 
       const invocation = tool.build({
@@ -126,8 +132,13 @@ describe('TaskTool', () => {
       } as unknown as Config;
 
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': 120,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
       });
 
       const invocation = tool.build({
@@ -194,8 +205,13 @@ describe('TaskTool', () => {
         }),
       } as unknown as Config;
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': 120,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
       });
 
       const invocation = tool.build({
@@ -254,8 +270,13 @@ describe('TaskTool', () => {
         }),
       } as unknown as Config;
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': -1,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
       });
 
       const invocation = tool.build({
@@ -322,8 +343,13 @@ describe('TaskTool', () => {
         }),
       } as unknown as Config;
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': 120,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
         isInteractiveEnvironment: () => true,
       });
 
@@ -387,8 +413,13 @@ describe('TaskTool', () => {
         }),
       } as unknown as Config;
       const tool = new TaskTool(configWithSettings, {
+        ...createTaskPolicyFixture({
+          'task-default-timeout-seconds': 60,
+          'task-max-timeout-seconds': 120,
+        }),
+
         messageBus: new MessageBus(),
-        orchestratorFactory: () => orchestrator,
+        launchChild: (request, signal) => orchestrator.launch(request, signal),
       });
 
       const abortController = new AbortController();
@@ -412,8 +443,10 @@ describe('TaskTool', () => {
 
   it('validates required parameters', () => {
     const tool = new TaskTool(config, {
+      ...createTaskPolicyFixture({}),
+
       messageBus: new MessageBus(),
-      orchestratorFactory: () => {
+      launchChild: async () => {
         throw new Error('should not be called');
       },
     });

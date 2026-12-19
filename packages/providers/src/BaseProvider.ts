@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import {
+  readInvocationPolicyRecord,
+  readInvocationPolicyValue,
+} from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import { composeProviderOwner, type ProviderOwner } from './providerOwner.js';
+import { copyProviderRequestOptions } from './requestAdmission.js';
+import { matchOAuthAttempt } from './auth/oauthAttemptBinding.js';
 /**
  * Base provider class with authentication precedence logic
  */
@@ -22,34 +31,48 @@ import {
 import { type IModel } from './IModel.js';
 import { type IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import { firstTruthyString } from './utils/falsyFallback.js';
+import {
+  captureProviderDefaults,
+  extractModelParams,
+  isFalsyLikeValue,
+  type ProviderSettings,
+} from './utils/provider-settings.js';
+export type { ProviderSettings } from './utils/provider-settings.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 // @plan:PLAN-20260608-ISSUE1586.P15 — auth types from auth package
 import {
-  type AuthPrecedenceConfig,
-  type CredentialResolutionError,
+  CredentialResolutionError,
+  type CredentialResolutionErrorKind,
   type OAuthManager,
   type IProviderKeyStorage,
 } from '@vybestack/llxprt-code-auth';
-import { AuthPrecedenceResolver } from '@vybestack/llxprt-code-auth/precedence.js';
-import { createProviderKeyStorage } from './auth/proxy/credential-store-factory.js';
+import { createCredentialResolutionError } from './utils/credentialResolutionError.js';
+import type { AuthPrecedenceResolver } from '@vybestack/llxprt-code-auth/precedence.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { type IProviderConfig } from './types/IProviderConfig.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import type { RuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import {
+  captureInvocationEphemerals,
+  type RuntimeInvocationContext,
+} from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import {
-  assertProviderRuntimeContext,
+  createProviderAuthResolver,
+  assertProviderRequestData,
+  isRuntimeInvocationContext,
   normalizeProviderGenerateChatOptions,
-  resolveGenerateChatSettings,
 } from './BaseProviderNormalization.js';
 import { getProviderCustomHeaders } from './customHeaders.js';
-import { MissingProviderRuntimeError } from './errors.js';
 import type {
   ProviderTelemetryContext,
+  RequestCredential,
   ResolvedAuthToken,
   UserMemoryInput,
 } from './types/providerRuntime.js';
-import { resolveRuntimeAuthToken } from './utils/authToken.js';
+import {
+  resolveRuntimeAuthCredential,
+  resolveRuntimeAuthToken,
+  toRequestCredential,
+} from './utils/authToken.js';
 import { debugLogger } from '@vybestack/llxprt-code-core/utils/debugLogger.js';
 
 export interface BaseProviderConfig {
@@ -68,19 +91,13 @@ export interface BaseProviderConfig {
   // Override for supportsOAuth when method can't be used in constructor
   supportsOAuth?: boolean;
 
-  // Named API key storage used to resolve `auth-key-name` references.
-  // Optional DI seam: when omitted, BaseProvider falls back to the sanctioned
-  // createProviderKeyStorage() factory, which routes through the credential
-  // proxy inside a sandbox and direct storage on the host.
+  // Named keys are supplied by the credential owner, never acquired ambiently.
   providerKeyStorage?: IProviderKeyStorage;
   mediaTransportCapabilities?: ProviderMediaTransportCapabilities;
 }
 
 export interface NormalizedGenerateChatOptions extends GenerateChatOptions {
-  settings: SettingsService;
-  config?: Config;
   userMemory?: UserMemoryInput; // @plan PLAN-20251023-STATELESS-HARDENING.P08: User memory from runtime context
-  runtime?: ProviderRuntimeContext;
   invocation: RuntimeInvocationContext;
   tools?: ProviderToolset;
   metadata: Record<string, unknown>;
@@ -95,6 +112,10 @@ export interface NormalizedGenerateChatOptions extends GenerateChatOptions {
     streaming?: boolean;
   };
 }
+// Left undefined, the OpenAI, Anthropic and Google SDKs would substitute the
+// global fetch, so an unbound provider gets a transport that refuses instead.
+const unboundProviderFetch: NetworkFetch = () =>
+  Promise.reject(new Error('Provider request requires the owner transport'));
 
 /**
  * Abstract base provider class that implements authentication precedence logic
@@ -110,22 +131,16 @@ export abstract class BaseProvider implements IProvider {
    * @requirement REQ-SP-001
    * @pseudocode provider-invocation.md lines 8-15
    */
-  private defaultSettingsService: SettingsService | undefined;
-  private defaultConfig?: Config;
+  protected requestMediaResolver?: RequestMediaResolutionService;
+  protected requestMediaBudgetBytes?: number;
+  protected requestAuthentication?: ProviderOwner['readAuthentication'];
+  private owner: ProviderOwner;
   private readonly mediaTransportCapabilities: ProviderMediaTransportCapabilities;
   private readonly activeCallContext =
     new AsyncLocalStorage<NormalizedGenerateChatOptions>();
 
   // Callback for tracking throttle wait times (set by LoggingProviderWrapper)
   protected throttleTracker?: (waitTimeMs: number) => void;
-
-  protected get globalConfig(): Config | undefined {
-    return this.defaultConfig;
-  }
-
-  protected set globalConfig(config: Config | undefined) {
-    this.defaultConfig = config;
-  }
 
   constructor(
     config: BaseProviderConfig,
@@ -136,7 +151,6 @@ export abstract class BaseProvider implements IProvider {
     this.name = config.name;
     this.baseProviderConfig = config;
     this.providerConfig = providerConfig;
-    this.defaultConfig = globalConfig;
     this.mediaTransportCapabilities = copyMediaTransportCapabilities(
       config.mediaTransportCapabilities ??
         conservativeMediaTransportCapabilities(),
@@ -144,33 +158,47 @@ export abstract class BaseProvider implements IProvider {
 
     const fallbackSettingsService = settingsService ?? new SettingsService();
 
-    this.defaultSettingsService = fallbackSettingsService;
+    this.authResolver = createProviderAuthResolver(
+      config,
+      this.supportsOAuth(),
+      fallbackSettingsService,
+      config.providerKeyStorage,
+    );
+    this.owner = composeProviderOwner(
+      this.name,
+      fallbackSettingsService,
+      () => this.authResolver,
+    );
+  }
+  protected readonly requestFetch: NetworkFetch = unboundProviderFetch;
 
-    const precedenceConfig: AuthPrecedenceConfig = {
-      apiKey: config.apiKey,
-      envKeyNames: config.envKeyNames ?? [],
-      isOAuthEnabled: config.isOAuthEnabled ?? false,
-      // Use supportsOAuth from config if provided (for cases where method can't be used in constructor)
-      supportsOAuth: config.supportsOAuth ?? this.supportsOAuth(),
-      oauthProvider: config.oauthProvider,
-      providerId: this.name,
-    };
-
-    // @plan:PLAN-20260608-ISSUE1586.P15 — options-object constructor (unified with C-CB-06/C-CB-09)
-    // SettingsService satisfies ISettingsService by structural typing.
-    // providerKeyStorage is injected so the resolver can resolve named keys
-    // (`auth-key-name`) on its own. The sanctioned factory is used as the
-    // fallback so named-key resolution routes through the credential proxy
-    // inside a sandbox (when LLXPRT_CREDENTIAL_SOCKET is set) and falls back
-    // to direct storage on the host. Callers may still inject their own
-    // storage via config.providerKeyStorage.
-    this.authResolver = new AuthPrecedenceResolver(precedenceConfig, {
-      oauthManager: config.oauthManager,
-      settingsService: fallbackSettingsService,
-      providerKeyStorage:
-        config.providerKeyStorage ?? createProviderKeyStorage(),
+  bindOwnerAuthentication(
+    settings: SettingsService,
+    readFetch: () => NetworkFetch,
+    providerKeyStorage?: IProviderKeyStorage,
+  ): this {
+    const resolver =
+      providerKeyStorage === undefined
+        ? this.authResolver
+        : createProviderAuthResolver(
+            this.baseProviderConfig,
+            this.supportsOAuth(),
+            settings,
+            this.baseProviderConfig.providerKeyStorage ?? providerKeyStorage,
+          );
+    const owner = composeProviderOwner(this.name, settings, () => resolver);
+    const readAuthentication = owner.captureAuthentication();
+    return new Proxy(this, {
+      get(target, property, receiver): unknown {
+        if (property === 'owner') return owner;
+        if (property === 'authResolver') return resolver;
+        if (property === 'requestFetch') return readFetch();
+        if (property === 'requestAuthentication') return readAuthentication;
+        return Reflect.get(target, property, receiver);
+      },
     });
   }
+
   getMediaTransportCapabilities(): ProviderMediaTransportCapabilities {
     return copyMediaTransportCapabilities(this.mediaTransportCapabilities);
   }
@@ -187,8 +215,11 @@ export abstract class BaseProvider implements IProvider {
     if (!settingsService) {
       return;
     }
-    this.defaultSettingsService = settingsService;
-    this.authResolver.setSettingsService(settingsService);
+    this.owner = composeProviderOwner(
+      this.name,
+      settingsService,
+      () => this.authResolver,
+    );
   }
 
   /**
@@ -198,27 +229,6 @@ export abstract class BaseProvider implements IProvider {
    * @requirement:REQ-SP4-001
    * @pseudocode base-provider-call-contract.md lines 1-3
    */
-  protected resolveSettingsService(): SettingsService {
-    const activeOptions = this.activeCallContext.getStore();
-    if (activeOptions?.settings) {
-      return activeOptions.settings;
-    }
-
-    const settings = this.defaultSettingsService;
-    if (settings) {
-      return settings;
-    }
-
-    throw new MissingProviderRuntimeError({
-      providerKey: `BaseProvider.${this.name}`,
-      missingFields: ['settings'],
-      stage: 'resolveSettingsService',
-      metadata: {
-        requirement: 'REQ-SP4-001',
-        hint: 'Provider runtime guard expects ProviderManager to set runtime settings.',
-      },
-    });
-  }
 
   /**
    * Set throttle tracking callback (used by LoggingProviderWrapper)
@@ -246,8 +256,7 @@ export abstract class BaseProvider implements IProvider {
     if (activeOptions) {
       return activeOptions.resolved.baseURL;
     }
-    const settingsService = this.resolveSettingsService();
-    return this.computeBaseURL(settingsService);
+    return this.computeBaseURL(this.owner.capturePolicy());
   }
 
   /**
@@ -266,7 +275,7 @@ export abstract class BaseProvider implements IProvider {
     if (options === undefined) {
       return this.getBaseURL();
     }
-    return options.resolved.baseURL ?? this.computeBaseURL(options.settings);
+    return options.resolved.baseURL;
   }
 
   /**
@@ -284,11 +293,12 @@ export abstract class BaseProvider implements IProvider {
     if (activeOptions) {
       return activeOptions.resolved.model;
     }
-    const settingsService = this.resolveSettingsService();
-    return this.computeModel(settingsService);
+    return this.computeModel(this.owner.capturePolicy());
   }
 
-  private computeBaseURL(settingsService: SettingsService): string | undefined {
+  private computeBaseURL(
+    policy: Readonly<Record<string, unknown>>,
+  ): string | undefined {
     const normalizeBaseUrl = (value: unknown): string | undefined => {
       if (typeof value !== 'string') {
         return undefined;
@@ -300,27 +310,22 @@ export abstract class BaseProvider implements IProvider {
       return trimmed;
     };
 
-    const rawActiveProvider = settingsService.get('activeProvider') as
-      | string
-      | undefined;
+    const rawActiveProvider = policy['activeProvider'] as string | undefined;
     const activeProvider =
       typeof rawActiveProvider === 'string' && rawActiveProvider.trim()
         ? rawActiveProvider.trim()
         : undefined;
 
     if (!activeProvider || activeProvider === this.name) {
-      const ephemeralBaseUrl = normalizeBaseUrl(
-        settingsService.get('base-url'),
-      );
+      const ephemeralBaseUrl = normalizeBaseUrl(policy['base-url']);
       if (ephemeralBaseUrl) {
         return ephemeralBaseUrl;
       }
     }
 
     const providerSettings =
-      (settingsService.getProviderSettings(this.name) as
-        | ProviderSettings
-        | undefined) ?? ({} as ProviderSettings);
+      (policy[this.name] as ProviderSettings | undefined) ??
+      ({} as ProviderSettings);
     const providerBaseUrl = normalizeBaseUrl(providerSettings['base-url']);
     if (providerBaseUrl) {
       return providerBaseUrl;
@@ -339,16 +344,15 @@ export abstract class BaseProvider implements IProvider {
     return undefined;
   }
 
-  private computeModel(settingsService: SettingsService): string {
-    const ephemeralModel = settingsService.get('model') as string | undefined;
+  private computeModel(policy: Readonly<Record<string, unknown>>): string {
+    const ephemeralModel = policy['model'] as string | undefined;
     if (ephemeralModel) {
       return ephemeralModel;
     }
 
     const providerSettings =
-      (settingsService.getProviderSettings(this.name) as
-        | ProviderSettings
-        | undefined) ?? ({} as ProviderSettings);
+      (policy[this.name] as ProviderSettings | undefined) ??
+      ({} as ProviderSettings);
     const providerModel = providerSettings.model;
     if (providerModel) {
       return providerModel;
@@ -372,23 +376,18 @@ export abstract class BaseProvider implements IProvider {
   protected async getAuthToken(): Promise<string> {
     const activeOptions = this.activeCallContext.getStore();
     if (activeOptions) {
-      const runtimeToken = await resolveRuntimeAuthToken(
+      const runtimeToken = await this.resolveOptionalAuthentication(
         activeOptions.resolved.authToken,
       );
-      if (runtimeToken) {
-        return runtimeToken;
-      }
+      return runtimeToken ?? '';
     }
-
-    const settingsService = this.resolveSettingsService();
 
     // IMPORTANT: includeOAuth: false for config-time checks
     // OAuth should ONLY trigger during actual prompt sends
     const token =
-      (await this.authResolver.resolveAuthentication({
-        settingsService,
-        includeOAuth: false,
-      })) ?? '';
+      (await this.owner
+        .readAuthentication({ includeOAuth: false })
+        .then((result) => result.token)) ?? '';
 
     return token;
   }
@@ -397,32 +396,94 @@ export abstract class BaseProvider implements IProvider {
    * Get auth token for prompt send - CAN trigger OAuth if needed
    * Use this method ONLY when actually sending a prompt to the API
    */
+  private async resolveOptionalAuthentication(
+    input: ResolvedAuthToken,
+  ): Promise<string | undefined> {
+    try {
+      return await resolveRuntimeAuthToken(input);
+    } catch (error) {
+      if (
+        error instanceof CredentialResolutionError &&
+        (error.kind === 'no-credential-configured' ||
+          (error.kind === 'credential-source-failed' &&
+            error.remediation?.startsWith('Run /auth ') === true))
+      )
+        return '';
+      throw error;
+    }
+  }
+
   protected async getAuthTokenForPrompt(): Promise<string> {
+    return (await this.getRequestCredentialForPrompt()).token;
+  }
+
+  /**
+   * Resolve the credential for one prompt send as a single authorization
+   * result: the bearer and, when the credential source knows it, the account
+   * identity of that same credential. Providers that need an identity beside
+   * the bearer (Codex) use this rather than reading the store again.
+   */
+  protected async getRequestCredentialForPrompt(): Promise<RequestCredential> {
     const activeOptions = this.activeCallContext.getStore();
     if (activeOptions) {
-      const runtimeToken = await resolveRuntimeAuthToken(
+      const runtimeCredential = await resolveRuntimeAuthCredential(
         activeOptions.resolved.authToken,
       );
-      if (runtimeToken) {
-        return runtimeToken;
+      if (runtimeCredential?.token) {
+        return runtimeCredential;
       }
     }
-
-    const settingsService = this.resolveSettingsService();
 
     // OAuth is only eligible for the effective base URL of this call. Providers
     // whose OAuth is host-specific (e.g. Anthropic) override isOAuthEligible so
     // a third-party gateway base URL never triggers an OAuth handshake against
     // the wrong endpoint.
     const effectiveBaseURL =
-      activeOptions?.resolved.baseURL ?? this.computeBaseURL(settingsService);
-    const token =
-      (await this.authResolver.resolveAuthentication({
-        settingsService,
-        includeOAuth: this.isOAuthEligible(effectiveBaseURL),
-      })) ?? '';
+      activeOptions?.resolved.baseURL ??
+      this.computeBaseURL(this.owner.capturePolicy());
+    const result = await this.owner.readAuthentication({
+      includeOAuth: this.isOAuthEligible(effectiveBaseURL),
+    });
+    return result.token === null ? { token: '' } : toRequestCredential(result);
+  }
 
-    return token;
+  /**
+   * Builds a credential failure for the active call (falling back to minimal
+   * diagnostics outside one), for providers that validate a resolved
+   * credential after resolution.
+   */
+  protected createRequestCredentialFailure(
+    kind: CredentialResolutionErrorKind,
+    remediation: string,
+  ): CredentialResolutionError {
+    const active = this.activeCallContext.getStore();
+    if (active !== undefined) {
+      return createCredentialResolutionError(active, this.name, {
+        kind,
+        remediation,
+      });
+    }
+    return new CredentialResolutionError(
+      kind,
+      {
+        provider: this.name,
+        profile: 'no-profile',
+        runtimeId: 'no-runtime',
+        attemptedMechanisms: 'unknown',
+        proxyMode: Boolean(process.env.LLXPRT_CREDENTIAL_SOCKET),
+        proxyContacted: 'unknown',
+      },
+      { remediation },
+    );
+  }
+
+  /** Profile of the active call, for reads that must match its credential. */
+  protected readActiveProfileId(): string | undefined {
+    const active = this.activeCallContext.getStore();
+    const explicit = active?.metadata['profileId'];
+    if (typeof explicit === 'string' && explicit !== '') return explicit;
+    const current = active?.invocation.getEphemeral('currentProfile');
+    return typeof current === 'string' && current !== '' ? current : undefined;
   }
 
   /**
@@ -486,9 +547,7 @@ export abstract class BaseProvider implements IProvider {
    * Checks if authentication is available without triggering OAuth
    */
   async hasNonOAuthAuthentication(): Promise<boolean> {
-    return this.authResolver.hasNonOAuthAuthentication({
-      settingsService: this.resolveSettingsService(),
-    });
+    return this.owner.readNonOAuthAuthentication();
   }
 
   /**
@@ -498,9 +557,7 @@ export abstract class BaseProvider implements IProvider {
    * Checks if OAuth is the only available authentication method
    */
   async isOAuthOnlyAvailable(): Promise<boolean> {
-    return this.authResolver.isOAuthOnlyAvailable({
-      settingsService: this.resolveSettingsService(),
-    });
+    return this.owner.readOAuthOnly();
   }
 
   /**
@@ -510,18 +567,14 @@ export abstract class BaseProvider implements IProvider {
    * Gets the current authentication method name for debugging
    */
   async getAuthMethodName(): Promise<string | null> {
-    return this.authResolver.getAuthMethodName({
-      settingsService: this.resolveSettingsService(),
-    });
+    return this.owner.readAuthMethodName();
   }
 
   /**
    * Clears authentication (used when removing keys/keyfiles)
    */
   clearAuth?(): void {
-    const settingsService = this.resolveSettingsService();
-    settingsService.set('auth-key', undefined);
-    settingsService.set('auth-keyfile', undefined);
+    this.owner.clearAuthentication();
     this.clearAuthCache();
   }
 
@@ -559,7 +612,8 @@ export abstract class BaseProvider implements IProvider {
    * @requirement Issue #975 - OAuth logout cache invalidation
    */
   clearAuthCache(): void {
-    this.authResolver.invalidateCache();
+    // The base resolver holds no credential cache; subclasses override to
+    // drop their own cached clients.
   }
 
   /**
@@ -569,10 +623,9 @@ export abstract class BaseProvider implements IProvider {
     try {
       // Check non-OAuth authentication first (API keys, environment variables, etc.)
       const nonOAuthToken =
-        (await this.authResolver.resolveAuthentication({
-          settingsService: this.resolveSettingsService(),
-          includeOAuth: false,
-        })) ?? '';
+        (await this.owner
+          .readAuthentication({ includeOAuth: false })
+          .then((result) => result.token)) ?? '';
 
       if (nonOAuthToken !== '') {
         return true;
@@ -760,7 +813,6 @@ export abstract class BaseProvider implements IProvider {
       } finally {
         normalized.resolved.authToken = '';
         delete normalized.resolved.authFailure;
-        this.authResolver.setSettingsService(this.defaultSettingsService);
       }
     }.call(this);
   }
@@ -781,67 +833,138 @@ export abstract class BaseProvider implements IProvider {
       contentsOrOptions,
     )
       ? { contents: contentsOrOptions, tools: maybeTools }
-      : contentsOrOptions;
-    const settings = resolveGenerateChatSettings(
-      providedOptions,
-      this.defaultSettingsService,
-      this.name,
+      : copyProviderRequestOptions(contentsOrOptions);
+    const owner = this.owner;
+    const capturedPolicy = captureInvocationEphemerals({
+      ...this.providerConfig?.readConnectionPolicy?.(),
+      ...owner.capturePolicy(),
+    });
+    const providerSettingsSnapshot = {
+      ...readInvocationPolicyRecord(capturedPolicy[this.name]),
+    };
+    const providerSettings = {
+      temperature:
+        typeof providerSettingsSnapshot.temperature === 'number'
+          ? providerSettingsSnapshot.temperature
+          : undefined,
+      maxTokens:
+        typeof providerSettingsSnapshot.maxTokens === 'number'
+          ? providerSettingsSnapshot.maxTokens
+          : undefined,
+      streaming:
+        typeof providerSettingsSnapshot.streaming === 'boolean'
+          ? providerSettingsSnapshot.streaming
+          : undefined,
+    };
+    const selectedPolicy = isRuntimeInvocationContext(
+      providedOptions.invocation,
+    )
+      ? providedOptions.invocation.ephemerals
+      : capturedPolicy;
+    const resolvedBaseURL = this.computeBaseURL(selectedPolicy);
+    const resolvedModel = this.computeModel(selectedPolicy);
+    const configuredHeaders = getProviderCustomHeaders(this.providerConfig);
+    const ephemeralsSnapshot = selectedPolicy;
+    const providerDefaults = captureInvocationEphemerals(
+      this.captureProviderDefaults(),
     );
-    const providerSettings =
-      (settings.getProviderSettings(this.name) as
-        | ProviderSettings
-        | undefined) ?? ({} as ProviderSettings);
-    const resolvedBaseURL = this.computeBaseURL(settings);
-    let resolvedAuth: ResolvedAuthToken;
-    let authFailure: CredentialResolutionError | undefined;
-    const runtimeId =
-      providedOptions.runtime?.runtimeId ??
-      providedOptions.invocation?.runtimeId;
-    if (resolveAuthentication) {
-      const { authIntent, profileId } = providedOptions.metadata ?? {};
-      const authResult = await this.authResolver.resolveAuthenticationResult({
-        settingsService: settings,
-        includeOAuth: this.isOAuthEligible(
-          providedOptions.resolved?.baseURL ?? resolvedBaseURL,
-        ),
-        ...(runtimeId === undefined ? {} : { runtimeId }),
-        ...(typeof profileId === 'string' ? { profileId } : {}),
-        ...(authIntent === 'oauth' || authIntent === 'apikey'
-          ? { authIntent }
-          : {}),
-      });
-      resolvedAuth = authResult.token ?? '';
-      if (authResult.token === null) {
-        authFailure = authResult.failure;
-      }
-    } else {
-      resolvedAuth = providedOptions.resolved?.authToken ?? '';
-    }
+    const { token: resolvedAuth, failure: authFailure } =
+      await this.admitAuthentication(
+        owner,
+        {
+          ...providedOptions,
+          metadata: {
+            ...providedOptions.metadata,
+            profileId:
+              providedOptions.metadata?.profileId ??
+              readInvocationPolicyValue(ephemeralsSnapshot, 'currentProfile'),
+          },
+        },
+        resolvedBaseURL,
+        resolveAuthentication,
+      );
 
     return normalizeProviderGenerateChatOptions(this, providedOptions, {
       providerName: this.name,
-      defaultSettingsService: settings,
-      defaultConfig: this.defaultConfig,
       maybeTools,
       authToken: resolvedAuth,
       ...(authFailure === undefined ? {} : { authFailure }),
-      resolvedModel: this.computeModel(settings),
+      resolvedModel,
       resolvedBaseURL,
       providerSettings,
-      buildEphemeralsSnapshot: (snapshotSettings) =>
-        this.buildEphemeralsSnapshot(snapshotSettings),
+      ephemeralsSnapshot,
+      providerDefaults,
+      configuredHeaders: configuredHeaders ?? {},
+      requestFetch: this.requestFetch,
     });
   }
 
-  private buildEphemeralsSnapshot(
-    settings: SettingsService,
-  ): Record<string, unknown> {
-    const snapshot: Record<string, unknown> = {
-      ...settings.getAllGlobalSettings(),
+  private async admitAuthentication(
+    owner: ProviderOwner,
+    providedOptions: GenerateChatOptions,
+    resolvedBaseURL: string | undefined,
+    resolveAuthentication: boolean,
+  ): Promise<{
+    token: ResolvedAuthToken;
+    failure?: CredentialResolutionError;
+  }> {
+    const bound = matchOAuthAttempt(
+      providedOptions.oauthAttempt,
+      this.baseProviderConfig.oauthManager,
+      this.baseProviderConfig.oauthProvider,
+    );
+    if (!resolveAuthentication && bound === undefined)
+      return { token: providedOptions.resolved?.authToken ?? '' };
+    const runtimeId = providedOptions.invocation?.runtimeId;
+    const { authIntent } = providedOptions.metadata ?? {};
+    const profileId = providedOptions.metadata?.profileId;
+    const authInput: Parameters<ProviderOwner['readAuthentication']>[0] = {
+      includeOAuth: this.isOAuthEligible(
+        providedOptions.resolved?.baseURL ?? resolvedBaseURL,
+      ),
+      runtimeId,
+      ...(bound === undefined ? {} : { readOAuthToken: bound.readToken }),
+      ...(typeof profileId === 'string' ? { profileId } : {}),
+      ...(authIntent === 'oauth' || authIntent === 'apikey'
+        ? { authIntent }
+        : {}),
     };
-    const providerEphemerals = settings.getProviderSettings(this.name);
-    snapshot[this.name] = { ...providerEphemerals };
-    return snapshot;
+    const readAuthentication =
+      this.requestAuthentication ?? owner.captureAuthentication();
+    return {
+      token: {
+        provide: async () => {
+          const live = await readAuthentication(authInput);
+          if (live.token === null) throw live.failure;
+          return live.token;
+        },
+        provideCredential: async () => {
+          const live = await readAuthentication(authInput);
+          if (live.token === null) throw live.failure;
+          return toRequestCredential(live);
+        },
+      },
+    };
+  }
+
+  protected captureOwnerPolicy(): Readonly<Record<string, unknown>> {
+    const active = this.activeCallContext.getStore();
+    return active?.invocation.ephemerals ?? this.owner.capturePolicy();
+  }
+
+  protected captureOwnerDefaults(): Readonly<Record<string, unknown>> {
+    return (
+      this.activeCallContext.getStore()?.invocation.providerDefaults ??
+      captureInvocationEphemerals(this.captureProviderDefaults())
+    );
+  }
+
+  private captureProviderDefaults(): Record<string, unknown> {
+    return captureProviderDefaults(
+      this.providerConfig,
+      this.baseProviderConfig.baseURL,
+      () => this.getDefaultModel(),
+    );
   }
 
   /**
@@ -851,17 +974,13 @@ export abstract class BaseProvider implements IProvider {
    */
   protected assertRuntimeContext(input: {
     providerKey: string;
-    settings?: SettingsService | null;
-    config?: Config | null;
-    runtime?: ProviderRuntimeContext;
     metadata?: Record<string, unknown>;
     resolved?: NormalizedGenerateChatOptions['resolved'];
     stage: string;
   }): {
-    runtime: ProviderRuntimeContext;
     metadata: Record<string, unknown>;
   } {
-    return assertProviderRuntimeContext(input);
+    return assertProviderRequestData(input);
   }
 
   // Optional methods with default implementations
@@ -883,16 +1002,7 @@ export abstract class BaseProvider implements IProvider {
       return;
     }
 
-    const maybeConfig = config as {
-      getUserMemory?: () => string;
-      getModel?: () => string;
-    };
-
-    if (
-      typeof maybeConfig.getUserMemory === 'function' &&
-      typeof maybeConfig.getModel === 'function'
-    ) {
-      this.defaultConfig = config as Config;
+    if ('getModel' in config && typeof config.getModel === 'function') {
       return;
     }
 
@@ -909,10 +1019,8 @@ export abstract class BaseProvider implements IProvider {
     key: keyof ProviderSettings,
     fallback?: T,
   ): Promise<T | undefined> {
-    const settingsService = this.resolveSettingsService();
-
     try {
-      const settings = await settingsService.getSettings(this.name);
+      const settings = await this.owner.readProviderData();
       const value = settings[key];
       const shouldUseFallback = isFalsyLikeValue(value);
       return shouldUseFallback ? fallback : (value as T);
@@ -934,16 +1042,10 @@ export abstract class BaseProvider implements IProvider {
     key: keyof ProviderSettings,
     value: T,
   ): Promise<void> {
-    const settingsService = this.resolveSettingsService();
-
     try {
-      await settingsService.updateSettings(this.name, {
+      await this.owner.writeProviderData({
         [key]: value,
       });
-      const updatedSettings = await settingsService.getSettings(this.name);
-      if (updatedSettings[key] !== value) {
-        settingsService.set(`providers.${this.name}.${String(key)}`, value);
-      }
     } catch (error) {
       if (process.env.DEBUG) {
         debugLogger.error(
@@ -1002,39 +1104,10 @@ export abstract class BaseProvider implements IProvider {
   protected async getModelParamsFromSettings(): Promise<
     Record<string, unknown> | undefined
   > {
-    const settingsService = this.resolveSettingsService();
-
     try {
-      const settings = await settingsService.getSettings(this.name);
+      const settings = await this.owner.readProviderData();
 
-      // Extract model parameters from settings, excluding standard fields
-      const {
-        enabled: _enabled,
-        'auth-key': _authKey,
-        'auth-keyfile': _authKeyfile,
-        'base-url': _baseUrl,
-        model: _model,
-        max_tokens,
-        temperature,
-        // Defensive: strip legacy sensitive aliases that should never reach
-        // the model params pass-through, even if present in imported/malformed
-        // provider settings data.
-        apiKey: _legacyApiKey,
-        apiKeyfile: _legacyApiKeyfile,
-        'api-key': _legacyApiKeyDash,
-        'api-keyfile': _legacyApiKeyfileDash,
-        ...additionalSettings
-      } = settings;
-
-      // Include registered model parameters when present
-      const params: Record<string, unknown> = {};
-      if (temperature !== undefined) params.temperature = temperature;
-      if (max_tokens !== undefined) params.max_tokens = max_tokens;
-
-      return Object.keys(params).length > 0 ||
-        Object.keys(additionalSettings).length > 0
-        ? { ...params, ...additionalSettings }
-        : undefined;
+      return extractModelParams(settings);
     } catch (error) {
       if (process.env.DEBUG) {
         debugLogger.error(
@@ -1052,17 +1125,15 @@ export abstract class BaseProvider implements IProvider {
   protected async setModelParamsInSettings(
     params: Record<string, unknown> | undefined,
   ): Promise<void> {
-    const settingsService = this.resolveSettingsService();
-
     if (params === undefined) {
-      await settingsService.updateSettings(this.name, {
+      await this.owner.writeProviderData({
         temperature: undefined,
         max_tokens: undefined,
       });
       return;
     }
 
-    await settingsService.updateSettings(this.name, params);
+    await this.owner.writeProviderData(params);
   }
 
   /**
@@ -1077,31 +1148,10 @@ export abstract class BaseProvider implements IProvider {
   protected getCustomHeaders(
     options?: NormalizedGenerateChatOptions,
   ): Record<string, string> | undefined {
-    return getProviderCustomHeaders(this.providerConfig, options);
+    const admitted = options ?? this.activeCallContext.getStore();
+    if (admitted) {
+      return { ...admitted.invocation.customHeaders };
+    }
+    return getProviderCustomHeaders(this.providerConfig);
   }
-}
-
-// Import ProviderSettings type to avoid circular dependency
-/**
- * Helper function to check if a value is falsy-like.
- * Used for determining when to use fallback values for provider settings.
- */
-function isFalsyLikeValue(value: unknown): boolean {
-  // Check undefined/null first
-  if (value === undefined || value === null) return true;
-  // Check false, empty string, or 0
-  if (value === false || value === '' || value === 0) return true;
-  // Check NaN for numbers
-  return typeof value === 'number' && Number.isNaN(value);
-}
-
-export interface ProviderSettings {
-  enabled: boolean;
-  'auth-key'?: string;
-  'auth-keyfile'?: string;
-  baseUrl?: string;
-  model?: string;
-  maxTokens?: number;
-  temperature?: number;
-  [key: string]: unknown;
 }

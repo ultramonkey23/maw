@@ -15,32 +15,33 @@
  * @see project-plans/issue1581/README.md
  */
 
+import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import {
+  SubagentTerminateMode,
+  UNLIMITED_OUTPUT_TOKENS_TOTAL,
+  type OutputConfig,
+  type OutputObject,
+  type RunConfig,
+} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import type { SchedulerCallbacks } from '@vybestack/llxprt-code-core/core/toolSchedulerContract.js';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { EmojiFilter } from '@vybestack/llxprt-code-core/filters/EmojiFilter.js';
+import { iContentFromBlocks } from '@vybestack/llxprt-code-core/llm-types/index.js';
+import type { GemmaToolCallParser } from '@vybestack/llxprt-code-core/parsers/TextToolCallParser.js';
 import type {
+  ContentBlock,
   IContent,
   ToolCallBlock,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import { iContentFromBlocks } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import type { EmojiFilter } from '@vybestack/llxprt-code-core/filters/EmojiFilter.js';
-import type { GemmaToolCallParser } from '@vybestack/llxprt-code-core/parsers/TextToolCallParser.js';
-import type { ToolRegistryView } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { SubagentSchedulerFactory } from './subagentScheduler.js';
+import { createAbortError } from '@vybestack/llxprt-code-core/utils/delay.js';
+import { REFUSAL_NOTICE_MESSAGE } from '@vybestack/llxprt-code-core';
+import type { SessionSchedulerOwner } from '../session/sessionSchedulerOwner.js';
 import type {
   CompletedToolCall,
   OutputUpdateHandler,
 } from './coreToolScheduler.js';
-import {
-  SubagentTerminateMode,
-  UNLIMITED_OUTPUT_TOKENS_TOTAL,
-  type OutputObject,
-  type OutputConfig,
-  type RunConfig,
-} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import { createAbortError } from '@vybestack/llxprt-code-core/utils/delay.js';
 import { isToolNameRestricted } from './hookToolRestrictions.js';
+import type { SubagentExecutionOptions } from './subagentScheduler.js';
 import { completeWithGoal } from './subagentToolProcessing.js';
 
 // ---------------------------------------------------------------------------
@@ -54,9 +55,10 @@ export interface ExecutionLoopContext {
   readonly outputConfig?: OutputConfig;
   readonly emojiFilter?: EmojiFilter;
   readonly textToolParser: GemmaToolCallParser;
-  readonly toolsView: ToolRegistryView;
+  readonly resolveToolName: (rawName: string | undefined) => string | null;
   readonly logger: DebugLogger;
   onMessage?: (message: string) => void;
+  onOutputReset?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +221,21 @@ export function checkOutputBudget(
     return { shouldStop: true, reason: SubagentTerminateMode.MAX_OUTPUT };
   }
   return { shouldStop: false };
+}
+
+/**
+ * Ends a subagent run whose model refused (issue #4036). The caller skips the
+ * refused attempt's tool calls and the goal check, whose nudge would send
+ * another request to the model that just refused.
+ */
+export function terminateOnRefusal(
+  ctx: Pick<ExecutionLoopContext, 'output' | 'subagentId' | 'logger'>,
+): void {
+  ctx.output.terminate_reason = SubagentTerminateMode.REFUSAL;
+  ctx.output.final_message = REFUSAL_NOTICE_MESSAGE;
+  ctx.logger.warn(
+    () => `Subagent ${ctx.subagentId} stopping: the model refused the request`,
+  );
 }
 
 export function checkTerminationConditions(
@@ -399,15 +416,12 @@ export function processNonInteractiveTextResponse(
     | 'emojiFilter'
     | 'onMessage'
     | 'textToolParser'
-    | 'toolsView'
+    | 'resolveToolName'
     | 'output'
     | 'subagentId'
     | 'logger'
   >,
-  resolveToolNameFn: (
-    rawName: string | undefined,
-    toolsView: ToolRegistryView,
-  ) => string | null,
+  resolveToolNameFn: (rawName: string | undefined) => string | null,
   hookRestrictedAllowedTools?: readonly string[],
 ): NonInteractiveTextResult {
   const messageToSend = textResponse;
@@ -526,16 +540,13 @@ interface ParsedToolCall {
 
 function synthesizeToolCalls(
   toolCalls: ParsedToolCall[],
-  ctx: Pick<ExecutionLoopContext, 'subagentId' | 'logger' | 'toolsView'>,
-  resolveToolNameFn: (
-    rawName: string | undefined,
-    toolsView: ToolRegistryView,
-  ) => string | null,
+  ctx: Pick<ExecutionLoopContext, 'subagentId' | 'logger'>,
+  resolveToolNameFn: (rawName: string | undefined) => string | null,
   hookRestrictedAllowedTools: readonly string[] | undefined,
 ): ToolCallBlock[] {
   const synthesized: ToolCallBlock[] = [];
   toolCalls.forEach((call, index) => {
-    const normalizedName = resolveToolNameFn(call.name, ctx.toolsView);
+    const normalizedName = resolveToolNameFn(call.name);
     if (!normalizedName) {
       ctx.logger.debug(
         () =>
@@ -567,7 +578,9 @@ function synthesizeToolCalls(
 
 /** Context needed to initialize an interactive scheduler. */
 export interface InitSchedulerContext {
-  schedulerConfig: Config;
+  createSchedulerOwner: (
+    callbacks: SchedulerCallbacks,
+  ) => SessionSchedulerOwner;
   onMessage?: (message: string) => void;
   messageBus?: MessageBus;
   subagentId: string;
@@ -657,43 +670,39 @@ export function createCompletionChannel(
 
 /** Creates and returns the interactive scheduler and its dispose function. */
 export async function initInteractiveScheduler(
-  options: { schedulerFactory?: SubagentSchedulerFactory } | undefined,
+  options: SubagentExecutionOptions | undefined,
   ctx: InitSchedulerContext,
 ) {
   const channel = createCompletionChannel(ctx);
 
-  // Issue #2657: The engine fallback here is the canonical scheduler
-  // creation path. A consumer-provided schedulerFactory (e.g. the CLI's
-  // display-callback factory in interactiveToolScheduler.ts) is purely
-  // for UI-side display callbacks — NOT for fixing scheduler.schedule
-  // receiver binding. Both paths wrap schedule in a closure below.
-  //
-  // Registry owner: the per-run scheduler config facade. It is the same
-  // object at acquisition and release, and two subagents (or two runs) never
-  // share the facade, so their 'subagent' entries never collide.
-  const owner = ctx.schedulerConfig;
+  const callbacks = {
+    outputUpdateHandler: (callId, update) => {
+      channel.outputUpdateHandler(callId, update);
+      options?.displayCallbacks?.outputUpdateHandler?.(callId, update);
+    },
+    onToolCallsUpdate: (calls) =>
+      options?.displayCallbacks?.onToolCallsUpdate?.(calls),
+    onAllToolCallsComplete: async (calls) => {
+      await channel.handleCompletion(calls);
+      await options?.displayCallbacks?.onAllToolCallsComplete?.(calls);
+    },
+    getPreferredEditor: () => undefined,
+    onEditorClose: () => {},
+  } satisfies SchedulerCallbacks;
   const schedulerPromise = options?.schedulerFactory
     ? Promise.resolve(
         options.schedulerFactory({
-          schedulerConfig: ctx.schedulerConfig,
-          onAllToolCallsComplete: channel.handleCompletion,
-          outputUpdateHandler: channel.outputUpdateHandler,
-          onToolCallsUpdate: undefined,
+          onAllToolCallsComplete: callbacks.onAllToolCallsComplete,
+          outputUpdateHandler: callbacks.outputUpdateHandler,
+          onToolCallsUpdate: callbacks.onToolCallsUpdate,
         }),
       )
-    : ctx.schedulerConfig.getOrCreateScheduler(
-        owner,
-        'subagent',
-        {
-          outputUpdateHandler: channel.outputUpdateHandler,
-          onAllToolCallsComplete: channel.handleCompletion,
-          onToolCallsUpdate: undefined,
-          getPreferredEditor: () => undefined,
-          onEditorClose: () => {},
-        },
-        undefined,
-        { messageBus: ctx.messageBus },
-      );
+    : (async () => {
+        const owner = ctx.createSchedulerOwner(callbacks);
+        const lease = owner.acquire();
+        await lease.ready;
+        return { schedule: lease.schedule, dispose: lease.release };
+      })();
 
   let scheduler: Awaited<typeof schedulerPromise>;
   try {
@@ -708,19 +717,9 @@ export async function initInteractiveScheduler(
     throw error;
   }
 
-  let schedulerDispose: () => Promise<void>;
-  if (options?.schedulerFactory) {
-    if (typeof scheduler.dispose === 'function') {
-      schedulerDispose = async () => scheduler.dispose?.();
-    } else {
-      schedulerDispose = async () => {};
-    }
-  } else {
-    schedulerDispose = async () =>
-      // Pass the acquired scheduler so a stale release after a disposeAll
-      // sweep cannot dispose a replacement entry under the same key.
-      ctx.schedulerConfig.disposeScheduler(owner, 'subagent', scheduler);
-  }
+  const schedulerDispose = async (): Promise<void> => {
+    await scheduler.dispose?.();
+  };
 
   return {
     scheduler: {
@@ -731,10 +730,22 @@ export async function initInteractiveScheduler(
       // scheduler.schedule themselves (issue #2657).
       schedule: (
         request: Parameters<typeof scheduler.schedule>[0],
-        signal: Parameters<typeof scheduler.schedule>[1],
+        signal: AbortSignal,
       ) => scheduler.schedule(request, signal),
       awaitCompletedCalls: channel.awaitCompletedCalls,
     },
     schedulerDispose,
   };
+}
+
+export async function checkInteractiveGoal(
+  execCtx: ExecutionLoopContext,
+  startTime: number,
+  turnCounter: number,
+  currentTurn: number,
+  readTodoPrompt: () => Promise<string | null>,
+): Promise<IContent[] | null> {
+  if (checkTerminationConditions(turnCounter, startTime, execCtx).shouldStop)
+    return null;
+  return checkGoalCompletion(execCtx, await readTodoPrompt(), currentTurn);
 }

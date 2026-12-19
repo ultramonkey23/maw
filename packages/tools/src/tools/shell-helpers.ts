@@ -28,7 +28,40 @@ import {
   describeTimeoutClamp,
   type TimeoutResolution,
 } from '../utils/timeoutResolution.js';
+import type { ToolExecutionPolicy } from '../interfaces/tool-execution-policy.js';
 import type { ToolResult } from './tools.js';
+
+/** The host reading shell settings from `read`, or `host` when it has none. */
+export function scopeShellHost(
+  host: IShellToolHost,
+  read: () => ToolExecutionPolicy,
+): IShellToolHost {
+  return host.scopedToExecutionPolicy?.(read) ?? host;
+}
+
+export function bindBackgroundShellHost(
+  host: IShellToolHost,
+  jobs: Pick<IShellToolHost, 'launchBackgroundJob' | 'tailBackgroundJob'>,
+): IShellToolHost {
+  return new Proxy(host, {
+    get(target, key, receiver): unknown {
+      if (key === 'launchBackgroundJob') {
+        return (input: Parameters<IShellToolHost['launchBackgroundJob']>[0]) =>
+          jobs.launchBackgroundJob(input);
+      }
+      if (key === 'tailBackgroundJob') {
+        return (id: string) => jobs.tailBackgroundJob(id);
+      }
+      if (key === 'scopedToExecutionPolicy') {
+        // Scoping builds a new host; keep this view's job binding on it.
+        return (read: () => ToolExecutionPolicy) =>
+          bindBackgroundShellHost(scopeShellHost(target, read), jobs);
+      }
+      const value: unknown = Reflect.get(target, key, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
 
 /** Type for shell tool parameters (used by filter helpers). */
 export interface ShellFilterParams {
@@ -450,12 +483,10 @@ export function createShellToolHostFromExecutionService(
   const targetDir = process.cwd();
   return {
     getTargetDir: () => targetDir,
-    getWorkspaceContext: () => ({
-      getDirectories: () => [targetDir],
-      isPathWithinWorkspace: (resolvedPath: string) =>
-        resolvedPath === targetDir ||
-        resolvedPath.startsWith(`${targetDir}${path.sep}`),
-    }),
+    workspaceDirectories: () => [targetDir],
+    containsWorkspacePath: (resolvedPath) =>
+      resolvedPath === targetDir ||
+      resolvedPath.startsWith(`${targetDir}${path.sep}`),
     isCommandAllowed: (command: string) => {
       const allowed = service.isCommandAllowed(command);
       return allowed
@@ -497,7 +528,7 @@ export function createShellToolHostFromExecutionService(
       return root ? [root] : [];
     },
     stripShellWrapper: (command: string) => command,
-    validatePathWithinWorkspace: (_workspaceContext, dirPath) =>
+    validatePathWithinWorkspace: (dirPath) =>
       standaloneValidatePathWithinWorkspace(targetDir, dirPath),
     isPtyActive: () => false,
     formatMemoryUsage: (bytes: number) => {

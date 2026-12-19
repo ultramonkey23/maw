@@ -1,8 +1,13 @@
+import { UiTelemetryService } from '@vybestack/llxprt-code-telemetry';
+const metrics = new UiTelemetryService();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
 
 import { describe, it, expect, vi, type Mock } from 'bun:test';
 import { HistoryItemDisplay } from './HistoryItemDisplay.js';
@@ -19,13 +24,29 @@ import { renderWithProviders } from '../../__tests__/render.js';
 // component test does not establish. Preserve the complete module shape and
 // replace only the hook so unrelated exports keep their production contract.
 const actual = { ...(await import('../contexts/RuntimeContext.js')) };
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  ...actual,
-  useRuntimeApi: () => ({
-    getActiveProviderStatus: () => ({ providerName: 'gemini' }),
-    getEphemeralSetting: () => undefined,
-  }),
-}));
+const selectedRuntimeMock1 = (() =>
+  (() => {
+    const useSelectedTestRuntime = () => ({
+      providerStatus: () => ({ providerName: 'gemini' }),
+      getEphemeralSetting: () => undefined,
+    });
+    return {
+      ...actual,
+      useGetWorkspaceDirectories: () => () => [],
+
+      useProviderStatus: () => useSelectedTestRuntime().providerStatus,
+
+      useGetEphemeralSetting: () =>
+        useSelectedTestRuntime().getEphemeralSetting,
+
+      useRuntimeApi: useSelectedTestRuntime,
+    };
+  })())();
+void vi.mock('../contexts/RuntimeContext.js', () => selectedRuntimeMock1);
+void vi.mock(
+  '../../__tests__/runtime-context-fixture.js',
+  () => selectedRuntimeMock1,
+);
 
 // Mock child components
 void vi.mock('./messages/ToolGroupMessage.js', () => ({
@@ -33,13 +54,15 @@ void vi.mock('./messages/ToolGroupMessage.js', () => ({
 }));
 
 describe('<HistoryItemDisplay />', () => {
-  const mockConfig = {} as unknown as Config;
+  const mockConfig = { getMcpServers: () => undefined } as unknown as Config;
   const baseItem = {
     id: 1,
     timestamp: 12345,
     isPending: false,
     terminalWidth: 80,
-    config: mockConfig,
+    get config() {
+      return composeFixtureRuntime(mockConfig);
+    },
   };
 
   it('renders UserMessage for "user" type', () => {
@@ -49,7 +72,14 @@ describe('<HistoryItemDisplay />', () => {
       text: 'Hello',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     expect(lastFrame()).toContain('Hello');
   });
@@ -61,7 +91,14 @@ describe('<HistoryItemDisplay />', () => {
       text: '/theme',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     expect(lastFrame()).toContain('/theme');
   });
@@ -73,8 +110,15 @@ describe('<HistoryItemDisplay />', () => {
       duration: '1s',
     };
     const { lastFrame } = renderWithProviders(
-      <SessionStatsProvider>
-        <HistoryItemDisplay {...baseItem} item={item} />
+      <SessionStatsProvider metrics={metrics}>
+        <HistoryItemDisplay
+          readIdeMode={() => false}
+          readIdeDiffingEnabled={() => false}
+          subscribeIdeDiffing={() => () => {}}
+          resolveIdeDiff={async () => {}}
+          {...baseItem}
+          item={item}
+        />
       </SessionStatsProvider>,
     );
     expect(lastFrame()).toContain('Stats');
@@ -95,7 +139,14 @@ describe('<HistoryItemDisplay />', () => {
       baseURL: 'test-url',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     expect(lastFrame()).toContain('About LLxprt Code');
   });
@@ -106,8 +157,15 @@ describe('<HistoryItemDisplay />', () => {
       type: 'model_stats',
     };
     const { lastFrame } = renderWithProviders(
-      <SessionStatsProvider>
-        <HistoryItemDisplay {...baseItem} item={item} />
+      <SessionStatsProvider metrics={metrics}>
+        <HistoryItemDisplay
+          readIdeMode={() => false}
+          readIdeDiffingEnabled={() => false}
+          subscribeIdeDiffing={() => () => {}}
+          resolveIdeDiff={async () => {}}
+          {...baseItem}
+          item={item}
+        />
       </SessionStatsProvider>,
     );
     expect(lastFrame()).toContain(
@@ -121,8 +179,15 @@ describe('<HistoryItemDisplay />', () => {
       type: 'tool_stats',
     };
     const { lastFrame } = renderWithProviders(
-      <SessionStatsProvider>
-        <HistoryItemDisplay {...baseItem} item={item} />
+      <SessionStatsProvider metrics={metrics}>
+        <HistoryItemDisplay
+          readIdeMode={() => false}
+          readIdeDiffingEnabled={() => false}
+          subscribeIdeDiffing={() => () => {}}
+          resolveIdeDiff={async () => {}}
+          {...baseItem}
+          item={item}
+        />
       </SessionStatsProvider>,
     );
     expect(lastFrame()).toContain(
@@ -137,8 +202,15 @@ describe('<HistoryItemDisplay />', () => {
       duration: '1s',
     };
     const { lastFrame } = renderWithProviders(
-      <SessionStatsProvider>
-        <HistoryItemDisplay {...baseItem} item={item} />
+      <SessionStatsProvider metrics={metrics}>
+        <HistoryItemDisplay
+          readIdeMode={() => false}
+          readIdeDiffingEnabled={() => false}
+          subscribeIdeDiffing={() => () => {}}
+          resolveIdeDiff={async () => {}}
+          {...baseItem}
+          item={item}
+        />
       </SessionStatsProvider>,
     );
     expect(lastFrame()).toContain('Agent powering down. Goodbye!');
@@ -153,10 +225,14 @@ describe('<HistoryItemDisplay />', () => {
 
     const { lastFrame } = renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={historyItem}
         terminalWidth={80}
         isPending={false}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -191,10 +267,14 @@ describe('<HistoryItemDisplay />', () => {
 
     renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={historyItem}
         terminalWidth={80}
         isPending={false}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -224,11 +304,15 @@ describe('<HistoryItemDisplay />', () => {
     };
     const { lastFrame } = renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={item}
         isPending={false}
         terminalWidth={80}
         availableTerminalHeight={10}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -243,12 +327,16 @@ describe('<HistoryItemDisplay />', () => {
     };
     const { lastFrame } = renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={item}
         isPending={false}
         terminalWidth={80}
         availableTerminalHeight={10}
         availableTerminalHeightAi={Number.MAX_SAFE_INTEGER}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -262,7 +350,14 @@ describe('<HistoryItemDisplay />', () => {
       text: 'Default info message',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     const output = lastFrame();
     expect(output).toContain('Default info message');
@@ -277,7 +372,14 @@ describe('<HistoryItemDisplay />', () => {
       icon: '✓',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     const output = lastFrame();
     expect(output).toContain('Custom icon message');
@@ -292,7 +394,14 @@ describe('<HistoryItemDisplay />', () => {
       color: '#00ff00',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     expect(lastFrame()).toContain('Custom color message');
   });
@@ -305,7 +414,14 @@ describe('<HistoryItemDisplay />', () => {
       icon: '  ',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     const output = lastFrame();
     expect(output).toContain('No icon message');
@@ -320,11 +436,15 @@ describe('<HistoryItemDisplay />', () => {
     };
     const { lastFrame } = renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={item}
         isPending={false}
         terminalWidth={80}
         availableTerminalHeight={10}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -339,12 +459,16 @@ describe('<HistoryItemDisplay />', () => {
     };
     const { lastFrame } = renderWithProviders(
       <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
         item={item}
         isPending={false}
         terminalWidth={80}
         availableTerminalHeight={10}
         availableTerminalHeightAi={Number.MAX_SAFE_INTEGER}
-        config={mockConfig}
+        config={composeFixtureRuntime(mockConfig)}
       />,
     );
 
@@ -358,7 +482,14 @@ describe('<HistoryItemDisplay />', () => {
       profileName: 'production',
     };
     const { lastFrame } = renderWithProviders(
-      <HistoryItemDisplay {...baseItem} item={item} />,
+      <HistoryItemDisplay
+        readIdeMode={() => false}
+        readIdeDiffingEnabled={() => false}
+        subscribeIdeDiffing={() => () => {}}
+        resolveIdeDiff={async () => {}}
+        {...baseItem}
+        item={item}
+      />,
     );
     const output = lastFrame();
     expect(output).toContain('Responding with: production');

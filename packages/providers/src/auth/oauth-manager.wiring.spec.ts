@@ -1,3 +1,4 @@
+import { readFixtureSessionAuthPolicy } from './__tests__/session-auth-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,7 +6,9 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'bun:test';
+import { OAuthUIBridge } from '@vybestack/llxprt-code-auth';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { InteractiveAuthCoordinator } from './interactive-auth-coordinator.js';
 import type {
   BucketFailoverOAuthManagerLike,
   OAuthManagerRuntimeMessageBusDeps,
@@ -33,6 +36,7 @@ const wiring = (() => {
 
   const getAnthropicUsageInfo = vi.fn();
   const getAllAnthropicUsageInfo = vi.fn();
+  const getAllAntigravityUsageInfo = vi.fn();
   const getAllCodexUsageInfo = vi.fn();
   const getAllCodexRateLimitResetCredits = vi.fn();
   const getHigherPriorityAuth = vi.fn();
@@ -47,6 +51,7 @@ const wiring = (() => {
     AuthStatusService,
     getAnthropicUsageInfo,
     getAllAnthropicUsageInfo,
+    getAllAntigravityUsageInfo,
     getAllCodexUsageInfo,
     getAllCodexRateLimitResetCredits,
     getHigherPriorityAuth,
@@ -74,6 +79,7 @@ void vi.mock('./auth-status-service.js', () => ({
 void vi.mock('./provider-usage-info.js', () => ({
   getAnthropicUsageInfo: wiring.getAnthropicUsageInfo,
   getAllAnthropicUsageInfo: wiring.getAllAnthropicUsageInfo,
+  getAllAntigravityUsageInfo: wiring.getAllAntigravityUsageInfo,
   getAllCodexUsageInfo: wiring.getAllCodexUsageInfo,
   getAllCodexRateLimitResetCredits: wiring.getAllCodexRateLimitResetCredits,
   getHigherPriorityAuth: wiring.getHigherPriorityAuth,
@@ -81,7 +87,7 @@ void vi.mock('./provider-usage-info.js', () => ({
 
 import { OAuthManager } from './oauth-manager.js';
 
-function createTokenStore(): TokenStore {
+function makeTokenStore(): TokenStore {
   return {
     saveToken: vi.fn(async () => undefined),
     getToken: vi.fn(async () => null),
@@ -190,13 +196,14 @@ describe('OAuthManager wiring', () => {
 
     wiring.getAnthropicUsageInfo.mockResolvedValue(null);
     wiring.getAllAnthropicUsageInfo.mockResolvedValue(new Map());
+    wiring.getAllAntigravityUsageInfo.mockResolvedValue(new Map());
     wiring.getAllCodexUsageInfo.mockResolvedValue(new Map());
     wiring.getAllCodexRateLimitResetCredits.mockResolvedValue(new Map());
     wiring.getHigherPriorityAuth.mockResolvedValue(null);
   });
 
   it('constructs submodules, passes shared instances, and wires authenticator/delegate', () => {
-    const tokenStore = createTokenStore();
+    const tokenStore = makeTokenStore();
     const config = {
       getEphemeralSetting: vi.fn(),
     } as unknown as import('@vybestack/llxprt-code-core').Config;
@@ -228,16 +235,23 @@ describe('OAuthManager wiring', () => {
       proactiveRenewalManager,
       bucketManager,
       manager,
+      expect.any(InteractiveAuthCoordinator),
       undefined,
       expect.any(Function),
+      expect.any(Function),
+      runtimeDeps.readAuthIdentity,
+      expect.any(Function),
+      { loadProfile: expect.any(Function) },
     );
 
     expect(wiring.AuthFlowOrchestrator).toHaveBeenCalledWith(
       tokenStore,
       providerRegistry,
       manager,
-      config,
+      expect.any(OAuthUIBridge),
       messageBus,
+      expect.any(Function),
+      expect.any(Function),
     );
 
     expect(wiring.AuthStatusService).toHaveBeenCalledWith(
@@ -246,6 +260,7 @@ describe('OAuthManager wiring', () => {
       proactiveRenewalManager,
       bucketManager,
       tokenAccessCoordinator,
+      undefined,
     );
 
     expect(
@@ -263,14 +278,14 @@ describe('OAuthManager wiring', () => {
       'authenticateMultipleBuckets',
     );
 
-    new OAuthManager(createTokenStore());
+    new OAuthManager(makeTokenStore());
 
     expect(getOAuthTokenSpy).not.toHaveBeenCalled();
     expect(authenticateMultipleBucketsSpy).not.toHaveBeenCalled();
   });
 
   it('delegates provider registry methods', async () => {
-    const tokenStore = createTokenStore();
+    const tokenStore = makeTokenStore();
     const manager = new OAuthManager(tokenStore);
     const provider = createProvider('claudecode');
 
@@ -305,7 +320,7 @@ describe('OAuthManager wiring', () => {
   });
 
   it('delegates coordinator, orchestrator, status service, and usage module methods', async () => {
-    const tokenStore = createTokenStore();
+    const tokenStore = makeTokenStore();
     // Issue #2616: the manager reads its settings reader via
     // config.getSettingsService() — the stub models that surface.
     const settingsService = new SettingsService();
@@ -317,7 +332,11 @@ describe('OAuthManager wiring', () => {
       merged: {},
     } as unknown as import('@vybestack/llxprt-code-auth').IOAuthSettingsProvider;
 
-    const manager = new OAuthManager(tokenStore, settings, { config });
+    settingsService.set('base-url', 'https://api.example.test');
+    const manager = new OAuthManager(tokenStore, settings, {
+      config,
+      readSessionAuthPolicy: readFixtureSessionAuthPolicy(settingsService),
+    });
 
     const tokenAccessCoordinator = wiring.state.tokenAccessCoordinator as {
       getToken: ReturnType<typeof vi.fn>;
@@ -328,8 +347,6 @@ describe('OAuthManager wiring', () => {
       doGetProfileBuckets: ReturnType<typeof vi.fn>;
     };
     const authFlowOrchestrator = wiring.state.authFlowOrchestrator as {
-      authenticate: ReturnType<typeof vi.fn>;
-      authenticateMultipleBuckets: ReturnType<typeof vi.fn>;
       setRuntimeMessageBus: ReturnType<typeof vi.fn>;
     };
     const authStatusService = wiring.state.authStatusService as {
@@ -383,6 +400,9 @@ describe('OAuthManager wiring', () => {
     wiring.getAllAnthropicUsageInfo.mockResolvedValue(
       new Map([['bucket-a', { usage: 1 }]]),
     );
+    wiring.getAllAntigravityUsageInfo.mockResolvedValue(
+      new Map([['bucket-a', { usage: 3 }]]),
+    );
     wiring.getAllCodexUsageInfo.mockResolvedValue(
       new Map([['bucket-a', { usage: 2 }]]),
     );
@@ -401,6 +421,7 @@ describe('OAuthManager wiring', () => {
     expect(tokenAccessCoordinator.getToken).toHaveBeenCalledWith(
       'claudecode',
       undefined,
+      expect.any(AbortSignal),
     );
 
     await expect(manager.peekStoredToken('claudecode')).resolves.toStrictEqual(
@@ -409,18 +430,6 @@ describe('OAuthManager wiring', () => {
     await expect(manager.getOAuthToken('claudecode')).resolves.toStrictEqual(
       tokenObj,
     );
-
-    await manager.authenticate('claudecode', 'bucket-a');
-    expect(authFlowOrchestrator.authenticate).toHaveBeenCalledWith(
-      'claudecode',
-      'bucket-a',
-      undefined,
-    );
-
-    await manager.authenticateMultipleBuckets('claudecode', ['bucket-a']);
-    expect(
-      authFlowOrchestrator.authenticateMultipleBuckets,
-    ).toHaveBeenCalledWith('claudecode', ['bucket-a'], undefined);
 
     await expect(manager.getAuthStatus()).resolves.toStrictEqual([
       { provider: 'claudecode', authenticated: true, oauthEnabled: true },
@@ -460,32 +469,47 @@ describe('OAuthManager wiring', () => {
     expect(wiring.getHigherPriorityAuth).toHaveBeenCalledWith(
       'claudecode',
       settings,
-      settingsService,
+      false,
     );
 
-    await expect(manager.getAnthropicUsageInfo()).resolves.toStrictEqual({
+    await expect(
+      manager.getAnthropicUsageInfo(globalThis.fetch),
+    ).resolves.toStrictEqual({
       usage: 1,
     });
     expect(wiring.getAnthropicUsageInfo).toHaveBeenCalledWith(
+      globalThis.fetch,
       tokenStore,
       'bucket-a',
     );
 
-    await expect(manager.getAllAnthropicUsageInfo()).resolves.toStrictEqual(
-      new Map([['bucket-a', { usage: 1 }]]),
-    );
-    expect(wiring.getAllAnthropicUsageInfo).toHaveBeenCalledWith(tokenStore);
-
-    await expect(manager.getAllCodexUsageInfo()).resolves.toStrictEqual(
-      new Map([['bucket-a', { usage: 2 }]]),
-    );
-    expect(wiring.getAllCodexUsageInfo).toHaveBeenCalledWith(
+    await expect(
+      manager.getAllAnthropicUsageInfo(globalThis.fetch),
+    ).resolves.toStrictEqual(new Map([['bucket-a', { usage: 1 }]]));
+    expect(wiring.getAllAnthropicUsageInfo).toHaveBeenCalledWith(
+      globalThis.fetch,
       tokenStore,
-      config,
     );
 
     await expect(
-      manager.getAllCodexRateLimitResetCredits(),
+      manager.getAllAntigravityUsageInfo(globalThis.fetch),
+    ).resolves.toStrictEqual(new Map([['bucket-a', { usage: 3 }]]));
+    expect(wiring.getAllAntigravityUsageInfo).toHaveBeenCalledWith(
+      globalThis.fetch,
+      tokenStore,
+    );
+
+    await expect(
+      manager.getAllCodexUsageInfo(globalThis.fetch),
+    ).resolves.toStrictEqual(new Map([['bucket-a', { usage: 2 }]]));
+    expect(wiring.getAllCodexUsageInfo).toHaveBeenCalledWith(
+      globalThis.fetch,
+      tokenStore,
+      'https://api.example.test',
+    );
+
+    await expect(
+      manager.getAllCodexRateLimitResetCredits(globalThis.fetch),
     ).resolves.toStrictEqual(
       new Map([
         [
@@ -497,8 +521,9 @@ describe('OAuthManager wiring', () => {
       ]),
     );
     expect(wiring.getAllCodexRateLimitResetCredits).toHaveBeenCalledWith(
+      globalThis.fetch,
       tokenStore,
-      config,
+      'https://api.example.test',
     );
 
     const bus = {} as import('@vybestack/llxprt-code-core').MessageBus;
@@ -507,7 +532,7 @@ describe('OAuthManager wiring', () => {
   });
 
   it('getAnthropicUsageInfo returns null when the claudecode provider is not registered', async () => {
-    const tokenStore = createTokenStore();
+    const tokenStore = makeTokenStore();
     const manager = new OAuthManager(tokenStore);
 
     const providerRegistry = wiring.state.providerRegistry as {
@@ -515,12 +540,14 @@ describe('OAuthManager wiring', () => {
     };
     providerRegistry.getProvider.mockReturnValue(undefined);
 
-    await expect(manager.getAnthropicUsageInfo()).resolves.toBeNull();
+    await expect(
+      manager.getAnthropicUsageInfo(globalThis.fetch),
+    ).resolves.toBeNull();
     expect(wiring.getAnthropicUsageInfo).not.toHaveBeenCalled();
   });
 
   it('satisfies BucketFailoverOAuthManagerLike at compile-time', () => {
-    const manager = new OAuthManager(createTokenStore());
+    const manager = new OAuthManager(makeTokenStore());
     const managerLike: BucketFailoverOAuthManagerLike = manager;
     expect(managerLike).toBeDefined();
   });

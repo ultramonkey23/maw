@@ -1,3 +1,4 @@
+import type { ProfileDefinitionReads } from '@vybestack/llxprt-code-core';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -7,7 +8,6 @@
 import {
   isLoadBalancerProfile,
   type Profile,
-  type ProfileManager,
 } from '@vybestack/llxprt-code-settings';
 import type { ProviderActivationIntent } from '../api/config-types.js';
 import { expandTilde, getStringSetting } from './subagentSettingsAccess.js';
@@ -44,7 +44,7 @@ export interface RuntimeProfileResolution {
  */
 export async function resolveRuntimeProfile(
   profile: Profile,
-  profileManager: ProfileManager,
+  profileManager: Pick<ProfileDefinitionReads, 'loadProfile'>,
 ): Promise<RuntimeProfileResolution> {
   if (!isLoadBalancerProfile(profile)) {
     return { effectiveProfile: profile, primaryProfile: profile };
@@ -108,8 +108,8 @@ export async function resolveRuntimeProfile(
  * Without this, a profile like `zai` (provider 'anthropic', base-url
  * https://api.z.ai/api/anthropic) would fall back to the provider default
  * (api.anthropic.com), its z.ai key would never authenticate, and the request
- * would stall until the 5-minute first-response timeout — the subagent then
- * returns an empty result (Issue #2410).
+ * would stall with no response — the subagent then returns an empty result
+ * (Issue #2410).
  */
 export function buildActivationCliOverrides(
   profile: Profile,

@@ -23,11 +23,8 @@
  * Issue #2616 PR A: this module is explicit-only. The former module-level
  * activeContext pointer, its set/clear/peek/get accessors, and the
  * defaultRuntimeStateFactory fallback are deleted — a context exists only
- * when a caller supplies its settings service.
+ * when a caller supplies its identity data.
  */
-import type { Config } from '../config/config.js';
-import { MissingRuntimeProviderError } from './errors/MissingRuntimeProviderError.js';
-import type { RequestMediaResolutionService } from '../storage/request-media-resolver.js';
 import type { ProviderFileReferenceMetadata } from '../services/history/IContent.js';
 
 export interface ProviderFileBindingStore {
@@ -40,6 +37,12 @@ export interface ProviderFileBindingStore {
     reference: ProviderFileReferenceMetadata,
   ): Promise<void>;
 }
+
+export type RuntimeKind =
+  | 'cli-bootstrap'
+  | 'cli-interactive'
+  | 'agent'
+  | 'subagent';
 
 export interface RuntimeSettingsState {
   get(key: string): unknown;
@@ -63,57 +66,24 @@ export interface RuntimeSettingsState {
  * @requirement REQ-D01-003
  * @pseudocode lines 122-133
  */
-export interface ProviderRuntimeContext {
-  settingsService: RuntimeSettingsState;
-  config?: Config;
-  runtimeId?: string;
-  metadata?: Record<string, unknown>;
-  mediaResolver?: RequestMediaResolutionService;
-  requestMediaBudgetBytes?: number;
-  providerFileBindings?: ProviderFileBindingStore;
+export interface ProviderRequestCollaborators {
+  readonly runtimeId?: string;
+  readonly runtimeKind?: RuntimeKind;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/**
- * @plan PLAN-20260309-MESSAGEBUS-DI-REMEDIATION.P11
- * @requirement REQ-D01-002
- * @requirement REQ-D01-003
- * @pseudocode lines 122-133
- */
-export interface ProviderRuntimeContextInit {
-  settingsService?: RuntimeSettingsState | null;
-  config?: Config;
+export interface ProviderRuntimeContext {
   runtimeId?: string;
+  runtimeKind?: RuntimeKind;
   metadata?: Record<string, unknown>;
-  mediaResolver?: RequestMediaResolutionService;
-  requestMediaBudgetBytes?: number;
-  providerFileBindings?: ProviderFileBindingStore;
 }
 
 export function createProviderRuntimeContext(
-  init: ProviderRuntimeContextInit = {},
+  init: ProviderRuntimeContext = {},
 ): ProviderRuntimeContext {
-  const settingsService = init.settingsService;
-  if (!settingsService) {
-    throw new MissingRuntimeProviderError({
-      providerKey: 'provider-runtime',
-      missingFields: ['settings'],
-      requirement: 'REQ-SP4-004',
-      stage: 'createProviderRuntimeContext',
-      metadata: {
-        hint: 'init.settingsService is not provided. Construct the service at the composition site (e.g. via the runtime settings adapter) and pass it explicitly before creating provider runtime contexts.',
-      },
-      message:
-        'MissingProviderRuntimeError(provider-runtime): provider runtime context creation requires settings (REQ-SP4-004).',
-    });
-  }
-
   return {
-    settingsService,
-    config: init.config,
     runtimeId: init.runtimeId,
+    runtimeKind: init.runtimeKind,
     metadata: init.metadata,
-    mediaResolver: init.mediaResolver,
-    requestMediaBudgetBytes: init.requestMediaBudgetBytes,
-    providerFileBindings: init.providerFileBindings,
   };
 }

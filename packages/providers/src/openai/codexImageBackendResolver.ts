@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { RuntimeProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
 /**
  * Factory that builds a lazy resolveBackend closure for GenerateImageTool.
  *
@@ -74,8 +76,9 @@ export interface ResolvedImageBackendLike {
 
 export interface CodexImageBackendResolverDeps {
   readonly oauthManager: OAuthManager | undefined;
-  readonly getActiveProvider: () => IProvider | undefined;
-  readonly fetchImpl?: typeof fetch;
+  readonly getActiveProvider: () => IProvider | RuntimeProvider | undefined;
+  readonly fetchImpl: NetworkFetch;
+  readonly getBaseUrl?: () => string | undefined;
 }
 
 /**
@@ -145,7 +148,9 @@ export function createCodexImageBackendResolver(
     // canonical endpoint is used.
     const provider = deps.getActiveProvider();
     const activeBaseUrl =
-      provider === undefined ? undefined : getBaseUrlFromProvider(provider);
+      deps.getBaseUrl !== undefined
+        ? deps.getBaseUrl()
+        : getBaseUrlFromProvider(provider);
     const baseUrl = isCodexBaseUrl(activeBaseUrl)
       ? (activeBaseUrl as string)
       : DEFAULT_CODEX_BASE_URL;
@@ -154,7 +159,7 @@ export function createCodexImageBackendResolver(
     const backendDeps: CodexImageBackendDeps = {
       getCredential: () => resolveFreshCredential(oauthManager),
       getBaseUrl: () => baseUrl,
-      ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
+      fetchImpl: deps.fetchImpl,
     };
 
     return new CodexImageBackend(backendDeps);

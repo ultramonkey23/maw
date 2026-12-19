@@ -7,6 +7,7 @@
  * Split from LoggingProviderWrapper.apiTelemetry.test.ts for max-lines compliance.
  */
 
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import { describe, expect, it, vi, beforeEach } from 'bun:test';
 import { LoggingProviderWrapper } from '../LoggingProviderWrapper.js';
 import type { GenerateChatOptions, IContent, IProvider } from '../IProvider.js';
@@ -16,6 +17,7 @@ import {
   StubRedactor,
   createConfigStub,
   createRuntimeContext,
+  createSettingsOwner,
 } from './LoggingProviderWrapper.test-helpers.js';
 
 describe('LoggingProviderWrapper Enhanced Metrics', () => {
@@ -170,11 +172,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should pass total tokens (input + output) to performanceTracker via processStreamForMetrics', async () => {
       const provider = new MultiChunkWithUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -202,11 +210,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should capture TTFT (timeToFirstToken) on first chunk via processStreamForMetrics', async () => {
       const provider = new MultiChunkWithUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -235,11 +249,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should count chunks correctly via processStreamForMetrics', async () => {
       const provider = new MultiChunkWithUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -269,11 +289,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should capture TTFT on first token-bearing chunk (ignoring metadata-only chunks)', async () => {
       const provider = new MetadataThenTextProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -301,11 +327,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should treat tool_call blocks as token-bearing for TTFT detection', async () => {
       const provider = new ToolCallOnlyProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -333,11 +365,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should preserve first-chunk TTFT and chunk count when processStreamForMetrics errors', async () => {
       const provider = new TextThenErrorProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -371,11 +409,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should compute tokensPerSecond as cumulative average', async () => {
       const provider = new MultiChunkWithUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false);
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -437,11 +481,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should pass total tokens (input + output) to performanceTracker via logResponseStream', async () => {
       const provider = new MultiChunkForLoggingProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(true); // Logging ENABLED → logResponseStream path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -469,11 +519,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should capture TTFT and chunkCount via logResponseStream', async () => {
       const provider = new MultiChunkForLoggingProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(true); // Logging ENABLED → logResponseStream path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -544,11 +600,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should record failed logResponseStream calls as errors instead of completions', async () => {
       const provider = new TextThenErrorWithUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(true); // Logging ENABLED → logResponseStream path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -584,11 +646,17 @@ describe('LoggingProviderWrapper Enhanced Metrics', () => {
 
     it('should reset performance tracker metrics when clearState is called', async () => {
       const provider = new MultiChunkForLoggingProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(true);
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({

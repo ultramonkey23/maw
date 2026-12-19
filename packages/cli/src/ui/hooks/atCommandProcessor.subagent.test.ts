@@ -7,9 +7,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
 import { handleAtCommand } from './atCommandProcessor.js';
 import type { AgentToolHandle } from '@vybestack/llxprt-code-agents';
-import type { CliUiRuntime } from '../cliUiRuntime.js';
+import type { FixtureCommandRuntime } from '../../__tests__/slash-command-runtime-fixture.js';
 import {
   createTestFile,
+  unexpectedResourceRead,
   setupAtCommandTest,
   teardownAtCommandTest,
   type AtCommandTestSetup,
@@ -19,7 +20,7 @@ import * as path from 'path';
 describe('handleAtCommand (subagent @mentions)', () => {
   let setup: AtCommandTestSetup;
   let testRootDir: string;
-  let mockConfig: CliUiRuntime;
+  let mockConfig: FixtureCommandRuntime;
   let mockAddItem: ReturnType<typeof vi.fn>;
   let mockOnDebugMessage: ReturnType<typeof vi.fn>;
   let abortController: AbortController;
@@ -47,6 +48,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@typescriptexpert please review',
       config: mockConfig,
       addItem: mockAddItem,
@@ -83,6 +86,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@unknownagent do something',
       config: mockConfig,
       addItem: mockAddItem,
@@ -107,6 +112,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
 
   it('does not crash or nudge when subagentManager is undefined', async () => {
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@typescriptexpert please review',
       config: mockConfig,
       addItem: mockAddItem,
@@ -133,6 +140,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@typescriptexpert please review',
       config: mockConfig,
       addItem: mockAddItem,
@@ -163,6 +172,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@a @b do the thing',
       config: mockConfig,
       addItem: mockAddItem,
@@ -191,6 +202,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@typescriptexpert @typescriptexpert do the thing',
       config: mockConfig,
       addItem: mockAddItem,
@@ -231,6 +244,8 @@ describe('handleAtCommand (subagent @mentions)', () => {
     };
 
     const result = await handleAtCommand({
+      readResource: unexpectedResourceRead,
+      findResource: () => undefined,
       query: '@typescriptexpert review @realfile.txt',
       config: mockConfig,
       addItem: mockAddItem,

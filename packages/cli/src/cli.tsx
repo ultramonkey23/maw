@@ -1,8 +1,38 @@
-/**
+import {
+  createTerminalHost,
+  type TerminalHost,
+} from './session/terminalHost.js';
+import {
+  parseBootstrapArgs,
+  prepareRuntimeForProfile,
+} from './config/profileBootstrap.js';
+import { resolveProxy } from './config/configBuilder.js';
+import type {
+  AgentActivationOperation,
+  AgentForegroundHost,
+  AgentProfileApplication,
+  AgentProfilePreflight,
+  Agent,
+} from '@vybestack/llxprt-code-agents'; /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import {
+  HostCredentialOwner,
+  type CredentialAuthority,
+} from '@vybestack/llxprt-code-providers/auth.js';
+import {
+  type ImageOperationRunner,
+  patchStdio,
+  ExitCodes,
+  type LlxprtExtension,
+  type WorkspaceSkillOperations,
+  type Config,
+  type IContent,
+} from '@vybestack/llxprt-code-core';
+import { Storage } from '@vybestack/llxprt-code-settings';
 
 /**
  * @plan:PLAN-20260603-ISSUE1584.P12
@@ -47,17 +77,12 @@ if (wantWarningSuppression && !process.env.NODE_NO_WARNINGS) {
   });
 }
 
-import { wireMcpHostServices } from './mcpHostWiring.js';
 import { parseArguments } from './config/cliArgParser.js';
 import { loadSettings, type LoadedSettings } from './config/settings.js';
 import {
-  type Config,
-  patchStdio,
-  ExitCodes,
-} from '@vybestack/llxprt-code-core';
-import { debugLogger } from '@vybestack/llxprt-code-telemetry';
-import { createTokenStore } from '@vybestack/llxprt-code-providers/auth.js';
-import { Storage } from '@vybestack/llxprt-code-settings';
+  debugLogger,
+  type ConfigurationManager,
+} from '@vybestack/llxprt-code-telemetry';
 import { applySandboxBashrc } from './utils/sandbox-bashrc.js';
 import {
   runStartupMigration,
@@ -67,13 +92,14 @@ import {
   cleanupCheckpoints,
   runExitCleanup,
   registerSyncCleanup,
+  registerCleanup,
 } from './utils/cleanup.js';
-import { runZedIntegration } from '@vybestack/llxprt-code-zed-acp';
+import { handleAcpMode } from './cliAcpMode.js';
 import { cleanupExpiredSessions } from './utils/sessionCleanup.js';
 import { existsSync, mkdirSync } from 'fs';
 import { firstNonEmptyString } from './utils/coalesce.js';
 import {
-  configureEarlyDebugLogging,
+  configureCliDebugLogging,
   createMemoizedStdinReader,
   ensureStdinOrPromptProvided,
   handleVersionAndHelpFlags,
@@ -87,26 +113,66 @@ import {
   activateConfiguredProvider,
   configureProvidersAndServices,
   connectIdeClientIfEnabled,
-  ensureAcpProviderActivated,
   type ConfiguredProviderActivationResult,
 } from './cliProviderInit.js';
-import { guardUnconfiguredProvider } from './unconfiguredProviderGuard.js';
+import {
+  guardUnconfiguredProvider,
+  reportUnconfiguredProviderError,
+} from './unconfiguredProviderGuard.js';
 import {
   constructAgentWithSpinner,
   prepareTerminalSession,
 } from './cliTerminalSession.js';
+import {
+  createForegroundOwner,
+  type ForegroundOwnerOperations,
+} from './session/foregroundOwner.js';
 import { maybeHopIntoSandbox } from './cliSandbox.js';
 import {
-  bootstrapRuntimeAndConfig,
-  setupSessionRecording,
+  exitAfterSessionListOrDelete,
+  hasSessionManagementFlag,
+} from './cliSessionListAndDelete.js';
+import {
+  discoverCliProviderContributions,
+  bootstrapRuntimeAndConfig as bootstrap,
+  setupOwnerSessionRecording,
 } from './cliSessionBootstrap.js';
 import {
   captureBootstrapEnvPath,
   resolveBootstrapSelection,
   type BootstrapSelection,
+  type ObservationCallbacks,
 } from './observation/jspWiring.js';
-import { dispatchInteractiveOrNonInteractive } from './session/nonInteractiveSession.js';
-import { formatNonInteractiveError } from './session/errorReporting.js';
+import {
+  dispatchInteractiveOrNonInteractive,
+  runPipedOrPromptSession,
+  type ValidatedNonInteractiveRun,
+} from './session/nonInteractiveSession.js';
+import { getUserStartupWarnings } from './utils/userStartupWarnings.js';
+import { recordPromptInstallerWarnings } from './promptInstallerWarnings.js';
+import { validateNonInteractiveAuth } from './validateNonInteractiveAuth.js';
+import {
+  createNonInteractiveRun,
+  createHeadlessTurn,
+  createHeadlessInput,
+  createHeadlessCommandRun,
+  createHeadlessCommandLoader,
+  resolveHeadlessSlash,
+  createHeadlessFeedback,
+  createHeadlessErrorReporter,
+} from './nonInteractiveBindings.js';
+import {
+  getActiveProviderNameForApiError,
+  getErrorFallbackModel,
+} from './utils/apiErrorFormatting.js';
+import {
+  resolveContentPrefixIdentity,
+  createCliModelIdentityRuntime,
+} from './ui/utils/modelIdentity.js';
+import {
+  reportNonInteractiveError,
+  formatNonInteractiveError,
+} from './session/errorReporting.js';
 import {
   runDirectImageModeAndExit,
   buildImageModeFlags,
@@ -167,24 +233,6 @@ function setupProcessLifecycle(): () => void {
   return cleanupStdio;
 }
 
-/**
- * Zed/ACP runs its own runtime; it constructs per-session Agents via fromConfig
- * internally, so the foreground Agent is NOT built in the main flow. Returns
- * true when the Zed/ACP path was taken (main should return immediately).
- */
-async function handleZedAcpIntegration(
-  config: Config,
-  cleanupStdio: () => void,
-): Promise<boolean> {
-  if (!config.getExperimentalZedIntegration()) {
-    return false;
-  }
-  cleanupStdio();
-  ensureAcpProviderActivated(config);
-  await runZedIntegration(config, { onExitCleanup: runExitCleanup });
-  return true;
-}
-
 function hasExplicitProviderProfileSelector(argv: ParsedCliArgs): boolean {
   return [argv.provider, argv.profile, argv.profileLoad].some(
     (value) => typeof value === 'string' && value.trim().length > 0,
@@ -192,49 +240,255 @@ function hasExplicitProviderProfileSelector(argv: ParsedCliArgs): boolean {
 }
 
 /**
+ * What the foreground session owner needs from the preflight that created it:
+ * Agent admission, the session settings the interactive runtime logs through,
+ * and the telemetry flush and disposal the host itself performs. The rest of
+ * the preflight stays with the code that creates and finishes it.
+ */
+/**
  * Construct the SINGLE foreground Agent (#2378) and dispatch the interactive or
  * non-interactive session. The spinner wraps agent construction, which (via
  * fromConfig) owns Config.initialize() and the one session MessageBus. IDE
  * connection and session recording run AFTER because they depend on the
  * initialize() the Agent performs.
  */
-async function constructForegroundAgentAndDispatch(
-  config: Config,
-  settings: LoadedSettings,
-  argv: ParsedCliArgs,
-  workspaceRoot: string,
-  providerActivation: ConfiguredProviderActivationResult,
-  hasPipedInput: boolean,
-  readStdinData: () => Promise<string>,
-  bootstrapSelection: BootstrapSelection | null,
-): Promise<void> {
-  // Configure Unicode rendering before any Ink render (including the MCP
-  // initialization spinner inside constructAgentWithSpinner) so that Windows
-  // consoles with non-UTF-8 codepages fall back to ASCII borders/spinners.
-  configureUnicodeSupport(settings.merged.ui.unicode ?? 'auto');
-  const agent = await constructAgentWithSpinner(
-    config,
-    providerActivation.token,
-    providerActivation.intent,
-  );
-  await connectIdeClientIfEnabled(config);
-
-  const recording = await setupSessionRecording(
-    config,
-    argv,
-    bootstrapSelection,
-  );
-
-  await dispatchInteractiveOrNonInteractive({
-    config,
-    agent,
-    settings,
-    workspaceRoot,
-    recording,
-    hasPipedInput,
-    readStdinData,
-    suppressStartupWelcome: hasExplicitProviderProfileSelector(argv),
-  });
+class ForegroundSessionHost {
+  readonly #foreground: Promise<Agent>;
+  #restartExtension:
+    | ((extension: LlxprtExtension) => Promise<void>)
+    | undefined;
+  #skillOperations:
+    | Pick<
+        WorkspaceSkillOperations,
+        'list' | 'find' | 'reload' | 'isAdminEnabled'
+      >
+    | undefined;
+  constructor(
+    private readonly inputs: {
+      config: Config;
+      settings: LoadedSettings;
+      argv: ParsedCliArgs;
+      workspaceRoot: string;
+      providerActivation: ConfiguredProviderActivationResult;
+      owner: ForegroundOwnerOperations;
+      hasPipedInput: boolean;
+      readStdinData: () => Promise<string>;
+      bootstrapSelection: BootstrapSelection | null;
+      getMcpAuthProviderFactory: NonNullable<
+        AgentForegroundHost['mcpHost']
+      >['getAuthProviderFactory'];
+      credentialAuthority: CredentialAuthority;
+      terminalHost: TerminalHost;
+      debugConfiguration: ConfigurationManager;
+    },
+  ) {
+    const {
+      config,
+      settings,
+      argv,
+      providerActivation,
+      owner,
+      credentialAuthority,
+      getMcpAuthProviderFactory,
+    } = inputs;
+    configureUnicodeSupport(settings.merged.ui.unicode ?? 'auto');
+    const receipt = providerActivation.token;
+    if (receipt === undefined)
+      throw new Error('Missing foreground activation receipt');
+    this.#foreground = constructAgentWithSpinner(
+      config,
+      owner.admission,
+      receipt,
+      providerActivation.intent ?? {},
+      credentialAuthority,
+      getMcpAuthProviderFactory,
+      (skills) => {
+        this.#skillOperations = skills;
+      },
+      (restart) => {
+        this.#restartExtension = restart;
+      },
+      argv,
+    );
+  }
+  async run(): Promise<void> {
+    const agent = await this.#foreground;
+    await connectIdeClientIfEnabled(
+      () => agent.ide.getIdeMode(),
+      agent.ide.setIdeClientConnected.bind(agent.ide),
+    );
+    const warnings: string[] = [];
+    const { history, observation } = await setupOwnerSessionRecording(
+      this.inputs.config,
+      agent.session,
+      agent.session.listBrowserTargetsDetailed.bind(agent.session),
+      this.inputs.argv,
+      this.inputs.bootstrapSelection,
+      warnings,
+    );
+    await recordPromptInstallerWarnings(warnings);
+    const input = this.inputs.config.getQuestion();
+    await dispatchInteractiveOrNonInteractive(
+      input,
+      () =>
+        typeof this.inputs.config.isInteractive === 'function' &&
+        this.inputs.config.isInteractive(),
+      'agent',
+      warnings,
+      () => getUserStartupWarnings(this.inputs.settings.merged),
+      async (startupWarnings) => {
+        await this.launchInteractive(
+          startupWarnings,
+          history,
+          observation.callbacks,
+        );
+      },
+      () => this.inputs.config.getOutputFormat(),
+      (initialInput) =>
+        runPipedOrPromptSession(
+          initialInput,
+          this.inputs.hasPipedInput,
+          this.inputs.readStdinData,
+          () => this.validateRun(),
+          () => agent.hooks.triggerSessionStart(),
+          (reason) => agent.hooks.triggerSessionEnd(reason),
+          (error) => reportNonInteractiveError(this.inputs.config, error),
+          () => this.inputs.owner.flushTelemetry(),
+        ),
+    );
+    registerCleanup(() => this.inputs.owner.dispose());
+  }
+  private async validateRun(): Promise<ValidatedNonInteractiveRun> {
+    const agent = await this.#foreground;
+    const validated = await validateNonInteractiveAuth(
+      this.inputs.settings.merged.useExternalAuth,
+      this.inputs.config,
+      this.inputs.settings,
+      runExitCleanup,
+      agent.hasActiveProvider,
+      (key, value) => agent.setEphemeralSetting(key, value),
+    );
+    return {
+      run: createNonInteractiveRun(
+        agent.hasActiveProvider,
+        () => reportUnconfiguredProviderError(validated),
+        () => validated.getOutputFormat(),
+        () => validated.getDebugMode(),
+        () => validated.getSessionId(),
+        () => validated.getModel(),
+        createHeadlessFeedback(() => validated.getDebugMode()),
+        () => agent.getEphemeralSetting('emojifilter'),
+        resolveHeadlessSlash(
+          true,
+          createHeadlessCommandRun(
+            createHeadlessCommandLoader(
+              () => validated.userCommandsDir,
+              () => validated.projectCommandsDir,
+              () => validated.getProjectRoot(),
+              () => validated.getExtensions(),
+              () => validated.getFolderTrust(),
+              () => agent.ide.isTrustedFolder.bind(agent.ide),
+              () => validated.getShellReplacement(),
+              () => validated.getExcludeTools(),
+              () => validated.getCoreTools(),
+              () => validated.getApprovalMode(),
+              () => validated.getShellExecutionConfig(),
+              () => validated.getTargetDir(),
+              () => validated.getShouldUseNodePtyShell(),
+            ),
+            () => validated.getSessionId(),
+            () => agent.metrics.getMetrics(),
+          ),
+        ),
+        () =>
+          this.headlessTurn(
+            () => validated.getFileFilteringOptions(),
+            () => validated.getEnableRecursiveFileSearch(),
+            () => validated.getMaxSessionTurns(),
+            () => validated.getQuiet(),
+            () => validated.getSessionId(),
+          ),
+        createHeadlessErrorReporter(
+          () => getActiveProviderNameForApiError(validated),
+          (provider) => getErrorFallbackModel(validated, provider),
+        ),
+        () => this.inputs.owner.flushTelemetry(),
+      ),
+      report: (error) => reportNonInteractiveError(validated, error),
+    };
+  }
+  private async headlessTurn(
+    readFiltering: Parameters<typeof createHeadlessInput>[0],
+    readRecursive: Parameters<typeof createHeadlessInput>[1],
+    readMaxTurns: Parameters<typeof createHeadlessTurn>[2],
+    readQuiet: Parameters<typeof createHeadlessTurn>[3],
+    readSessionId: Parameters<typeof createHeadlessTurn>[4],
+  ) {
+    const agent = await this.#foreground;
+    return createHeadlessTurn(
+      createHeadlessInput(
+        readFiltering,
+        readRecursive,
+        (...args) => agent.workspace.shouldIgnoreFile(...args),
+        (...args) => agent.workspace.shouldGitIgnoreFile(...args),
+        (...args) => agent.workspace.shouldLlxprtIgnoreFile(...args),
+        (...args) => agent.workspace.filterFiles(...args),
+        (...args) => agent.workspace.filterFilesWithReport(...args),
+        (...args) => agent.workspace.getGlobExcludes(...args),
+        (...args) => agent.workspace.getReadManyFilesExcludes(...args),
+        () => agent.workspace.getDirectories(),
+        (path) => agent.workspace.containsPath(path),
+        (name) => agent.tools.get(name),
+        (server, uri) => agent.mcp.readResource(server, uri),
+        (identifier) => agent.mcp.findResource(identifier),
+      ),
+      (query, options) => agent.stream(query, options),
+      readMaxTurns,
+      readQuiet,
+      readSessionId,
+      () => agent.getEphemeralSetting('reasoning.includeInResponse') !== false,
+      () =>
+        resolveContentPrefixIdentity(
+          createCliModelIdentityRuntime({
+            getProvider: () => agent.getProvider(),
+            getModel: () => agent.getModel(),
+            getCurrentSequenceModel: () => agent.getCurrentSequenceModel(),
+            getActiveProfileName: () => agent.getActiveProfileName(),
+          }),
+        ),
+      () => agent.metrics.getMetrics(),
+      async () => {},
+    );
+  }
+  private async launchInteractive(
+    warnings: string[],
+    history: IContent[] | null,
+    observation: ObservationCallbacks,
+  ): Promise<void> {
+    const agent = await this.#foreground;
+    await startInteractiveUI(
+      this.inputs.config,
+      agent,
+      this.inputs.settings,
+      warnings,
+      this.inputs.workspaceRoot,
+      {
+        debugConfiguration: this.inputs.debugConfiguration,
+        observation,
+        terminalHost: this.inputs.terminalHost,
+        providerKeys:
+          this.inputs.credentialAuthority.createProviderKeyStorage(),
+        recordingOwner: 'agent',
+        runtimeSettings: this.inputs.owner.runtimeSettings,
+        skillOperations: this.#skillOperations,
+        restartExtension: this.#restartExtension,
+        resumedHistory: history ?? undefined,
+        suppressStartupWelcome: hasExplicitProviderProfileSelector(
+          this.inputs.argv,
+        ),
+      },
+    );
+  }
 }
 
 /**
@@ -249,7 +503,7 @@ async function constructForegroundAgentAndDispatch(
  *    provider-runtime assembly (identity, session bus, provider/OAuth managers)
  *    is owned by the providers package (`assembleCliProviderRuntime`).
  * 2. Declarative preflight (pre-agent): the CLI assembles a declarative
- *    activation intent and calls the public `preflightAgentActivation`
+ *    activation intent and calls the operation’s `preflight`
  *    agent-bootstrap entrypoint (via `activateConfiguredProvider`), which OWNS
  *    the provider-activation primitive and returns the typed auth outcome the
  *    CLI needs for the sandbox-hop + FATAL_AUTHENTICATION_ERROR decisions. The
@@ -258,31 +512,31 @@ async function constructForegroundAgentAndDispatch(
  * 3. Agent construction (fromConfig): `constructAgentWithSpinner(config)` builds
  *    the SINGLE foreground Agent via `createForegroundAgent` → `fromConfig`,
  *    which OWNS Config.initialize() and the one session MessageBus (built from
- *    the Config's policy engine, exposed via `agent.getMessageBus()`) and
+ *    the Config's policy engine) and
  *    ADOPTS the preflight activation state without re-running a second
  *    activation sequence. Runtime state/context seeding, provider wiring, policy
  *    engine, and scheduler singletons all live behind that public API, not in
  *    CLI code. IDE connect and session recording run just after (they depend on
  *    initialize()).
  * 4. Render/Run: the ONE Agent is threaded into the interactive UI or reused by
- *    the non-interactive stream; consumers read the session bus from
- *    `agent.getMessageBus()` instead of a separately-threaded bus.
+ *    the non-interactive stream; UI consent and hook display bind named
+ *    operations on the Agent auth and hook controls.
  *
  * Zed/ACP is the exception: it runs its own runtime and constructs per-session
  * Agents via `fromConfig` internally, so no foreground Agent is built for it.
  */
-function prepareSandboxCredentialStartup(workspaceRoot: string): void {
+function prepareSandboxCredentialStartup(
+  workspaceRoot: string,
+): HostCredentialOwner {
   const sandboxSocket = process.env.LLXPRT_CREDENTIAL_SOCKET;
-  const capabilityFd = process.env.LLXPRT_CAPABILITY_FD;
-  if (sandboxSocket !== undefined || capabilityFd !== undefined) {
-    createTokenStore();
-  }
+  const credentialOwner = new HostCredentialOwner(process.env);
   if (sandboxSocket !== undefined) {
     applySandboxBashrc(
       `${workspaceRoot}/.llxprt/sandbox.bashrc`,
       workspaceRoot,
     );
   }
+  return credentialOwner;
 }
 
 /**
@@ -332,13 +586,16 @@ async function runPostParseStartup(): Promise<void> {
   await cleanupCheckpoints();
 }
 
-/** Guard stdin-or-prompt unless image mode is active (bypasses the guard). */
+/**
+ * Guard stdin-or-prompt unless image mode is active or a session-management
+ * flag is present (both bypass the guard: neither takes a prompt).
+ */
 async function ensureStdinOrPrompt(
   argv: ParsedCliArgs,
   hasPipedInput: boolean,
   readStdinOnce: () => Promise<string>,
 ): Promise<void> {
-  if (!detectImageModeFromArgv(argv)) {
+  if (!detectImageModeFromArgv(argv) && !hasSessionManagementFlag(argv)) {
     await ensureStdinOrPromptProvided(
       hasPipedInput,
       readStdinOnce,
@@ -348,115 +605,313 @@ async function ensureStdinOrPrompt(
   }
 }
 
-export async function main() {
-  // Capture and scrub LLXPRT_JSP_BOOTSTRAP_FILE before any child-capable
-  // startup. No file I/O; resolved later, validated at observation setup.
-  const capturedEnvPath = captureBootstrapEnvPath();
-
-  wireMcpHostServices();
-  configureEarlyDebugLogging();
-
-  await handleVersionAndHelpFlags(process.argv.slice(2));
-
-  const cleanupStdio = setupProcessLifecycle();
-
-  const workspaceRoot = process.cwd();
-  prepareSandboxCredentialStartup(workspaceRoot);
-
-  const settings = loadSettings(workspaceRoot);
-
-  await maybeRelaunchForMemory(settings, capturedEnvPath);
-
-  const argv = await parseArguments(settings.merged);
-
-  const { bootstrapSelection, hasPipedInput, readStdinOnce } =
-    preparePostParseStartup(argv, capturedEnvPath);
-
-  await runPostParseStartup();
-
-  await ensureStdinOrPrompt(argv, hasPipedInput, readStdinOnce);
-  throwIfSettingsErrors(settings);
-  redirectConsoleForAcp(argv);
-
-  const { config, runtimeSettingsService } = await bootstrapRuntimeAndConfig(
-    settings,
-    argv,
-    workspaceRoot,
+async function exitIfDirectImage(
+  argv: ParsedCliArgs,
+  imageClient: { readonly runImageOperation: ImageOperationRunner },
+): Promise<void> {
+  const imageExitCode = await runDirectImageModeAndExit(argv, (input) =>
+    imageClient.runImageOperation(input),
   );
-
-  await rejectPromptInteractiveWithPipedStdin(argv);
-
-  await prepareTerminalSession(config, settings, argv);
-
-  const providerManager = await configureProvidersAndServices(
-    config,
-    settings,
-    argv,
-    runtimeSettingsService,
-  );
-
-  if (config.getListExtensions()) {
-    process.exit(0);
+  if (imageExitCode !== null) {
+    await runExitCleanup();
+    process.exit(imageExitCode);
   }
+}
 
-  // ACP/Zed runs its own runtime and constructs per-session Agents via
-  // fromConfig internally; it must be handled BEFORE the general
-  // non-interactive unconfigured-provider guard.
-  if (await handleZedAcpIntegration(config, cleanupStdio)) {
-    return;
+async function exitIfAuthenticationFailed(authFailed: boolean): Promise<void> {
+  if (authFailed) {
+    await runExitCleanup();
+    process.exit(ExitCodes.FATAL_AUTHENTICATION_ERROR);
   }
+}
 
-  // Non-interactive unconfigured-provider gate: exit FATAL_CONFIG_ERROR (52)
-  // BEFORE any provider activation or Agent construction when no provider is
-  // active and we are NOT in interactive mode. Uses the shared
-  // guardUnconfiguredProvider helper (single message, single exit code).
-  await guardUnconfiguredProvider(config, runExitCleanup);
+async function stopIfUnconfigured(
+  config: Config,
+  hasActiveProvider: () => boolean,
+): Promise<void> {
+  await guardUnconfiguredProvider(config, runExitCleanup, hasActiveProvider);
+}
 
-  // Declarative provider-activation PREFLIGHT runs PRE-AGENT (#2374/#2378).
-  const providerActivation = await activateConfiguredProvider(
-    config,
-    providerManager,
-    argv,
+async function prepareForegroundPreflight(
+  argv: ParsedCliArgs,
+  authority: CredentialAuthority,
+  providerContributions: Awaited<
+    ReturnType<typeof discoverCliProviderContributions>
+  >['providerContributions'],
+): Promise<AgentProfilePreflight> {
+  const parsed = parseBootstrapArgs();
+  const preflight = await prepareRuntimeForProfile(
+    {
+      ...parsed,
+      runtimeMetadata: {
+        ...parsed.runtimeMetadata,
+        proxy: resolveProxy(argv.proxy),
+      },
+    },
+    authority,
+    undefined,
+    undefined,
+    providerContributions,
   );
-  const initialAuthFailed = providerActivation.authFailed;
+  return preflight;
+}
 
-  // hop into sandbox if outside and sandboxing is enabled
+async function handleSandboxHop(
+  config: Config,
+  settings: LoadedSettings,
+  argv: ParsedCliArgs,
+  workspaceRoot: string,
+  prepareSandboxPreflight: Parameters<
+    typeof maybeHopIntoSandbox
+  >[0]['prepareSandboxPreflight'],
+  authFailed: boolean,
+  readStdinOnce: () => Promise<string>,
+  hasPipedInput: boolean,
+  bootstrapSelection: Parameters<
+    typeof maybeHopIntoSandbox
+  >[0]['bootstrapSelection'],
+): Promise<void> {
   await maybeHopIntoSandbox({
     config,
     settings,
     argv,
     workspaceRoot,
-    runtimeSettingsService,
-    initialAuthFailed,
+    prepareSandboxPreflight,
+    initialAuthFailed: authFailed,
     readStdin: readStdinOnce,
     hasPipedInput,
     bootstrapSelection,
   });
+}
 
-  if (initialAuthFailed) {
-    await runExitCleanup();
-    process.exit(ExitCodes.FATAL_AUTHENTICATION_ERROR);
-  }
+/**
+ * The preflight reads the foreground activation step makes: the unconfigured
+ * gate's active-provider probe and the declarative activation itself.
+ */
+interface ForegroundActivationReads {
+  hasActiveProvider(): boolean;
+  getActiveProviderName(): string | undefined;
+  preflight: AgentActivationOperation['preflight'];
+}
 
-  // Direct image mode: detect after config/auth but BEFORE conversational
-  // dispatch. Image mode runs the image-operation service directly and exits.
-  const imageExitCode = await runDirectImageModeAndExit(argv, config);
-  if (imageExitCode !== null) {
-    await runExitCleanup();
-    process.exit(imageExitCode);
-  }
+async function activateForegroundProvider(
+  config: Config,
+  argv: ParsedCliArgs,
+  preflight: ForegroundActivationReads,
+): Promise<ConfiguredProviderActivationResult> {
+  await stopIfUnconfigured(config, preflight.hasActiveProvider.bind(preflight));
+  return activateConfiguredProvider(config, preflight, argv, preflight);
+}
 
-  // Cleanup sessions before agent construction.
-  await cleanupExpiredSessions(config, settings.merged);
+async function prepareConfiguredTerminalSession(
+  config: Config,
+  settings: LoadedSettings,
+  argv: ParsedCliArgs,
+  readProfile: () => string | null,
+  loadProfile: AgentProfileApplication['load'],
+): Promise<void> {
+  await exitAfterSessionListOrDelete(argv, config, () => config.dispose());
+  await rejectPromptInteractiveWithPipedStdin(argv);
+  await prepareTerminalSession(config, settings, argv);
+  await configureProvidersAndServices(
+    config,
+    settings,
+    argv,
+    readProfile,
+    loadProfile,
+  );
+}
 
-  await constructForegroundAgentAndDispatch(
+async function runForegroundSession(input: {
+  config: Config;
+  settings: LoadedSettings;
+  argv: ParsedCliArgs;
+  workspaceRoot: string;
+  preflight: Awaited<ReturnType<typeof prepareForegroundPreflight>>;
+  readStdinOnce: () => Promise<string>;
+  hasPipedInput: boolean;
+  bootstrapSelection: Awaited<
+    ReturnType<typeof preparePostParseStartup>
+  >['bootstrapSelection'];
+  authFactories: Awaited<
+    ReturnType<typeof discoverCliProviderContributions>
+  >['authFactories'];
+  authority: CredentialAuthority;
+  terminalHost: TerminalHost;
+  debugConfiguration: ConfigurationManager;
+}): Promise<void> {
+  const {
+    config,
+    settings,
+    argv,
+    workspaceRoot,
+    preflight,
+    readStdinOnce,
+    hasPipedInput,
+    bootstrapSelection,
+    authFactories,
+    authority,
+    terminalHost,
+    debugConfiguration,
+  } = input;
+  // Non-interactive unconfigured-provider gate: exit FATAL_CONFIG_ERROR (52)
+  // before provider activation or Agent construction when no provider is active.
+  const providerActivation = await activateForegroundProvider(
+    config,
+    argv,
+    preflight,
+  );
+  await handleSandboxHop(
+    config,
+    settings,
+    argv,
+    workspaceRoot,
+    () => preflight.forkSandboxPreflight(),
+    providerActivation.authFailed,
+    readStdinOnce,
+    hasPipedInput,
+    bootstrapSelection,
+  );
+  await exitBeforeAgent(providerActivation.authFailed, argv, preflight);
+  await cleanupForegroundSessions(config, settings, preflight);
+  await new ForegroundSessionHost({
     config,
     settings,
     argv,
     workspaceRoot,
     providerActivation,
+    owner: createForegroundOwner(preflight),
     hasPipedInput,
-    readStdinOnce,
+    readStdinData: readStdinOnce,
     bootstrapSelection,
+    getMcpAuthProviderFactory: (type) =>
+      authFactories.getAuthProviderFactory(type),
+    credentialAuthority: authority,
+    terminalHost,
+    debugConfiguration,
+  }).run();
+}
+
+export async function main() {
+  const capturedEnvPath = captureBootstrapEnvPath();
+  const terminalHost = createTerminalHost();
+  const debugConfiguration = configureCliDebugLogging();
+  await handleVersionAndHelpFlags(process.argv.slice(2));
+
+  const { cleanupStdio, workspaceRoot, settings, argv, credentialOwner } =
+    await prepareCliStartupInput(capturedEnvPath);
+
+  const { bootstrapSelection, hasPipedInput, readStdinOnce } =
+    await prepareValidatedStartup(argv, capturedEnvPath, settings);
+
+  const authority = credentialOwner.authority;
+  const { providerContributions, authFactories } =
+    await discoverCliProviderContributions();
+  const preflight = await prepareForegroundPreflight(
+    argv,
+    authority,
+    providerContributions,
   );
+  const config = await bootstrap(settings, argv, workspaceRoot, preflight);
+  let preflightHandedOff = false;
+
+  try {
+    await prepareConfiguredTerminalSession(
+      config,
+      settings,
+      argv,
+      () => preflight.getCurrentProfileName(),
+      (name) => preflight.load(name),
+    );
+
+    await exitAfterExtensionList(config.getListExtensions(), preflight);
+
+    // ACP/Zed runs its own runtime and constructs per-session Agents via
+    // fromConfig internally; it must be handled BEFORE the general
+    // non-interactive unconfigured-provider guard.
+    if (
+      await handleAcpMode({
+        config,
+        settings,
+        argv,
+        workspaceRoot,
+        preflight,
+        readStdinOnce,
+        bootstrapSelection,
+        cleanupStdio,
+        providerContributions,
+        authority,
+      })
+    )
+      return;
+
+    await runForegroundSession({
+      config,
+      settings,
+      argv,
+      workspaceRoot,
+      preflight,
+      readStdinOnce,
+      hasPipedInput,
+      bootstrapSelection,
+      authFactories,
+      authority,
+      terminalHost,
+      debugConfiguration,
+    });
+    preflightHandedOff = true;
+  } finally {
+    if (!preflightHandedOff) await preflight.dispose();
+  }
+}
+
+function cleanupForegroundSessions(
+  config: Config,
+  settings: LoadedSettings,
+  preflight: Pick<AgentProfilePreflight, 'captureHistory'>,
+): ReturnType<typeof cleanupExpiredSessions> {
+  return cleanupExpiredSessions(config, settings.merged, undefined, () =>
+    preflight.captureHistory(),
+  );
+}
+
+async function exitAfterExtensionList(
+  listRequested: boolean,
+  activationOperation: { dispose(): void | Promise<void> },
+): Promise<void> {
+  if (!listRequested) return;
+  await activationOperation.dispose();
+  process.exit(0);
+}
+
+async function prepareValidatedStartup(
+  argv: Awaited<ReturnType<typeof parseArguments>>,
+  envPath: string | undefined,
+  settings: LoadedSettings,
+): Promise<ReturnType<typeof preparePostParseStartup>> {
+  const startup = preparePostParseStartup(argv, envPath);
+  await runPostParseStartup();
+  await ensureStdinOrPrompt(argv, startup.hasPipedInput, startup.readStdinOnce);
+  throwIfSettingsErrors(settings);
+  redirectConsoleForAcp(argv);
+  return startup;
+}
+
+async function prepareCliStartupInput(capturedEnvPath: string | undefined) {
+  const cleanupStdio = setupProcessLifecycle();
+  const workspaceRoot = process.cwd();
+  const credentialOwner = prepareSandboxCredentialStartup(workspaceRoot);
+  const settings = loadSettings(workspaceRoot);
+  await maybeRelaunchForMemory(settings, capturedEnvPath);
+  const argv = await parseArguments(settings.merged);
+  return { cleanupStdio, workspaceRoot, settings, argv, credentialOwner };
+}
+
+async function exitBeforeAgent(
+  authFailed: boolean,
+  argv: Parameters<typeof exitIfDirectImage>[0],
+  preflight: Parameters<typeof exitIfDirectImage>[1],
+): Promise<void> {
+  await exitIfAuthenticationFailed(authFailed);
+  await exitIfDirectImage(argv, preflight);
 }

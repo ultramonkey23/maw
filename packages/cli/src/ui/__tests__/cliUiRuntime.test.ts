@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { createUiSessionOwner } from '../../__tests__/uiSessionOwner.js';
 import { describe, it, expect } from 'bun:test';
-import type { ImageOperationRunner } from '@vybestack/llxprt-code-core';
-import {
-  buildSlashCommandRuntime,
-  buildUiRuntimeFromSource,
-  type UiRuntimeBareSource,
-} from '../cliUiRuntime.js';
+import { ApprovalMode } from '@vybestack/llxprt-code-agents';
+import { Config, Logger, MessageSenderType } from '@vybestack/llxprt-code-core';
+import { buildUiRuntimeFromSource } from '../../__tests__/ui-runtime-composition-fixture.js';
+import type { UiRuntimeBareSource } from '../cliUiRuntime.js';
+import { buildUiPortsForTest } from '../../__tests__/slash-command-runtime-fixture.js';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { AppEvent, appEvents } from '../../utils/events.js';
 
 /**
@@ -24,7 +26,6 @@ function createProxySource(
     get(_target, prop: string | symbol) {
       if (typeof prop === 'symbol') return undefined;
       if (prop in overrides) return overrides[prop];
-      if (prop === 'storage') return { id: 'mock-storage' };
       if (prop === 'extensionEnablementManager')
         return {
           id: 'mock-eem',
@@ -34,120 +35,126 @@ function createProxySource(
   }) as unknown as UiRuntimeBareSource;
 }
 
-describe('buildSlashCommandRuntime', () => {
-  it('breaks identity: the adapter is not the same object as the source', () => {
+describe('the interactive command ports', () => {
+  it('builds the ports from the runtime instead of returning it', async () => {
     const source = createProxySource();
-    const adapter = buildSlashCommandRuntime(source);
+    const ports = buildUiPortsForTest(source, await createUiSessionOwner());
 
-    expect(adapter).not.toBe(source);
+    for (const port of Object.values(ports)) {
+      expect(port).not.toBe(source);
+    }
   });
 
-  it('produces a plain object (not a Config subclass instance)', () => {
+  it('produces plain objects (not a Config subclass instance)', async () => {
     const source = createProxySource();
-    const adapter = buildSlashCommandRuntime(source);
+    const ports = buildUiPortsForTest(source, await createUiSessionOwner());
 
-    expect(Object.getPrototypeOf(adapter)).toBe(Object.prototype);
+    for (const port of Object.values(ports)) {
+      expect(Object.getPrototypeOf(port)).toBe(Object.prototype);
+    }
   });
 
-  it('delegates method calls through to the source across capability slices', () => {
+  it('delegates each read through to the source it was built from', async () => {
     const source = createProxySource();
-    const adapter = buildSlashCommandRuntime(source);
-
-    expect((adapter.getSessionId as () => string)()).toBe(
-      'delegated:getSessionId',
-    );
-    expect((adapter.getModel as () => string)()).toBe('delegated:getModel');
-    expect((adapter.getProvider as () => string)()).toBe(
-      'delegated:getProvider',
-    );
-    expect((adapter.getApprovalMode as () => string)()).toBe(
-      'delegated:getApprovalMode',
-    );
-    expect((adapter.getMaxSessionTurns as unknown as () => string)()).toBe(
-      'delegated:getMaxSessionTurns',
-    );
-    expect((adapter.isInteractive as unknown as () => string)()).toBe(
-      'delegated:isInteractive',
-    );
-  });
-
-  it('preserves the storage property reference', () => {
-    const source = createProxySource();
-    const adapter = buildSlashCommandRuntime(source);
+    const owner = await createUiSessionOwner();
+    const ports = buildUiPortsForTest(source, owner);
 
     expect(
-      (adapter as unknown as Record<string, unknown>).storage,
-    ).toStrictEqual({
-      id: 'mock-storage',
+      (ports.commandRegistry.getEnableHooksUI as unknown as () => string)(),
+    ).toBe('delegated:getEnableHooksUI');
+    expect(ports.fileCommands.getTargetDir()).toBe('delegated:getTargetDir');
+    expect(ports.chatCommands.getProjectRoot()).toBe(
+      'delegated:getProjectRoot',
+    );
+    expect(ports.containerRuntime.getModel()).toBe(owner.getModel());
+    expect(ports.slashCommandPorts.about?.getProvider()).toBe(
+      owner.getProvider(),
+    );
+    owner.setApprovalMode(ApprovalMode.YOLO);
+    expect(ports.approval.getApprovalMode()).toBe(ApprovalMode.YOLO);
+  });
+
+  it('writes the UI logger in the selected project directory without publishing a storage resource', async () => {
+    const config = new Config({
+      sessionId: 'ui-paths',
+      targetDir: process.cwd(),
+      cwd: process.cwd(),
+      debugMode: false,
+      model: 'test',
     });
+    const owner = await createUiSessionOwner(config);
+    const ports = buildUiPortsForTest(config, owner);
+    const logger = new Logger(
+      ports.browserSession.getSessionId(),
+      ports.chatCommands.projectTempDir,
+    );
+    try {
+      await logger.logMessage(MessageSenderType.USER, 'selected-ui-path');
+      expect(
+        await readFile(join(config.projectTempDir, 'logs.json'), 'utf8'),
+      ).toContain('selected-ui-path');
+    } finally {
+      await logger.close();
+    }
+    for (const port of Object.values(ports)) {
+      expect('storage' in port).toBe(false);
+    }
   });
 
-  it('preserves the extensionEnablementManager property reference', () => {
+  it('preserves the extensionEnablementManager property reference', async () => {
     const source = createProxySource();
-    const adapter = buildSlashCommandRuntime(source);
+    const ports = buildUiPortsForTest(source, await createUiSessionOwner());
 
     expect(
-      (adapter as unknown as Record<string, unknown>)
-        .extensionEnablementManager,
+      ports.commandRegistry.extensionEnablementManager as unknown,
     ).toStrictEqual({ id: 'mock-eem' });
   });
 
-  it('supports absent optional agent-client factory helpers', () => {
-    const source = createProxySource({ getAgentClientFactory: undefined });
-    const adapter = buildSlashCommandRuntime(source);
+  it('does not expose a client factory from the workspace reads', async () => {
+    const source = createProxySource();
+    const ports = buildUiPortsForTest(source, await createUiSessionOwner());
 
-    expect(adapter.getAgentClientFactory?.()).toBeUndefined();
+    for (const port of Object.values(ports)) {
+      expect('getAgentClientFactory' in port).toBe(false);
+    }
   });
 });
 
-describe('buildSlashCommandRuntime image capability', () => {
-  /**
-   * `/image` reaches the runner through `config.getRunImageOperation()` on the
-   * FLATTENED slash-command runtime. The flattening spreads
-   * `Object.values(capabilities)`, so a capability exposed as a bare function
-   * rather than inside a slice object contributes no own enumerable properties
-   * and disappears silently — the command then reports "no image backend
-   * configured" even when one is wired.
-   */
-  it('forwards getRunImageOperation through the flattened runtime', () => {
-    const runner = () =>
-      Promise.resolve({ absoluteOutputPath: '/tmp/out.png' });
-    const source = createProxySource({
-      getRunImageOperation: () => runner,
-    });
-
-    const adapter = buildSlashCommandRuntime(source);
-
-    expect(typeof adapter.getRunImageOperation).toBe('function');
-    expect(adapter.getRunImageOperation?.()).toBe(
-      // runner is a minimal stand-in for the full ImageOperationRunner type.
-      runner as unknown as ImageOperationRunner,
-    );
-  });
-
-  it('omits getRunImageOperation when the source does not expose it', () => {
-    const source = createProxySource({ getRunImageOperation: undefined });
-    const adapter = buildSlashCommandRuntime(source);
-
-    expect(adapter.getRunImageOperation).toBeUndefined();
+describe('the interactive command ports image authority', () => {
+  it('does not publish executable image capability on any port', async () => {
+    const source = createProxySource();
+    const ports = buildUiPortsForTest(source, await createUiSessionOwner());
+    for (const port of Object.values(ports)) {
+      expect('getRunImageOperation' in port).toBe(false);
+      expect('imageBackendResolver' in port).toBe(false);
+    }
   });
 });
 
 describe('buildUiRuntimeFromSource', () => {
-  it('uses the application event singleton when the source has no emitter', () => {
-    const source = createProxySource({
-      getExtensionEvents: () => undefined,
-    });
-    const runtime = buildUiRuntimeFromSource(source);
+  it('subscribes to the retained MCP facade and does not listen to the application singleton', async () => {
+    const source = createProxySource();
+    const owner = await createUiSessionOwner();
+    const listeners = new Set<() => void>();
+    owner.mcp.subscribeStatus = (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    };
+    const runtime = buildUiRuntimeFromSource(source, owner);
     let notifications = 0;
     const unsubscribe = runtime.events.onMcpClientUpdate(() => {
       notifications += 1;
     });
 
     appEvents.emit(AppEvent.McpClientUpdate, new Map());
+    expect(notifications).toBe(0);
+    for (const listener of listeners) listener();
     unsubscribe();
     appEvents.emit(AppEvent.McpClientUpdate, new Map());
 
+    for (const listener of listeners) listener();
     expect(notifications).toBe(1);
   });
 });

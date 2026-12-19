@@ -1,45 +1,47 @@
+import {
+  CONTINUE_LATEST,
+  type Config,
+  type IContent,
+  deleteSession,
+  getProjectHash,
+  listSessions,
+  writeToStderr,
+  writeToStdout,
+} from '@vybestack/llxprt-code-core';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { loadCliConfig } from './config/config.js';
+import type { Agent } from '@vybestack/llxprt-code-agents';
+
+import { buildMcpAuthFactoryRegistry } from '@vybestack/llxprt-code-mcp/auth/mcp-auth-factory.js';
+import { sessionId } from '@vybestack/llxprt-code-telemetry';
 import chalk from 'chalk';
+import type { ConfigBuildPreflight } from './config/config.js';
+import { ignoreReady, loadCliConfig } from './config/config.js';
 import type { LoadedSettings } from './config/settings.js';
 import {
-  type Config,
-  SessionRecordingService,
-  RecordingIntegration,
-  SessionDiscovery,
-  SessionTransitionService,
-  resumeSession,
-  listSessions,
-  deleteSession,
-  getProjectHash,
-  type ContinueTarget,
-  type IContent,
-  type LockHandle,
-} from '@vybestack/llxprt-code-core';
-import { sessionId, debugLogger } from '@vybestack/llxprt-code-telemetry';
-import {
-  ProfileManager,
-  SettingsService,
-} from '@vybestack/llxprt-code-settings';
-import { ExtensionStorage, loadExtensions } from './config/extension.js';
-import { registerCleanup } from './utils/cleanup.js';
-import { setCliRuntimeContext } from '@vybestack/llxprt-code-providers/runtime.js';
+  classifyContinueRef,
+  describeUnreadableRecordings,
+  recordStartupWarning,
+  warnSkippedRecordings,
+} from './startupResumeWarnings.js';
+
 import { promises as fsPromises } from 'fs';
-import { basename, join } from 'path';
-import { ExtensionEnablementManager } from './config/extensions/extensionEnablement.js';
-import { resolveForegroundRuntimeId } from './config/profileBootstrap.js';
-import { wireMcpAuthFactories } from './mcpHostWiring.js';
+import { basename } from 'path';
 import type { ParsedCliArgs } from './cliBootstrap.js';
+import { ExtensionStorage, loadExtensions } from './config/extension.js';
 import {
-  initializeObservationProducer,
-  stopObservationProducer,
+  ExtensionEnablementManager,
+  type ExtensionSelection,
+} from './config/extensions/extensionEnablement.js';
+import {
   type BootstrapSelection,
+  createSessionObservation,
 } from './observation/jspWiring.js';
+import { registerCleanup, runExitCleanup } from './utils/cleanup.js';
 
 /** Format a single recorded-session summary line for --list-sessions output. */
 export function formatSessionSummaryLine(
@@ -51,63 +53,46 @@ export function formatSessionSummaryLine(
   return `  ${index + 1}. ${session.sessionId.slice(0, 8)}  ${modified}  ${sizeKb} KB  ${session.provider}/${session.model}`;
 }
 
-/**
- * Handle the --list-sessions and --delete-session flags. Both perform their
- * own process.exit, so this returns only when neither flag was supplied.
- */
+/** Handle session flags before starting or resuming a recording. */
 export async function handleSessionListAndDelete(
-  argv: ParsedCliArgs,
+  argv: Pick<ParsedCliArgs, 'listSessions' | 'deleteSession'>,
   chatsDir: string,
   projectHash: string,
+  config: Pick<Config, 'dispose'>,
 ): Promise<void> {
-  if (argv.listSessions === true) {
-    const { sessions } = await listSessions(chatsDir, projectHash);
-    if (sessions.length === 0) {
-      debugLogger.log('No recorded sessions for this project.');
-    } else {
-      debugLogger.log(`Sessions for this project (${sessions.length}):
-`);
-      sessions.forEach((session, i) => {
-        debugLogger.log(formatSessionSummaryLine(session, i));
-      });
+  const deleteRef = argv.deleteSession;
+  const shouldDelete = typeof deleteRef === 'string' && deleteRef.length > 0;
+  if (argv.listSessions !== true && !shouldDelete) return;
+
+  let exitCode = 0;
+  try {
+    await fsPromises.mkdir(chatsDir, { recursive: true });
+    if (argv.listSessions === true) {
+      const { sessions } = await listSessions(chatsDir, projectHash);
+      if (sessions.length === 0) {
+        writeToStdout('No recorded sessions for this project.\n');
+      } else {
+        writeToStdout(`Sessions for this project (${sessions.length}):\n`);
+        sessions.forEach((session, i) => {
+          writeToStdout(`${formatSessionSummaryLine(session, i)}\n`);
+        });
+      }
+    } else if (shouldDelete) {
+      const result = await deleteSession(deleteRef, chatsDir, projectHash);
+      if (result.ok) {
+        writeToStdout(
+          `${chalk.green(`Deleted session ${result.deletedSessionId.slice(0, 8)}`)}\n`,
+        );
+      } else {
+        writeToStderr(`${chalk.red(result.error)}\n`);
+        exitCode = 1;
+      }
     }
-    process.exit(0);
+  } finally {
+    registerCleanup(() => config.dispose());
+    await runExitCleanup();
   }
-
-  // Preserve old empty-string falsy behavior: only process non-empty strings
-  if (typeof argv.deleteSession === 'string' && argv.deleteSession.length > 0) {
-    const result = await deleteSession(
-      argv.deleteSession,
-      chatsDir,
-      projectHash,
-    );
-    if (result.ok) {
-      debugLogger.log(
-        chalk.green(`Deleted session ${result.deletedSessionId.slice(0, 8)}`),
-      );
-      process.exit(0);
-    }
-    debugLogger.error(chalk.red(result.error));
-    process.exit(1);
-  }
-}
-
-export interface ResolvedRecording {
-  recordingService: SessionRecordingService;
-  resumedHistory: IContent[] | null;
-  resumedLockHandle: LockHandle | null;
-  /** The resumed session's ID, or null for new/fallback sessions. */
-  resumedSessionId: string | null;
-}
-
-export interface SessionRecordingSetup extends ResolvedRecording {
-  recordingIntegration: RecordingIntegration;
-}
-
-export interface RuntimeConfigBootstrap {
-  config: Config;
-  extensions: ReturnType<typeof loadExtensions>;
-  runtimeSettingsService: SettingsService;
+  process.exit(exitCode);
 }
 
 /**
@@ -123,94 +108,58 @@ export interface RuntimeConfigBootstrap {
  * agent.getMessageBus(); Config.initialize() likewise runs behind agent
  * construction rather than here.
  */
+function loadBootstrapExtensions(
+  selection: ExtensionSelection,
+  workspaceRoot: string,
+) {
+  const extensionEnablementManager = new ExtensionEnablementManager(
+    ExtensionStorage.getUserExtensionsDir(),
+    selection,
+  );
+  return {
+    extensionEnablementManager,
+    extensions: loadExtensions(extensionEnablementManager, workspaceRoot),
+  };
+}
+
 export async function bootstrapRuntimeAndConfig(
   settings: LoadedSettings,
   argv: ParsedCliArgs,
   workspaceRoot: string,
-): Promise<RuntimeConfigBootstrap> {
-  // Single source of truth for the foreground runtime id — the same id
-  // prepareRuntimeForProfile() uses inside loadCliConfig — so the write-once
-  // default pointer is claimed idempotently across every bootstrap phase
-  // (issue #2300).
-  const runtimeId = resolveForegroundRuntimeId();
-  const runtimeSettingsService = new SettingsService();
-  setCliRuntimeContext(runtimeSettingsService, undefined, {
-    runtimeId,
-    metadata: { source: 'cli-bootstrap', stage: 'pre-config' },
-  });
-
-  const extensionEnablementManager = new ExtensionEnablementManager(
-    ExtensionStorage.getUserExtensionsDir(),
-    argv.extensions,
-  );
-  const extensions = loadExtensions(extensionEnablementManager, workspaceRoot);
-
-  // Discover installed provider plugins once, before any provider manager is
-  // constructed, so alias construction can dispatch through the resulting
-  // registry (issue #2758). Installing a package is what makes a provider
-  // available; there is nothing to configure. A broken plugin fails startup
-  // here rather than being skipped.
-  const { loadInstalledRuntimePlugins } = await import(
-    '@vybestack/llxprt-code-providers/composition.js'
-  );
-  const providerContributions = await loadInstalledRuntimePlugins();
-
-  // Thread the plugin-contributed MCP auth factories into the transport's
-  // startup-only registry (#2764), so a server selecting a custom
-  // `authProviderType` resolves through its plugin. Registration replaces
-  // any previously registered set (the `registerMcpHostServices`
-  // precedent), so repeated in-process bootstrap re-registers safely.
-  wireMcpAuthFactories(providerContributions);
-
-  const config = await loadCliConfig(
-    settings.merged,
-    extensions,
-    extensionEnablementManager,
-    sessionId,
-    argv,
-    workspaceRoot,
-    { settingsService: runtimeSettingsService, providerContributions },
-  );
-  const profileManager = new ProfileManager();
-  setCliRuntimeContext(runtimeSettingsService, config, {
-    runtimeId,
-    metadata: { source: 'cli-bootstrap', stage: 'post-config' },
-    profileManager,
-  });
-
-  return { config, extensions, runtimeSettingsService };
-}
-
-/**
- * Release resumed recording and lock after a failed restoreHistory. Each
- * step is independently caught so cleanup failures never prevent the
- * fresh-session fallback (issue #1873).
- */
-async function releaseResumedResources(
-  recordingService: SessionRecordingService,
-  lockHandle: LockHandle | null,
-): Promise<void> {
+  preflight: ConfigBuildPreflight,
+): Promise<Config> {
+  registerCleanup(() => preflight.dispose());
   try {
-    await recordingService.dispose();
-  } catch (err) {
-    debugLogger.warn(
-      chalk.yellow(
-        `Failed to dispose resumed recording during fallback: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      ),
+    const { extensionEnablementManager, extensions } = loadBootstrapExtensions(
+      {
+        enabledOverride: argv.extensions,
+        disabled: settings.merged.extensions.disabled,
+      },
+      workspaceRoot,
     );
-  }
-  try {
-    await lockHandle?.release();
-  } catch (err) {
-    debugLogger.warn(
-      chalk.yellow(
-        `Failed to release session lock during fallback: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      ),
+    return await loadCliConfig(
+      {
+        settings: settings.merged,
+        userSettings: settings.user.settings,
+        extensions,
+        extensionEnablementManager,
+        sessionId,
+        argv,
+        cwd: workspaceRoot,
+        preflight,
+      },
+      ignoreReady,
     );
+  } catch (primary) {
+    try {
+      await preflight.dispose();
+    } catch (cleanup) {
+      throw new AggregateError(
+        [primary, cleanup],
+        'CLI bootstrap cleanup failed',
+      );
+    }
+    throw primary;
   }
 }
 
@@ -226,307 +175,156 @@ async function releaseResumedResources(
  * recording-suite weight.
  */
 export function setupObservation(
-  config: Config,
+  config: Pick<Config, 'getProjectRoot' | 'getSessionId'>,
   selection: BootstrapSelection | null,
-): void {
+): ReturnType<typeof createSessionObservation> {
   const projectRoot = config.getProjectRoot();
   // loadBootstrap disables observation (one stderr warning, startup continues)
   // when the bootstrap file cannot be read, but still fails fast
   // (FatalConfigError, exit 52) on a file that reads but is malformed,
   // insecure, or version-mismatched. Recording cleanup is registered above,
   // so the process exits cleanly on either path.
-  initializeObservationProducer(
-    {
+  return createSessionObservation({
+    context: {
       repository: basename(projectRoot),
       path: projectRoot,
       agentKind: 'llxprt',
       displayName: basename(projectRoot),
     },
     selection,
-  );
-}
-
-function registerRecordingCleanup(
-  recordingIntegration: RecordingIntegration,
-  recordingService: SessionRecordingService,
-  lockHandle: LockHandle | null,
-): void {
-  registerCleanup(async () => {
-    const failures: unknown[] = [];
-    for (const operation of [
-      () => stopObservationProducer(),
-      () => recordingIntegration.dispose(),
-      () => recordingService.dispose(),
-      () => lockHandle?.release() ?? Promise.resolve(),
-    ]) {
-      try {
-        await operation();
-      } catch (error: unknown) {
-        failures.push(error);
-      }
-    }
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) {
-      throw new AggregateError(failures, 'Session recording cleanup failed');
-    }
-  });
-}
-
-function activateRecording(
-  config: Config,
-  recordingService: SessionRecordingService,
-  lockHandle: LockHandle | null,
-  bootstrapSelection: BootstrapSelection | null,
-): RecordingIntegration {
-  const integration = new RecordingIntegration(
-    recordingService,
-    config.createSessionPersistenceService(recordingService.getSessionId()),
-  );
-  registerRecordingCleanup(integration, recordingService, lockHandle);
-  setupObservation(config, bootstrapSelection);
-  return integration;
-}
-
-export async function setupSessionRecording(
-  config: Config,
-  argv: ParsedCliArgs,
-  bootstrapSelection: BootstrapSelection | null,
-): Promise<SessionRecordingSetup> {
-  const projectHash = getProjectHash(config.getProjectRoot());
-  const chatsDir = join(config.getProjectTempDir(), 'chats');
-  await fsPromises.mkdir(chatsDir, { recursive: true });
-
-  // --list-sessions / --delete-session: handle early exits.
-  await handleSessionListAndDelete(argv, chatsDir, projectHash);
-
-  const {
-    recordingService,
-    resumedHistory,
-    resumedLockHandle,
-    resumedSessionId,
-  } = await createOrResumeRecording(config, projectHash, chatsDir);
-
-  let activeRecordingService = recordingService;
-  let activeLockHandle = resumedLockHandle;
-  let didFallback = false;
-
-  if (resumedHistory && resumedHistory.length > 0) {
-    const agentClient = config.getAgentClient();
-    try {
-      await agentClient.restoreHistory(resumedHistory);
-      // Adoption happens here — AFTER a successful restoreHistory — so a
-      // corrupted session's ID is never adopted. TodoStore and other
-      // session-scoped services see only a successfully-resumed session ID.
-      if (resumedSessionId !== null) {
-        config.adoptSessionId(resumedSessionId);
-      }
-    } catch (err) {
-      const messageText = err instanceof Error ? err.message : String(err);
-      debugLogger.warn(
-        chalk.yellow(
-          `Could not restore conversation history (session ${resumedSessionId ?? 'unknown'}): ${messageText}. ` +
-            'Falling back to a new session.',
-        ),
-      );
-      // Release resources FIRST so cleanup runs even if resetChat or
-      // buildNewRecordingService throw (issue #1873).
-      await releaseResumedResources(recordingService, resumedLockHandle);
-      // restoreHistory is not atomic — it may have partially populated the
-      // AgentClient's history before throwing. Reset so no half-restored
-      // items persist into the fresh session.
-      try {
-        await agentClient.resetChat();
-      } catch (resetErr) {
-        debugLogger.warn(
-          chalk.yellow(
-            `Failed to reset chat after restoreHistory failure: ${
-              resetErr instanceof Error ? resetErr.message : String(resetErr)
-            }`,
-          ),
-        );
-      }
-      // Rebuild the configured session recording after the failed resume.
-      // Lock acquisition and file materialization remain fail-fast.
-      try {
-        activeRecordingService = await buildNewRecordingService(
-          config,
-          projectHash,
-          chatsDir,
-        );
-      } catch (buildErr) {
-        throw new Error(
-          `Failed to create fallback recording service: ${
-            buildErr instanceof Error ? buildErr.message : String(buildErr)
-          }`,
-        );
-      }
-      activeLockHandle = null;
-      didFallback = true;
-    }
-  } else if (resumedSessionId !== null) {
-    // Resume succeeded with no restorable content — still adopt the session ID
-    // so future events append to the resumed session's file.
-    config.adoptSessionId(resumedSessionId);
-  }
-
-  // Register cleanup before observation setup. An explicitly invalid bootstrap
-  // is meant to fail startup, but it must not strand the recording service or
-  // the already-acquired lock handle on the way out.
-  const recordingIntegration = activateRecording(
-    config,
-    activeRecordingService,
-    activeLockHandle,
-    bootstrapSelection,
-  );
-
-  return {
-    recordingService: activeRecordingService,
-    recordingIntegration,
-    resumedHistory: didFallback ? null : resumedHistory,
-    resumedLockHandle: activeLockHandle,
-    resumedSessionId: didFallback ? null : resumedSessionId,
-  };
-}
-
-/** Build and lock a fresh SessionRecordingService for the current run. */
-export function buildNewRecordingService(
-  config: Config,
-  projectHash: string,
-  chatsDir: string,
-): Promise<SessionRecordingService> {
-  return SessionRecordingService.createLocked({
     sessionId: config.getSessionId(),
-    projectHash,
-    chatsDir,
-    workspaceDirs: [...config.getWorkspaceContext().getDirectories()],
-    provider: config.getProvider() ?? 'unknown',
-    model: config.getModel(),
-    mediaStore: config.getLocalMediaStore(),
-    maxQueueBytes: config.getSessionRecordingQueueByteLimit(),
   });
 }
 
-function startupCheckpointTarget(
+async function resumeOwnerRecording(
+  session: Pick<Agent['session'], 'resume' | 'setRecording'>,
+  listTargets: Agent['session']['listBrowserTargetsDetailed'],
   continueRef: string,
-  targets: readonly ContinueTarget[],
-): Extract<ContinueTarget, { kind: 'checkpoint' }> | null {
-  const resolved = SessionDiscovery.resolveContinueRef(continueRef, targets);
-  if ('error' in resolved) {
-    const matchesCheckpoint = targets.some(
-      (target) =>
-        target.kind === 'checkpoint' &&
-        (target.checkpointId === continueRef ||
-          target.checkpointName === continueRef),
+  startupWarnings: string[],
+): Promise<IContent[] | null> {
+  // Discovery here only classifies the reference against unreadable recordings
+  // so they can be reported to the user; the owner performs the actual resume.
+  const { targets, unreadableRecordings } = await listTargets();
+  const { resumeRef, namedUnreadable } = classifyContinueRef(
+    continueRef,
+    targets,
+    unreadableRecordings,
+  );
+  warnSkippedRecordings(
+    unreadableRecordings.filter(
+      (recording) => !namedUnreadable.includes(recording),
+    ),
+    startupWarnings,
+  );
+  if (namedUnreadable.length > 0) {
+    recordStartupWarning(
+      startupWarnings,
+      `Could not resume session (ref: ${continueRef}): the recording is unreadable:\n` +
+        describeUnreadableRecordings(namedUnreadable),
     );
-    if (matchesCheckpoint) throw new Error(resolved.error);
+    await session.setRecording({ enabled: true });
     return null;
   }
-  if (resolved.target.kind !== 'checkpoint') return null;
-  return resolved.target;
+  let resumed: readonly IContent[];
+  let restoreWarning: string | undefined;
+  try {
+    resumed = await session.resume(
+      resumeRef === CONTINUE_LATEST ? 'latest' : resumeRef,
+      {
+        startup: true,
+        onStartupRestoreFailure: (sessionId, reason) => {
+          restoreWarning = `Could not restore conversation history (session ${sessionId}): ${reason}. Falling back to a new session.`;
+        },
+      },
+    );
+  } catch (error: unknown) {
+    if (
+      error instanceof AggregateError ||
+      (error instanceof Error &&
+        (error.message.includes('Ambiguous continue target name') ||
+          error.message.startsWith('Cannot adopt recording session ')))
+    ) {
+      throw error;
+    }
+    recordStartupWarning(
+      startupWarnings,
+      restoreWarning ??
+        `Could not resume session (ref: ${continueRef}): ${
+          error instanceof Error ? error.message : String(error)
+        }. Falling back to a new session.`,
+    );
+    await session.setRecording({ enabled: true });
+    return null;
+  }
+  return [...resumed];
 }
 
-async function forkStartupCheckpoint(
-  target: Extract<ContinueTarget, { kind: 'checkpoint' }>,
-  config: Config,
-  projectHash: string,
-  chatsDir: string,
-): Promise<ResolvedRecording> {
-  const result = await new SessionTransitionService({
-    mediaStore: config.getLocalMediaStore(),
-    maxQueueBytes: config.getSessionRecordingQueueByteLimit(),
-  }).forkFromCheckpoint(
-    target,
-    chatsDir,
-    projectHash,
-    config.getProvider() ?? 'unknown',
-    config.getModel(),
-    [...config.getWorkspaceContext().getDirectories()],
-  );
-  if (!result.ok) {
-    throw new Error(`Failed to fork checkpoint: ${result.error}`);
+export async function setupOwnerSessionRecording(
+  config: Pick<
+    Config,
+    | 'getProjectRoot'
+    | 'getSessionId'
+    | 'projectChatsDir'
+    | 'getContinueSessionRef'
+    | 'dispose'
+  >,
+  session: Pick<Agent['session'], 'getRecording' | 'setRecording' | 'resume'>,
+  listTargets: Agent['session']['listBrowserTargetsDetailed'],
+  argv: Pick<ParsedCliArgs, 'listSessions' | 'deleteSession'>,
+  bootstrapSelection: BootstrapSelection | null,
+  startupWarnings: string[] = [],
+): Promise<{
+  history: IContent[] | null;
+  observation: ReturnType<typeof setupObservation>;
+}> {
+  const projectHash = getProjectHash(config.getProjectRoot());
+  const chatsDir = config.projectChatsDir;
+  await handleSessionListAndDelete(argv, chatsDir, projectHash, config);
+  await fsPromises.mkdir(chatsDir, { recursive: true });
+
+  try {
+    const continueRef = config.getContinueSessionRef();
+    let history: IContent[] | null;
+    if (continueRef) {
+      history = await resumeOwnerRecording(
+        session,
+        listTargets,
+        continueRef,
+        startupWarnings,
+      );
+    } else {
+      await session.setRecording({ enabled: true });
+      history = null;
+    }
+
+    const observation = setupObservation(config, bootstrapSelection);
+    registerCleanup(() => observation.cleanup());
+    return { history, observation };
+  } catch (error: unknown) {
+    if (session.getRecording().enabled) {
+      try {
+        await session.setRecording({ enabled: false });
+      } catch (cleanupError: unknown) {
+        throw new AggregateError(
+          [error, cleanupError],
+          'Recording bootstrap and cleanup failed',
+        );
+      }
+    }
+    throw error;
   }
-  return {
-    recordingService: result.recording,
-    resumedHistory: result.history,
-    resumedLockHandle: result.lockHandle,
-    resumedSessionId: result.metadata.sessionId,
-  };
 }
 
-/**
- * Resume a recording session if --continue was supplied, otherwise create a
- * new one. Falls back to a new session when resume fails.
- */
-export async function createOrResumeRecording(
-  config: Config,
-  projectHash: string,
-  chatsDir: string,
-): Promise<ResolvedRecording> {
-  const continueRef = config.getContinueSessionRef();
-  if (!continueRef) {
-    return {
-      recordingService: await buildNewRecordingService(
-        config,
-        projectHash,
-        chatsDir,
-      ),
-      resumedHistory: null,
-      resumedLockHandle: null,
-      resumedSessionId: null,
-    };
-  }
-
-  const targets = await SessionDiscovery.listContinueTargets(
-    chatsDir,
-    projectHash,
-    config.getLocalMediaStore(),
+export async function discoverCliProviderContributions() {
+  const { loadInstalledRuntimePlugins } = await import(
+    '@vybestack/llxprt-code-providers/composition.js'
   );
-  const checkpointTarget = startupCheckpointTarget(continueRef, targets);
-  if (checkpointTarget !== null) {
-    return forkStartupCheckpoint(
-      checkpointTarget,
-      config,
-      projectHash,
-      chatsDir,
-    );
-  }
+  const providerContributions = await loadInstalledRuntimePlugins();
+  const authFactories = buildMcpAuthFactoryRegistry(
+    providerContributions
+      .getMcpAuthFactories()
+      .map((entry) => entry.contribution),
+  );
 
-  const resumeResult = await resumeSession({
-    continueRef,
-    projectHash,
-    chatsDir,
-    currentProvider: config.getProvider() ?? 'unknown',
-    currentModel: config.getModel(),
-    workspaceDirs: [...config.getWorkspaceContext().getDirectories()],
-    mediaStore: config.getLocalMediaStore(),
-    maxQueueBytes: config.getSessionRecordingQueueByteLimit(),
-  });
-
-  if (!resumeResult.ok) {
-    debugLogger.warn(
-      chalk.yellow(
-        `Could not resume session (ref: ${continueRef}): ${resumeResult.error}`,
-      ),
-    );
-    return {
-      recordingService: await buildNewRecordingService(
-        config,
-        projectHash,
-        chatsDir,
-      ),
-      resumedHistory: null,
-      resumedLockHandle: null,
-      resumedSessionId: null,
-    };
-  }
-
-  for (const warning of resumeResult.warnings) {
-    debugLogger.warn(chalk.yellow(warning));
-  }
-  return {
-    recordingService: resumeResult.recording,
-    resumedHistory: resumeResult.history,
-    resumedLockHandle: resumeResult.lockHandle,
-    resumedSessionId: resumeResult.metadata.sessionId,
-  };
+  return { providerContributions, authFactories };
 }

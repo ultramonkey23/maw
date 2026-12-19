@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -12,6 +14,8 @@
  * safeGetDefaultModel utility instead of calling getDefaultModel directly.
  */
 
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 import { describe, it, expect } from 'bun:test';
 import { RetryOrchestrator } from '../RetryOrchestrator.js';
 import { LoggingProviderWrapper } from '../LoggingProviderWrapper.js';
@@ -20,6 +24,10 @@ import type { IProvider, GenerateChatOptions } from '../IProvider.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import { createRuntimeConfigStub } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 /**
  * Minimal provider that satisfies the structural shape for generateChatCompletion
@@ -117,7 +125,13 @@ describe('safeGetDefaultModel regression', () => {
       const raw = createProviderWithoutDefaultModel('test-provider');
       const settingsService = new SettingsService();
       const config = createRuntimeConfigStub(settingsService);
-      const wrapper = new LoggingProviderWrapper(raw, config);
+      const wrapperSettings1 = fixtureOwnersBorrowedSettings(
+        config,
+        new SettingsService(),
+      );
+      const wrapper = new LoggingProviderWrapper(raw, config, undefined, () =>
+        captureProviderRequestDiagnostics(config, wrapperSettings1),
+      );
       expect(wrapper.getDefaultModel()).toBe('');
     });
 
@@ -125,14 +139,27 @@ describe('safeGetDefaultModel regression', () => {
       const raw = createProviderWithoutDefaultModel('test-provider');
       const settingsService = new SettingsService();
       const config = createRuntimeConfigStub(settingsService);
-      const wrapper = new LoggingProviderWrapper(raw, config);
+      const wrapperSettings2 = fixtureOwnersBorrowedSettings(
+        config,
+        new SettingsService(),
+      );
+      const wrapper = new LoggingProviderWrapper(raw, config, undefined, () =>
+        captureProviderRequestDiagnostics(config, wrapperSettings2),
+      );
       const options: GenerateChatOptions = {
         contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
         config,
-        settings: settingsService,
+        invocation: captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: 'test-runtime',
+            globalSettings: settingsService.getAllGlobalSettings(),
+            providerSettings: settingsService.getProviderSettings('test'),
+          },
+          'test',
+        ),
         runtime: {
-          settingsService,
-          config,
+          diagnostics: captureProviderRequestDiagnostics(config),
           runtimeId: 'test-runtime',
           metadata: {},
         },
@@ -151,15 +178,31 @@ describe('safeGetDefaultModel regression', () => {
       const settingsService = new SettingsService();
       const config = createRuntimeConfigStub(settingsService);
       const orchestrator = new RetryOrchestrator(raw);
-      const wrapper = new LoggingProviderWrapper(orchestrator, config);
+      const wrapperSettings3 = fixtureOwnersBorrowedSettings(
+        config,
+        new SettingsService(),
+      );
+      const wrapper = new LoggingProviderWrapper(
+        orchestrator,
+        config,
+        undefined,
+        () => captureProviderRequestDiagnostics(config, wrapperSettings3),
+      );
 
       const options: GenerateChatOptions = {
         contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
         config,
-        settings: settingsService,
+        invocation: captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: 'test-runtime',
+            globalSettings: settingsService.getAllGlobalSettings(),
+            providerSettings: settingsService.getProviderSettings('test'),
+          },
+          'test',
+        ),
         runtime: {
-          settingsService,
-          config,
+          diagnostics: captureProviderRequestDiagnostics(config),
           runtimeId: 'test-runtime',
           metadata: {},
         },

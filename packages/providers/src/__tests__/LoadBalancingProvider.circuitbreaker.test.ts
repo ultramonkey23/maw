@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -44,10 +46,17 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
   beforeEach(() => {
     settingsService = new SettingsService();
     runtimeConfig = createRuntimeConfigStub(settingsService);
-    providerManager = new ProviderManager({
+    providerManager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
       settingsService,
-      config: runtimeConfig,
-    });
+      runtimeConfig,
+      undefined,
+      undefined,
+      fixtureOwnersBorrowedSettings(runtimeConfig, settingsService),
+    );
     config = {
       profileName: 'test-lb',
       strategy: 'failover',
@@ -149,8 +158,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
         // consume
       }
 
-      lb.resetFailoverIndex();
-
       // Second request - should fail backend1 again, succeed on backend2
       const gen2 = lb.generateChatCompletion({
         contents: [{ role: 'user', parts: [{ text: 'test2' }] }],
@@ -203,7 +210,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Trigger 2 failures to open circuit
       for (let i = 0; i < 2; i++) {
-        lb.resetFailoverIndex();
         const gen = lb.generateChatCompletion({
           contents: [{ role: 'user', parts: [{ text: `test${i}` }] }],
         });
@@ -268,7 +274,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Trigger 2 failures to open circuit
       for (let i = 0; i < 2; i++) {
-        lb.resetFailoverIndex();
         const gen = lb.generateChatCompletion({
           contents: [{ role: 'user', parts: [{ text: `test${i}` }] }],
         });
@@ -282,8 +287,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Wait for recovery timeout
       await new Promise((resolve) => setTimeout(resolve, 150));
-
-      lb.resetFailoverIndex();
 
       // Next request should try backend1 in half-open state
       const gen = lb.generateChatCompletion({
@@ -339,7 +342,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Open circuit
       for (let i = 0; i < 2; i++) {
-        lb.resetFailoverIndex();
         const gen = lb.generateChatCompletion({
           contents: [{ role: 'user', parts: [{ text: `test${i}` }] }],
         });
@@ -350,8 +352,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Wait and recover
       await new Promise((resolve) => setTimeout(resolve, 150));
-      lb.resetFailoverIndex();
-
       const gen = lb.generateChatCompletion({
         contents: [{ role: 'user', parts: [{ text: 'test-recovery' }] }],
       });
@@ -398,7 +398,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Open circuit
       for (let i = 0; i < 2; i++) {
-        lb.resetFailoverIndex();
         const gen = lb.generateChatCompletion({
           contents: [{ role: 'user', parts: [{ text: `test${i}` }] }],
         });
@@ -409,8 +408,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Wait and try recovery (will fail)
       await new Promise((resolve) => setTimeout(resolve, 150));
-      lb.resetFailoverIndex();
-
       const gen = lb.generateChatCompletion({
         contents: [{ role: 'user', parts: [{ text: 'test-recovery' }] }],
       });
@@ -465,8 +462,6 @@ describe('LoadBalancingProvider Circuit Breaker - Phase 2', () => {
 
       // Wait for window to expire
       await new Promise((resolve) => setTimeout(resolve, 150));
-
-      lb.resetFailoverIndex();
 
       // Second failure (first should be pruned)
       const gen2 = lb.generateChatCompletion({

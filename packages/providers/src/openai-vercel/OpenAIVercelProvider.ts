@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { readInvocationPolicyRecord } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 /**
  * @plan PLAN-20250218-STATELESSPROVIDER.P04
  * @requirement REQ-SP-001
@@ -65,9 +66,11 @@ import {
   finishMediaRequest,
   type MediaRequestOutcome,
   resolveRequestMedia,
+  captureRequestMediaInput,
 } from '../utils/request-media-resolution.js';
 import type { ResolvedMediaRequest } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
 import {
+  configureDumpCapture,
   createCaptureBuffer,
   type CaptureBuffer,
 } from './vercelReasoningCapture.js';
@@ -151,13 +154,15 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
     contents: IContent[],
     options?: { includeReasoningInContext?: boolean; resolvedModel?: string },
   ): ModelMessage[] {
-    const settings = this.resolveSettingsService();
+    const settings = readInvocationPolicyRecord(
+      this.captureOwnerPolicy()[this.name],
+    );
     const modelName =
       options?.resolvedModel ?? (this.getModel() || this.getDefaultModel());
     const toolFormat = resolveToolFormat(
       modelName,
       this.name,
-      settings,
+      settings.toolFormat,
       this.getLogger(),
     );
 
@@ -174,7 +179,12 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
   ): Promise<VercelMediaPreparation> {
     requireAssembledSystemInstruction(options.systemInstruction);
     const mediaRequest = await resolveRequestMedia(
-      options.runtime,
+      captureRequestMediaInput(
+        options.metadata['logicalRequestId'],
+        options.invocation.runtimeId,
+        this.requestMediaBudgetBytes,
+        this.requestMediaResolver,
+      ),
       options.contents,
       options.invocation.signal,
     );
@@ -197,9 +207,9 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
     return {
       baseURL: this.baseProviderConfig.baseURL,
       providerName: this.name,
-      requiresAuth: options.settings.getProviderSettings(this.name)[
-        'requires-auth'
-      ] as boolean | undefined,
+      requiresAuth: options.invocation.getProviderOverrides<
+        Record<string, unknown>
+      >(this.name)?.['requires-auth'] as boolean | undefined,
       customHeaders: this.getCustomHeaders(),
     };
   }
@@ -228,7 +238,6 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
     const logger = this.getLogger();
     const modelId = options.resolved.model || this.getDefaultModel();
     const materializedMessages: ModelMessage[] = [];
-
     const { mediaRequest, effectiveOptions } =
       await this.resolveMediaPreparation(options);
     let outcome: MediaRequestOutcome = { status: 'succeeded' };
@@ -249,10 +258,11 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
 
       const aiTools = buildVercelTools(formattedTools);
       const params = resolveModelCallParams(effectiveOptions, this);
-      const rawFieldName = effectiveOptions.settings.get(
+      const rawFieldName = effectiveOptions.invocation.getEphemeral<string>(
         'reasoning.fieldName',
-      ) as string | undefined;
+      );
       const captureBuffer: CaptureBuffer = createCaptureBuffer(rawFieldName);
+      configureDumpCapture(captureBuffer, effectiveOptions, metadata);
       const { model } = await createConfiguredModel(
         effectiveOptions,
         this.getClientConfig(effectiveOptions),
@@ -389,7 +399,7 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
         headers['Authorization'] = `Bearer ${authToken}`;
       }
 
-      const res = await fetch(url, {
+      const res = await this.requestFetch(url, {
         headers,
         signal: AbortSignal.timeout(10_000),
       });
@@ -437,9 +447,16 @@ export class OpenAIVercelProvider extends BaseProvider implements IProvider {
 
   override getToolFormat(): string {
     const modelName = this.getModel() || this.getDefaultModel();
-    const settings = this.resolveSettingsService();
+    const settings = readInvocationPolicyRecord(
+      this.captureOwnerPolicy()[this.name],
+    );
     const logger = new DebugLogger('llxprt:provider:openaivercel');
-    const format = resolveToolFormat(modelName, this.name, settings, logger);
+    const format = resolveToolFormat(
+      modelName,
+      this.name,
+      settings.toolFormat,
+      logger,
+    );
     logger.debug(() => `getToolFormat() called, returning: ${format}`, {
       provider: this.name,
       model: modelName,

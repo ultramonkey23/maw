@@ -4,98 +4,114 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { AgentClientGenerateConfig } from '@vybestack/llxprt-code-core/core/clientContract.js';
-import type { ChatSessionConfig, SendMessageParams } from './chatSession.js';
-import { delay } from '@vybestack/llxprt-code-core/utils/delay.js';
-import { resolveStreamIdleTimeoutMs } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import {
+  INVALID_CONTENT_RETRY_OPTIONS,
+  StreamEventType,
+  type StreamEvent,
+} from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { AgentClientGenerateConfig } from '@vybestack/llxprt-code-core/core/clientContract.js';
+import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
+import type { ToolDeclaration } from '@vybestack/llxprt-code-core/llm-types/toolDeclaration.js';
+import type { TurnProcessorRuntime } from './chatSessionPorts.js';
+import { bindProviderMediaAndFiles } from '@vybestack/llxprt-code-core/runtime/bindProviderMediaAndFiles.js';
+import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
+import type {
+  ProviderFileBindingStore,
+  ProviderRequestCollaborators,
+} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
 import type {
   IContent,
   UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
-import { recordSendSeamTelemetry } from './tokenUsageEstimateLogger.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import { resolveStreamIdleTimeoutMs } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
+import type { CompressionHandler } from '../compression/CompressionHandler.js';
+import type { ChatSessionConfig, SendMessageParams } from './chatSession.js';
+import { resolveGeneratingModel } from './generatingModelResolver.js';
+import { applyHookToolFiltering } from './hookToolRestrictions.js';
+import { normalizeToolInteractionInput } from './MessageConverter.js';
 import {
   bindPreparedTransportSignal,
   buildProviderChatOptions,
   enforceAndSendWithPromptEnvelopeRetries,
   prepareAtSendSeam,
 } from './promptEnvelopeSendSeam.js';
-import { resolveGeneratingModel } from './generatingModelResolver.js';
-import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import type { CompressionHandler } from '../compression/CompressionHandler.js';
-import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import { withRetryRequestState } from './retry-request-state.js';
+import { SendRequestState } from './sendRequestState.js';
 import type { StreamProcessor } from './StreamProcessor.js';
-import { normalizeToolInteractionInput } from './MessageConverter.js';
+import { withReportedUsage } from './streamRequestHelpers.js';
+import { recordSendSeamTelemetry } from './tokenUsageEstimateLogger.js';
 import {
-  StreamEventType,
-  type StreamEvent,
-  INVALID_CONTENT_RETRY_OPTIONS,
-} from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
+  applyToolSelectionHook,
+  type ToolSelectionHookResult,
+} from './turnToolSelection.js';
 import {
-  filterHookRestrictedBlocks,
-  filterAfcByHookRestrictions,
-} from './hookToolRestrictions.js';
-import { canonicalizeToolName } from './toolGovernance.js';
-import {
-  shouldRetryStreamAttempt,
   applyRetryTemperature,
   chunkHasVisibleOutput,
+  shouldRetryStreamAttempt,
 } from './turnAbortHelpers.js';
-import { withReportedUsage } from './streamRequestHelpers.js';
 
-import {
-  AgentExecutionStoppedError,
-  AgentExecutionBlockedError,
-} from './chatSession.js';
+import { hookControlStreamEvents } from './turnHookControl.js';
 import {
   createProviderSendTiming,
   logModelOutputResponse,
+  logToolDiagnostics,
   readProviderStreamResponse,
+  turnTelemetryPorts,
   validateProviderForSend,
   type ProviderSendTiming,
 } from './turnLogging.js';
 import { throwTurnSendError } from './turnSendError.js';
+import { reasoningInclusionPolicy } from './runtimePorts.js';
 
 import type {
-  ModelStreamChunk,
   ModelOutput,
+  ModelStreamChunk,
 } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import {
-  toModelStreamChunk,
   emptyModelOutput,
-  toolDeclarationsFromLegacyToolset,
+  toModelStreamChunk,
 } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import { recordAbandonedStreamAttempt } from './tokenUsageActualLogger.js';
-import { shouldRetryDirectProviderError } from './turnRetryPolicy.js';
-import type { SemanticMediaPurgeAttempt } from './semanticMediaPurgeSession.js';
-
-type SemanticMediaPurgeFactory = () => Promise<
-  SemanticMediaPurgeAttempt | undefined
->;
 import {
   prepareAdmittedUserTurn,
   type PreparedUserTurn,
 } from './mediaAdmissionSeam.js';
-import { enforceTurnMediaRequestContents } from './turnMediaRequest.js';
+import type { SemanticMediaPurgeAttempt } from './semanticMediaPurgeSession.js';
+import {
+  recordAbandonedStreamAttempt,
+  logAttemptEndedByStreamTimeout,
+} from './tokenUsageActualLogger.js';
 import { commitTurnHistory } from './turnHistoryCommit.js';
 import {
   failedTurnCleanup,
+  releaseWhenAttemptAborted,
   throwAfterFailedTurnCleanup,
   wrapStreamGeneratorLifecycle,
 } from './turnMediaAdmissionLifecycle.js';
-type ToolGroupArray = Array<{
-  functionDeclarations?: Array<{ name: string }>;
-}>;
+import { enforceTurnMediaRequestContents } from './turnMediaRequest.js';
+import { shouldRetryDirectProviderError } from './turnRetryPolicy.js';
+import {
+  ModelRefusalSignal,
+  advanceAfterAttempt,
+  announceRefusalSettlement,
+  keepRequestForNextAttempt,
+  rewroteCommittedHistory,
+  refusalNotice,
+  settleRefusal,
+  turnForNextAttempt,
+  type AttemptCounters,
+  type RefusalRecovery,
+  type StreamAttemptOutcome,
+} from '../refusal/index.js';
 
-interface ToolSelectionHookResult {
-  tools: ToolGroupArray | undefined;
-  allowedFunctionNames: string[] | undefined;
-}
+type SemanticMediaPurgeFactory = () => Promise<
+  SemanticMediaPurgeAttempt | undefined
+>;
 
 /**
  * Wraps a neutral ModelStreamChunk into a CHUNK StreamEvent.
@@ -115,6 +131,10 @@ function wrapChunk(chunk: ModelStreamChunk): StreamEvent {
  * Orchestrates non-streaming sends and delegates streaming to StreamProcessor.
  */
 export class TurnProcessor {
+  private loggingPorts() {
+    return turnTelemetryPorts(this.ports.state, this.ports.telemetry);
+  }
+
   private logger = new DebugLogger('llxprt:turn-processor');
   private sendPromise: Promise<void> = Promise.resolve();
   private lastPromptTokenCount: number | null = null;
@@ -136,20 +156,35 @@ export class TurnProcessor {
     return this.currentPromptEnvelopeEstimate;
   }
 
+  rebindHistory(
+    ports: TurnProcessorRuntime,
+    providerFileBindings: ProviderFileBindingStore,
+  ): void {
+    this.ports = ports;
+    this.historyService = ports.history;
+    this.providerFileBindings = providerFileBindings;
+  }
+
   constructor(
-    private readonly runtimeContext: AgentRuntimeContext,
+    private ports: TurnProcessorRuntime,
+    private readonly config: Config | undefined,
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
     private readonly compressionHandler: CompressionHandler,
     private readonly providerResolver: (contextLabel: string) => IProvider,
     private readonly providerRuntimeBuilder: (
       source: string,
       extras?: Record<string, unknown>,
-    ) => ProviderRuntimeContext,
+    ) => ProviderRequestCollaborators,
     private readonly generationConfig: ChatSessionConfig,
-    private readonly historyService: HistoryService,
+    private historyService: HistoryService,
     private readonly streamProcessor: StreamProcessor,
     private readonly resolveProviderBaseUrl: (
       provider: IProvider,
     ) => string | undefined,
+    private readonly refusalRecovery: RefusalRecovery,
   ) {}
 
   /**
@@ -166,7 +201,7 @@ export class TurnProcessor {
     this._resetPerTurnState();
 
     const prepared = await prepareAdmittedUserTurn(
-      this.runtimeContext,
+      this.ports,
       this.historyService,
       this._normalizeUserContent(params),
       prompt_id,
@@ -205,6 +240,7 @@ export class TurnProcessor {
         prepared,
         prompt_id,
         provider,
+        params.recordingExecution?.historyOrigin,
       );
       await this.sendPromise;
       semanticMediaPurge?.finalize();
@@ -228,12 +264,23 @@ export class TurnProcessor {
     this._resetPerTurnState();
 
     const prepared = await prepareAdmittedUserTurn(
-      this.runtimeContext,
+      this.ports,
       this.historyService,
       this._normalizeUserContent(params),
       prompt_id,
+      params.logicalSend?.turnId,
     );
+    // An attempt abandoned while its admissions were in flight publishes
+    // nothing: its replacement may already have stored the turn identity the
+    // next resend must use, and this attempt must not overwrite it.
+    try {
+      params.config?.abortSignal?.throwIfAborted();
+    } catch (error: unknown) {
+      return throwAfterFailedTurnCleanup(error, prepared, undefined);
+    }
     this.currentTurnId = prepared.turnId;
+    if (params.logicalSend !== undefined)
+      params.logicalSend.turnId = prepared.turnId;
 
     let semanticMediaPurge: SemanticMediaPurgeAttempt | undefined;
     try {
@@ -247,19 +294,13 @@ export class TurnProcessor {
       streamDoneResolver = resolve;
     });
 
-    // Force-resolve sendPromise when the abort signal fires.
-    // This prevents a permanent deadlock when .return() can't propagate
-    // through a generator blocked on a hung inner iterator (e.g. stalled
-    // HTTP stream after idle timeout).
     const abortSignal = params.config?.abortSignal;
-    const onAbort = () => streamDoneResolver!();
-    if (abortSignal) {
-      if (abortSignal.aborted) {
-        streamDoneResolver!();
-      } else {
-        abortSignal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
+    const stopWatchingAbort = releaseWhenAttemptAborted(
+      abortSignal,
+      prepared,
+      semanticMediaPurge,
+      () => streamDoneResolver!(),
+    );
 
     let finished = false;
     const onDone = (): void => {
@@ -271,7 +312,7 @@ export class TurnProcessor {
       } catch (error: unknown) {
         releaseFailure = { error };
       }
-      abortSignal?.removeEventListener('abort', onAbort);
+      stopWatchingAbort();
       streamDoneResolver!();
       if (releaseFailure !== undefined) throw releaseFailure.error;
     };
@@ -297,30 +338,56 @@ export class TurnProcessor {
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
     onDone: () => void,
   ): AsyncGenerator<StreamEvent> {
-    const requestParams = this._withProviderRequestContext(params);
+    const requestParams = withRetryRequestState(params);
+    // The refusal policy and retry budget belong to the logical request, which
+    // spans every send made under this prompt id.
+    this.refusalRecovery.admit(prompt_id);
     let primaryFailure: { readonly error: unknown } | undefined;
     try {
       let lastError: unknown = new Error('Request failed after all retries.');
-      let attempt = 0;
+      // `contentAttempt` drives the retry temperature and the content-retry
+      // budget. `requestAttempt` numbers every request sent for this turn,
+      // whatever caused the resend, so token-log attempt indexes stay unique.
+      const attempt: AttemptCounters = {
+        contentAttempt: 0,
+        requestAttempt: this.refusalRecovery.allocateAttempt(prompt_id),
+        announceRetry: false,
+      };
+      // A reviewer may rewrite the tool results this turn carries; the
+      // rewritten turn is then what is resent and finally committed.
+      let turn = prepared;
+      let attemptPurge = semanticMediaPurge;
+      const sendState =
+        requestParams.logicalSend?.state ?? new SendRequestState();
       let retrying = true;
-      while (retrying && attempt < INVALID_CONTENT_RETRY_OPTIONS.maxAttempts) {
+      while (
+        retrying &&
+        attempt.contentAttempt < INVALID_CONTENT_RETRY_OPTIONS.maxAttempts
+      ) {
         const outcome = yield* this._runStreamAttempt(
           requestParams,
           prompt_id,
-          prepared,
+          turn,
           attempt,
-          semanticMediaPurge,
+          attemptPurge,
+          sendState,
         );
         lastError = outcome.error;
-        if (outcome.action !== 'retry') {
-          retrying = false;
-        } else {
-          await delay(
-            INVALID_CONTENT_RETRY_OPTIONS.initialDelayMs * (attempt + 1),
-            requestParams.config?.abortSignal,
-          );
-          attempt++;
+        turn = turnForNextAttempt(turn, outcome);
+        // An abandoned attempt must not decide what its replacement resends.
+        if (requestParams.config?.abortSignal?.aborted !== true)
+          keepRequestForNextAttempt(sendState, outcome);
+        if (rewroteCommittedHistory(outcome)) {
+          // The next request is built from the rewritten history.
+          attemptPurge?.retire();
+          attemptPurge = undefined;
         }
+        retrying = await advanceAfterAttempt(outcome, attempt, {
+          recovery: this.refusalRecovery,
+          usageLogger: this.compressionHandler.tokenUsageLogger,
+          promptId: prompt_id,
+          signal: requestParams.config?.abortSignal,
+        });
       }
       if (lastError != null) throw lastError;
     } catch (error: unknown) {
@@ -354,74 +421,113 @@ export class TurnProcessor {
     params: SendMessageParams,
     prompt_id: string,
     prepared: PreparedUserTurn,
-    attempt: number,
+    attempt: AttemptCounters,
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
-  ): AsyncGenerator<StreamEvent, { error: unknown; action: 'retry' | 'stop' }> {
-    if (attempt > 0) {
+    sendState: SendRequestState,
+  ): AsyncGenerator<StreamEvent, StreamAttemptOutcome> {
+    if (attempt.announceRetry) {
       yield { type: StreamEventType.RETRY };
     }
 
     let hasYieldedChunk = false;
     let attemptUsage: UsageStats | undefined;
+    // A watchdog abort belongs to the turn, which resends the whole request
+    // itself (issue #4093); the attempt is only logged, at the moment it ends.
+    const stopWatching = logAttemptEndedByStreamTimeout(
+      params.config?.abortSignal,
+      this.compressionHandler.tokenUsageLogger,
+      prompt_id,
+      attempt.requestAttempt,
+      () => attemptUsage,
+    );
+    let attemptRequestId: string | null | undefined;
     try {
-      const currentParams = applyRetryTemperature(params, attempt);
+      const currentParams = applyRetryTemperature(
+        params,
+        attempt.contentAttempt,
+      );
       const stream = await this.streamProcessor.makeApiCallAndProcessStream(
         currentParams,
         prompt_id,
         prepared,
-        attempt,
+        attempt.requestAttempt,
         semanticMediaPurge,
+        sendState,
       );
       for await (const chunk of stream) {
         hasYieldedChunk ||= chunkHasVisibleOutput(chunk);
         attemptUsage = chunk.usage ?? attemptUsage;
+        if (chunk.requestId !== undefined) attemptRequestId = chunk.requestId;
         yield wrapChunk(chunk);
       }
+      const recovered = this.refusalRecovery.recovered(prompt_id);
+      if (recovered !== undefined) yield refusalNotice(recovered);
       return { error: null, action: 'stop' };
     } catch (error) {
-      // Hook execution control errors are yielded then stop the loop.
-      if (error instanceof AgentExecutionStoppedError) {
-        yield {
-          type: StreamEventType.AGENT_EXECUTION_STOPPED,
-          reason: error.reason,
-          systemMessage: error.systemMessage,
-          contextCleared: error.contextCleared,
-        };
-        return { error: null, action: 'stop' };
+      // A refusal is a typed outcome, decided before any generic retry
+      // classification: it never reaches the temperature-changing content
+      // retry below (issue #4036).
+      if (error instanceof ModelRefusalSignal) {
+        return yield* this._settleRefusedAttempt(
+          error,
+          params,
+          prompt_id,
+          prepared,
+          attempt,
+        );
       }
-      if (error instanceof AgentExecutionBlockedError) {
-        yield {
-          type: StreamEventType.AGENT_EXECUTION_BLOCKED,
-          reason: error.reason,
-          systemMessage: error.systemMessage,
-          contextCleared: error.contextCleared,
-        };
-        if (error.blockedOutput) {
-          // P13: blockedOutput is now a neutral ModelOutput (was syntheticResponse).
-          yield {
-            type: StreamEventType.CHUNK,
-            value: error.blockedOutput,
-          };
-        }
+      // Hook execution control errors are yielded then stop the loop.
+      if (yield* hookControlStreamEvents(error)) {
         return { error: null, action: 'stop' };
       }
       if (
-        shouldRetryStreamAttempt(error, params, attempt, {
+        shouldRetryStreamAttempt(error, params, attempt.contentAttempt, {
           hasYieldedOutput: hasYieldedChunk,
         })
       ) {
         await recordAbandonedStreamAttempt(
           this.compressionHandler.tokenUsageLogger,
           prompt_id,
-          attempt,
+          attempt.requestAttempt,
           hasYieldedChunk,
           attemptUsage,
           this.compressionHandler.lastPromptTokenCount,
+          attemptRequestId,
         );
         return { error, action: 'retry' };
       }
       return { error, action: 'stop' };
+    } finally {
+      stopWatching();
     }
+  }
+
+  /** Applies the refusal recovery policy to one refused attempt (#4036). */
+  private async *_settleRefusedAttempt(
+    refusal: ModelRefusalSignal,
+    params: SendMessageParams,
+    prompt_id: string,
+    prepared: PreparedUserTurn,
+    attempt: AttemptCounters,
+  ): AsyncGenerator<StreamEvent, StreamAttemptOutcome> {
+    const route = params.modelParameters?.route;
+    const settlement = await settleRefusal(
+      {
+        recovery: this.refusalRecovery,
+        usageLogger: this.compressionHandler.tokenUsageLogger,
+        provider: () =>
+          route?.provider.name ?? this.providerResolver('stream').name,
+        model: () => route?.model ?? this.ports.state.model,
+        execution: params.recordingExecution,
+        pending: prepared,
+        modelParameters: params.modelParameters,
+        signal: params.config?.abortSignal,
+      },
+      refusal,
+      prompt_id,
+      attempt.requestAttempt,
+    );
+    return yield* announceRefusalSettlement(settlement);
   }
 
   /**
@@ -440,18 +546,6 @@ export class TurnProcessor {
 
   private _normalizeUserContent(params: SendMessageParams): IContent[] {
     return normalizeToolInteractionInput(params.message);
-  }
-
-  private _withProviderRequestContext(
-    params: SendMessageParams,
-  ): SendMessageParams {
-    return {
-      ...params,
-      config: {
-        ...params.config,
-        providerRequestContext: params.config?.providerRequestContext ?? {},
-      },
-    };
   }
 
   /**
@@ -493,7 +587,7 @@ export class TurnProcessor {
     prompt_id: string,
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
   ): Promise<ModelOutput> {
-    const requestParams = this._withProviderRequestContext(params);
+    const requestParams = withRetryRequestState(params);
     this._validateProvider(provider);
     const timing = createProviderSendTiming();
 
@@ -509,7 +603,7 @@ export class TurnProcessor {
         semanticMediaPurge,
       );
       logModelOutputResponse(
-        this.runtimeContext,
+        this.loggingPorts(),
         prompt_id,
         timing.elapsedSinceSend(),
         response,
@@ -519,7 +613,7 @@ export class TurnProcessor {
       this.sendPromise = Promise.resolve();
       return throwTurnSendError(
         error,
-        this.runtimeContext,
+        this.loggingPorts(),
         prompt_id,
         timing.elapsedSinceSend(),
         this._normalizeRequestTools(params),
@@ -531,11 +625,8 @@ export class TurnProcessor {
   }
 
   private _validateProvider(provider: IProvider): void {
-    validateProviderForSend(
-      provider,
-      this.logger,
-      this.runtimeContext.state.model,
-      () => this.resolveProviderBaseUrl(provider),
+    validateProviderForSend(provider, this.logger, this.ports.state.model, () =>
+      this.resolveProviderBaseUrl(provider),
     );
   }
 
@@ -554,16 +645,32 @@ export class TurnProcessor {
     timing: ProviderSendTiming,
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
   ): Promise<ModelOutput> {
+    const requestTools = this._selectRequestTools(requestParams);
     const toolSelection = await this._applyToolSelectionHook(
-      this.runtimeContext.providerRuntime.config,
-      this._selectRequestTools(requestParams),
+      requestTools,
+      requestParams.hookOwner ?? requestParams.recordingExecution?.hookOwner,
     );
     const runtimeContext = this.providerRuntimeBuilder(
       'TurnProcessor.executeProviderCall',
-      { toolCount: toolSelection.tools?.length ?? 0 },
+      {
+        toolCount: toolSelection.tools?.length ?? 0,
+        conversationLogEmptyTools:
+          requestTools === undefined ||
+          (toolSelection.allowedFunctionNames !== undefined &&
+            toolSelection.tools?.length === 0),
+      },
+    );
+    provider = bindProviderMediaAndFiles(
+      provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      this.config?.getTargetDir(),
     );
     return enforceAndSendWithPromptEnvelopeRetries({
       provider,
+      tokenizerFactory: this.ports.promptEstimator,
       contents: userIContents,
       buildOptions: (contents) =>
         this._buildProviderChatOptions(
@@ -572,10 +679,11 @@ export class TurnProcessor {
           runtimeContext,
           requestParams.config?.abortSignal ?? new AbortController().signal,
           requestParams.config?.providerRequestContext,
+          provider.name,
         ),
       enforce: (contents, estimate) =>
         enforceTurnMediaRequestContents({
-          runtimeContext: this.runtimeContext,
+          telemetry: this.loggingPorts(),
           historyService: this.historyService,
           compressionHandler: this.compressionHandler,
           userContents: contents,
@@ -583,6 +691,8 @@ export class TurnProcessor {
           promptId: prompt_id,
           semanticMediaPurge,
           estimateFinalizedPromptTokens: estimate,
+          recordingExecution: requestParams.recordingExecution,
+          hookOwner: requestParams.hookOwner,
         }),
       fallbackEstimate: (contents) =>
         this.compressionHandler.estimatePendingTokens(contents),
@@ -619,12 +729,17 @@ export class TurnProcessor {
     requestContents: IContent[],
     providerBaseUrl: string | undefined,
     toolSelection: ToolSelectionHookResult,
-    runtimeContext: ProviderRuntimeContext,
+    runtimeContext: ProviderRequestCollaborators,
     preparedAtEnforcement?: Awaited<ReturnType<typeof prepareAtSendSeam>>,
   ): Promise<ModelOutput> {
     const tools = toolSelection.tools;
     const allowedFunctionNames = toolSelection.allowedFunctionNames;
-    this._logToolDiagnostics(provider, tools, providerBaseUrl);
+    logToolDiagnostics(this.logger, {
+      provider,
+      tools,
+      baseUrl: providerBaseUrl,
+      model: this.ports.state.model,
+    });
     const timeoutController = new AbortController();
     const upstreamAbortSignal = params.config?.abortSignal;
     const onAbort = () => timeoutController.abort();
@@ -644,14 +759,18 @@ export class TurnProcessor {
             runtimeContext,
             timeoutController.signal,
             params.config?.providerRequestContext,
+            provider.name,
           ),
+          this.ports.promptEstimator,
         ));
       this.currentPromptEnvelopeEstimate = prepared.estimate;
+      // This request's boundary for the live token-usage level (#4068).
+      this.compressionHandler.tokenUsageLogger?.beginRequest();
       recordSendSeamTelemetry({
         usageLogger: this.compressionHandler.tokenUsageLogger,
         promptId,
         estimate: prepared.estimate,
-        runtimeState: this.runtimeContext.state,
+        runtimeState: this.ports.state,
         historyService: this.historyService,
         requestContents,
         tools,
@@ -673,7 +792,7 @@ export class TurnProcessor {
         upstreamAbortSignal,
       );
       const output = toModelStreamChunk(lastResponse);
-      this._applyHookToolFiltering(output, lastResponse, allowedFunctionNames);
+      applyHookToolFiltering(output, allowedFunctionNames);
       return output;
     } catch (error) {
       this.currentPromptEnvelopeEstimate = null;
@@ -684,44 +803,23 @@ export class TurnProcessor {
     }
   }
 
-  private _applyHookToolFiltering(
-    output: ModelStreamChunk,
-    _lastResponse: IContent,
-    allowedFunctionNames: string[] | undefined,
-  ): void {
-    if (allowedFunctionNames === undefined) return;
-    output.content = {
-      ...output.content,
-      blocks: filterHookRestrictedBlocks(
-        output.content.blocks,
-        allowedFunctionNames,
-      ),
-    };
-    // P13 AFC boundary: toModelStreamChunk already extracted AFC into
-    // output.afcHistory and stripped it from providerMetadata. Apply
-    // hook-restriction filtering to the first-class afcHistory field only.
-    if (output.afcHistory !== undefined) {
-      output.afcHistory = filterAfcByHookRestrictions(
-        output.afcHistory,
-        allowedFunctionNames,
-      );
-    }
-  }
-
   private _buildProviderChatOptions(
     requestContents: IContent[],
-    tools: ToolGroupArray | undefined,
-    runtimeContext: ProviderRuntimeContext,
+    tools: ToolDeclaration[] | undefined,
+    runtimeContext: ProviderRequestCollaborators,
     timeoutSignal: AbortSignal,
     requestContext: Record<string, unknown> | undefined,
+    providerName: string,
   ): GenerateChatOptions {
     return buildProviderChatOptions(
       requestContents,
       tools,
-      runtimeContext,
-      {
-        signal: timeoutSignal,
-      } as GenerateChatOptions['invocation'],
+      runtimeContext.metadata,
+      this.ports.prepareProviderInvocation(
+        providerName,
+        undefined,
+        timeoutSignal,
+      ),
       requestContext,
       this.generationConfig.systemInstruction,
       this.generationConfig.systemPromptAssembler,
@@ -730,7 +828,7 @@ export class TurnProcessor {
 
   private async _consumeProviderStream(
     streamResponse: AsyncIterable<IContent>,
-    runtimeContext: ProviderRuntimeContext,
+    runtimeContext: ProviderRequestCollaborators,
     timeoutController: AbortController,
     upstreamAbortSignal: AbortSignal | undefined,
   ): Promise<IContent> {
@@ -742,7 +840,7 @@ export class TurnProcessor {
     const blocks: IContent['blocks'] = [];
     const iterator = streamResponse[Symbol.asyncIterator]();
     const effectiveTimeoutMs = resolveStreamIdleTimeoutMs(
-      runtimeContext.config,
+      this.ports.readStreamTimeoutPolicy(),
     );
 
     let nextResponse = await readProviderStreamResponse(
@@ -784,102 +882,20 @@ export class TurnProcessor {
     return params.config?.tools ?? this.generationConfig.tools;
   }
 
+  private _applyToolSelectionHook(
+    tools: AgentClientGenerateConfig['tools'],
+    hookOwner?: NonNullable<
+      SendMessageParams['recordingExecution']
+    >['hookOwner'],
+  ): Promise<ToolSelectionHookResult> {
+    return applyToolSelectionHook(tools, this.ports.state.model, hookOwner);
+  }
+
   private _normalizeRequestTools(
     params: SendMessageParams,
-  ): Array<{ functionDeclarations: Array<{ name: string }> }> | undefined {
+  ): ToolDeclaration[] | undefined {
     const tools = this._selectRequestTools(params);
-    return Array.isArray(tools)
-      ? (tools as Array<{ functionDeclarations: Array<{ name: string }> }>)
-      : undefined;
-  }
-
-  private async _applyToolSelectionHook(
-    configForHooks: Config | undefined,
-    tools: AgentClientGenerateConfig['tools'],
-  ): Promise<ToolSelectionHookResult> {
-    const toolsFromConfig = Array.isArray(tools)
-      ? (tools as ToolGroupArray)
-      : [];
-    if (
-      configForHooks === undefined ||
-      typeof configForHooks.getEnableHooks !== 'function' ||
-      configForHooks.getEnableHooks() !== true
-    ) {
-      return {
-        tools: toolsFromConfig,
-        allowedFunctionNames: undefined,
-      };
-    }
-
-    const hookSystem = configForHooks.getHookSystem();
-    if (hookSystem === undefined) {
-      return { tools: toolsFromConfig, allowedFunctionNames: undefined };
-    }
-
-    await hookSystem.initialize();
-    const toolSelectionResult = await hookSystem.fireBeforeToolSelectionEvent({
-      model: this.runtimeContext.state.model,
-      contents: [],
-      tools: toolDeclarationsFromLegacyToolset(toolsFromConfig),
-    });
-    const modifiedConfig = toolSelectionResult?.applyToolChoiceModifications({
-      tools: toolsFromConfig,
-    });
-    const toolChoice = modifiedConfig?.toolChoice;
-    if (toolChoice?.mode === 'none') {
-      return { tools: [], allowedFunctionNames: [] };
-    }
-    const allowedFunctions = toolChoice?.allowedToolNames;
-    if (!Array.isArray(allowedFunctions)) {
-      return { tools: toolsFromConfig, allowedFunctionNames: undefined };
-    }
-
-    const allowedNames = new Set(allowedFunctions.map(canonicalizeToolName));
-    const filteredTools = toolsFromConfig
-      .map((toolGroup) => ({
-        ...toolGroup,
-        functionDeclarations: Array.isArray(toolGroup.functionDeclarations)
-          ? toolGroup.functionDeclarations.filter((fn) =>
-              allowedNames.has(canonicalizeToolName(fn.name)),
-            )
-          : [],
-      }))
-      .filter((toolGroup) => toolGroup.functionDeclarations.length > 0);
-    return { tools: filteredTools, allowedFunctionNames: allowedFunctions };
-  }
-
-  private _logToolDiagnostics(
-    provider: IProvider,
-    tools: unknown,
-    baseUrl: string | undefined,
-  ): void {
-    if (Array.isArray(tools)) {
-      const total = tools.reduce((sum, g) => {
-        if (
-          typeof g === 'object' &&
-          g !== null &&
-          'functionDeclarations' in g &&
-          Array.isArray(g.functionDeclarations)
-        )
-          return sum + g.functionDeclarations.length;
-        return sum;
-      }, 0);
-      if (total === 0)
-        this.logger.warn(
-          () =>
-            `[TurnProcessor] Tools array exists but has 0 function declarations!`,
-          { tools, provider: provider.name },
-        );
-    }
-    this.logger.debug(
-      () => '[TurnProcessor] Calling provider.generateChatCompletion',
-      {
-        providerName: provider.name,
-        model: this.runtimeContext.state.model,
-        toolCount: Array.isArray(tools) ? tools.length : 0,
-        baseUrl,
-      },
-    );
+    return Array.isArray(tools) ? tools : undefined;
   }
 
   /**
@@ -890,11 +906,14 @@ export class TurnProcessor {
     preparedUserTurn: PreparedUserTurn,
     promptId: string,
     provider: IProvider,
+    origin?: object,
   ): Promise<void> {
-    const currentModel = resolveGeneratingModel(this.runtimeContext, provider);
+    const currentModel = resolveGeneratingModel(this.ports, provider);
     this.stampingBaseUrl = this.resolveProviderBaseUrl(provider);
     return commitTurnHistory({
-      runtimeContext: this.runtimeContext,
+      origin,
+      mediaRuntime: { mediaAdmission: this.ports.mediaAdmission },
+      reasoningInclusion: reasoningInclusionPolicy(this.ports),
       historyService: this.historyService,
       compressionHandler: this.compressionHandler,
       response,

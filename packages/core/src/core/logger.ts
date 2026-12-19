@@ -11,6 +11,7 @@ import { linkOrCopyExclusive } from '@vybestack/llxprt-code-storage/utils/linkOr
 import { Storage } from '@vybestack/llxprt-code-settings';
 import { debugLogger } from '../utils/debugLogger.js';
 import { delay } from '../utils/delay.js';
+import { handleIsPathEntry, lstatPathEntry } from '../utils/fileIdentity.js';
 
 const LOG_FILE_NAME = 'logs.json';
 const BACKUP_RETENTION_DAYS = 30;
@@ -81,7 +82,7 @@ export class Logger {
 
   constructor(
     sessionId: string,
-    private readonly storage: Storage,
+    private readonly projectTempDir: string,
   ) {
     this.sessionId = sessionId;
   }
@@ -156,7 +157,19 @@ export class Logger {
   ): Promise<fs.FileHandle | null> {
     let handle: fs.FileHandle | undefined;
     try {
+      // 'wx' only reports a dangling symlink as occupied on POSIX; on Windows it
+      // creates the link's target. Any existing entry, link or not, is occupied.
+      if ((await lstatPathEntry(lockPath)) !== undefined) {
+        return null;
+      }
       handle = await fs.open(lockPath, 'wx');
+      if (!(await handleIsPathEntry(handle, lockPath))) {
+        // A link was swapped in between the check and the create; the path is
+        // not ours, so release the handle without touching it.
+        await handle.close();
+        handle = undefined;
+        return null;
+      }
       await handle.writeFile(
         JSON.stringify({ pid: process.pid, timestamp: Date.now() }),
         'utf-8',
@@ -746,8 +759,7 @@ export class Logger {
   }
 
   private async _doInitialize(): Promise<void> {
-    ensureDir(Storage.getGlobalLogDir());
-    const llxprtDir = this.storage.getProjectTempDir();
+    const llxprtDir = this.projectTempDir;
     this.logFilePath = path.join(llxprtDir, LOG_FILE_NAME);
 
     try {

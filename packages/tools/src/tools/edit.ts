@@ -870,7 +870,7 @@ export class EditTool
   private readonly lspService?: ILspService;
 
   constructor(
-    private readonly host: IToolHost = createDefaultToolHost(),
+    private readonly host: IToolHost,
     messageBusOrIdeService?: IToolMessageBus | IIdeService,
     ideServiceOrLspService?: IIdeService | ILspService,
     lspService?: ILspService,

@@ -6,64 +6,186 @@
 
 import {
   ApprovalMode,
-  runImageOperation,
   STREAM_FIRST_RESPONSE_TIMEOUT_SETTING_KEY,
   STREAM_IDLE_TIMEOUT_SETTING_KEY,
   type Config,
-  type ImageOperationBackend,
+  type SessionSettingsOwner,
+  type ProviderSwitcher,
 } from '@vybestack/llxprt-code-core';
+
+import {
+  type AgentActivationOperation,
+  type AgentActivationPreflightResult,
+  type AgentPostConfigSettings,
+  type AgentProfileApplication,
+  type ProviderActivationIntent,
+} from '@vybestack/llxprt-code-agents';
+import type { EphemeralSettings } from '@vybestack/llxprt-code-settings';
+import { applyCliSetArguments } from '@vybestack/llxprt-code-settings/settings/cli-ephemeral-settings.js';
 import { setOsKeyringDisabledBySetting } from '@vybestack/llxprt-code-storage';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import { ProfileManager } from '@vybestack/llxprt-code-settings';
-import type {
-  EphemeralSettings,
-  SettingsService,
-} from '@vybestack/llxprt-code-settings';
+import type { CliArgs } from './cliArgParser.js';
+import { type BootstrapProfileArgs } from './profileBootstrap.js';
+import type { ProfileLoadResult } from './profileResolution.js';
+import { applyProfileToRuntime } from './profileRuntimeApplication.js';
+import type { ProviderModelResult } from './providerModelResolver.js';
+import type { Settings } from './settings.js';
 import {
-  getCliRuntimeContext,
-  setCliRuntimeContext,
-  applyCliSetArguments,
-} from '@vybestack/llxprt-code-providers/runtime.js';
-import type { ProviderManager } from '@vybestack/llxprt-code-providers';
-import { createCodexImageBackendResolver } from '@vybestack/llxprt-code-providers';
-import { preflightAgentActivation } from '@vybestack/llxprt-code-agents';
-import { createOAuthSettingsAdapter } from '../auth/oauth-settings-adapter.js';
-import {
-  READ_ONLY_TOOL_NAMES,
+  buildNormalizedToolSet,
   EDIT_TOOL_NAME,
   normalizeToolNameForPolicy,
-  buildNormalizedToolSet,
+  READ_ONLY_TOOL_NAMES,
 } from './toolGovernance.js';
-import { applyProfileToRuntime } from './profileRuntimeApplication.js';
-import {
-  createBootstrapResult,
-  resolveForegroundRuntimeId,
-  type BootstrapRuntimeState,
-  type BootstrapProfileArgs,
-  type CliRuntimeOverrides,
-} from './profileBootstrap.js';
-import type { CliArgs } from './cliArgParser.js';
-import type { Settings } from './settings.js';
-import type { ProfileLoadResult } from './profileResolution.js';
-import type { ProviderModelResult } from './providerModelResolver.js';
 
 const logger = new DebugLogger('llxprt:config:postConfigRuntime');
 
 // ─── DTOs ───────────────────────────────────────────────────────────────────
 
 export interface PostConfigInput {
+  readonly bindMcpSettings?: () => void;
   readonly config: Config;
-  readonly runtimeState: BootstrapRuntimeState;
+  readonly runtimeState: PostConfigPreflight;
   readonly bootstrapArgs: BootstrapProfileArgs;
   readonly argv: CliArgs;
   readonly settings: Settings;
+  readonly userSettings?: Pick<Settings, 'dumpcontext' | 'dumpRetention'>;
   readonly profileSettingsWithTools: Settings & EphemeralSettings;
   readonly profileLoadResult: ProfileLoadResult;
   readonly providerModelResult: ProviderModelResult;
   readonly defaultDisabledTools: readonly string[];
-  readonly runtimeOverrides: CliRuntimeOverrides;
   readonly approvalMode: ApprovalMode;
   readonly interactive: boolean;
+}
+
+/** CLI arguments `applyArgumentOverrides` re-applies after a provider switch. */
+export interface CliOverrideArguments {
+  readonly key?: string;
+  readonly keyfile?: string;
+  readonly baseurl?: string;
+  readonly set?: string[];
+}
+
+/** Bootstrap overrides those CLI arguments are merged over. */
+export interface CliOverrideBootstrap {
+  readonly keyOverride?: string | null;
+  readonly keyNameOverride?: string | null;
+  readonly keyfileOverride?: string | null;
+  readonly baseurlOverride?: string | null;
+  readonly setOverrides?: string[] | null;
+}
+
+/**
+ * The preflight operations the finalization pipeline drives. The pipeline
+ * prepares the configured workspace, writes the settings steps 14-16 resolve,
+ * and finishes or transfers the prepared activation; it never holds the whole
+ * preflight.
+ */
+export interface PostConfigPreflight extends AgentPostConfigSettings {
+  prepareConfiguredWorkspace(
+    config: Config,
+    beforePreparation: () => void,
+    suppliedSettings?: SessionSettingsOwner,
+  ): Promise<void>;
+  captureSwitchOperation(): ProviderSwitcher;
+  captureProfileOperation(): AgentProfileApplication;
+  transferActivation(
+    ready: (operation: AgentActivationOperation) => void,
+  ): void;
+  finishPostConfiguration(): Promise<void>;
+  preflight(
+    intent: ProviderActivationIntent,
+  ): Promise<AgentActivationPreflightResult>;
+  chooseProviderModel(provider: string, model: string): void;
+  readSetting(key: string): unknown;
+  writeSetting(key: string, value: unknown): void;
+  applyArgumentOverrides(
+    owner: Pick<
+      SessionSettingsOwner,
+      'writeUserParameter' | 'writeSessionOverride'
+    >,
+    argv: CliOverrideArguments,
+    bootstrap: CliOverrideBootstrap | undefined,
+  ): Promise<void>;
+}
+
+export interface DumpContextStartupSettings {
+  readonly userDefault?: unknown;
+  readonly userRetention?: Settings['dumpRetention'];
+  readonly dumponerrorFlag?: boolean;
+  readonly set?: readonly string[];
+}
+
+const PERSISTENT_DUMP_MODES = new Set(['off', 'error', 'on']);
+
+function isPersistentDumpMode(value: unknown): value is 'off' | 'error' | 'on' {
+  return typeof value === 'string' && PERSISTENT_DUMP_MODES.has(value);
+}
+
+function isValidDumpRetention(maxBytes: number, maxAgeDays: number): boolean {
+  return (
+    Number.isSafeInteger(maxBytes) &&
+    maxBytes > 0 &&
+    Number.isFinite(maxAgeDays) &&
+    maxAgeDays > 0
+  );
+}
+
+function readExplicitDumpContextMode(
+  set: readonly string[] | undefined,
+): 'off' | 'error' | 'on' | undefined {
+  const entries = (set ?? []).filter((entry) => {
+    const separatorIndex = entry.indexOf('=');
+    return (
+      separatorIndex >= 0 &&
+      entry.slice(0, separatorIndex).trim() === 'dumpcontext'
+    );
+  });
+  let mode: 'off' | 'error' | 'on' | undefined;
+  for (const entry of entries) {
+    const value = entry.slice(entry.indexOf('=') + 1);
+    if (!isPersistentDumpMode(value)) {
+      throw new Error(
+        `Invalid --set dumpcontext mode '${value}'. Use off, error, or on.`,
+      );
+    }
+    mode = value;
+  }
+  return mode;
+}
+
+export function applyDumpContextStartupSettings(
+  owner: Pick<
+    SessionSettingsOwner,
+    'writeSessionOverride' | 'writeUserParameter'
+  >,
+  startup: DumpContextStartupSettings,
+): void {
+  if (
+    startup.userDefault !== undefined &&
+    !isPersistentDumpMode(startup.userDefault)
+  ) {
+    throw new Error(
+      'Invalid settings.json dumpcontext mode. Use off, error, or on.',
+    );
+  }
+  let mode: 'off' | 'error' | 'on' = isPersistentDumpMode(startup.userDefault)
+    ? startup.userDefault
+    : 'off';
+  if (startup.dumponerrorFlag === true) mode = 'error';
+
+  mode = readExplicitDumpContextMode(startup.set) ?? mode;
+
+  owner.writeSessionOverride('dumpcontext', mode);
+
+  const maxBytes = startup.userRetention?.maxBytes ?? 2_147_483_648;
+  const maxAgeDays = startup.userRetention?.maxAgeDays ?? 14;
+  if (!isValidDumpRetention(maxBytes, maxAgeDays)) {
+    throw new Error(
+      'Invalid dumpRetention settings. Values must be positive finite numbers.',
+    );
+  }
+  owner.writeUserParameter('dump-retention-max-bytes', maxBytes);
+  owner.writeUserParameter('dump-retention-max-age-days', maxAgeDays);
 }
 
 // ─── Narrowed per-function input types ───────────────────────────────────────
@@ -71,13 +193,21 @@ export interface PostConfigInput {
 /** Fields consumed by setupRuntimeContext (steps 10-11). */
 type SetupRuntimeContextInput = Pick<
   PostConfigInput,
-  'config' | 'runtimeState' | 'profileSettingsWithTools' | 'runtimeOverrides'
->;
+  'config' | 'runtimeState' | 'profileSettingsWithTools'
+> & {
+  readonly sessionSettings: Pick<
+    AgentPostConfigSettings,
+    | 'writeUserParameter'
+    | 'writeSessionOverride'
+    | 'readNamedParameter'
+    | 'chooseModel'
+  >;
+};
 
 /** Fields consumed by reapplyCliOverrides (step 14). */
 type ReapplyCliOverridesInput = Pick<
   PostConfigInput,
-  'config' | 'runtimeState' | 'bootstrapArgs' | 'argv' | 'runtimeOverrides'
+  'config' | 'runtimeState' | 'bootstrapArgs' | 'argv'
 >;
 
 /** Fields consumed by applyToolPolicies (step 15). */
@@ -100,17 +230,17 @@ export type StreamTimeoutSettingsInput = Pick<
 >;
 
 function applyStreamTimeoutSetting(
-  config: Pick<Config, 'setEphemeralSetting'>,
+  config: Pick<AgentPostConfigSettings, 'writeUserParameter'>,
   value: number | undefined,
   key: 'stream-idle-timeout-ms' | 'stream-first-response-timeout-ms',
 ): void {
   if (value !== undefined) {
-    config.setEphemeralSetting(key, value);
+    config.writeUserParameter(key, value);
   }
 }
 
 export function applyStreamIdleTimeoutSettings(
-  config: Pick<Config, 'setEphemeralSetting'>,
+  config: Pick<AgentPostConfigSettings, 'writeUserParameter'>,
   settings: StreamTimeoutSettingsInput,
 ): void {
   applyStreamTimeoutSetting(
@@ -121,7 +251,7 @@ export function applyStreamIdleTimeoutSettings(
 }
 
 export function applyStreamFirstResponseTimeoutSettings(
-  config: Pick<Config, 'setEphemeralSetting'>,
+  config: Pick<AgentPostConfigSettings, 'writeUserParameter'>,
   settings: StreamTimeoutSettingsInput,
 ): void {
   applyStreamTimeoutSetting(
@@ -132,7 +262,7 @@ export function applyStreamFirstResponseTimeoutSettings(
 }
 
 interface ProfileEphemeralSettingsInput {
-  readonly config: Pick<Config, 'setEphemeralSetting'>;
+  readonly config: Pick<AgentPostConfigSettings, 'writeUserParameter'>;
   readonly bootstrapArgs: Pick<BootstrapProfileArgs, 'profileJson'>;
   readonly argv: Pick<CliArgs, 'provider'>;
   readonly settings: StreamTimeoutSettingsInput;
@@ -187,18 +317,9 @@ export function applyGlobalAndProfileEphemeralSettings(
   for (const key of ephemeralKeys) {
     const value = (profileSettingsWithTools as Record<string, unknown>)[key];
     if (value !== undefined) {
-      config.setEphemeralSetting(key, value);
+      config.writeUserParameter(key, value);
     }
   }
-}
-
-function getSettingsService(
-  input: Pick<PostConfigInput, 'runtimeState' | 'runtimeOverrides'>,
-): SettingsService {
-  return (
-    input.runtimeOverrides.settingsService ??
-    (input.runtimeState.runtime.settingsService as SettingsService)
-  );
 }
 
 /**
@@ -214,27 +335,9 @@ function readDisabledFlag(
   return null;
 }
 
-/**
- * Step 10: Set CLI runtime context.
- * Step 11: Re-register provider infrastructure (conditional, dynamic import).
- * This is the SECOND call to registerCliProviderInfrastructure — the first
- * happened inside prepareRuntimeForProfile() (step 2).
- */
-async function setupRuntimeContext(
-  input: SetupRuntimeContextInput,
-): Promise<void> {
-  const { config, runtimeState } = input;
-  const settingsService = getSettingsService(input);
-
-  const bootstrapRuntimeId =
-    runtimeState.runtime.runtimeId ?? resolveForegroundRuntimeId();
-  const baseBootstrapMetadata = {
-    ...(runtimeState.runtime.metadata ?? {}),
-    stage: 'post-config',
-  };
-
-  // Set disabled hooks from hooksConfig (post-migration target) with
-  // hooks.disabled fallback for unmigrated settings
+// Set disabled hooks from hooksConfig (post-migration target) with
+// hooks.disabled fallback for unmigrated settings
+function applyDisabledHooks(input: SetupRuntimeContextInput): void {
   const hooksConfig = input.profileSettingsWithTools.hooksConfig as
     | { disabled?: unknown }
     | undefined;
@@ -244,83 +347,8 @@ async function setupRuntimeContext(
   const disabledHooks =
     readDisabledFlag(hooksConfig) ?? readDisabledFlag(hooksLegacy);
   if (Array.isArray(disabledHooks)) {
-    config.setDisabledHooks(disabledHooks as string[]);
+    input.config.setDisabledHooks(disabledHooks as string[]);
   }
-
-  const profileManager = new ProfileManager();
-  setCliRuntimeContext(settingsService, config, {
-    runtimeId: bootstrapRuntimeId,
-    metadata: baseBootstrapMetadata,
-    profileManager,
-  });
-
-  // The early profile runtime has no Config, so its bus cannot carry the
-  // resolved policy. Recompose once Config exists and adopt that final runtime.
-  const { assembleCliProviderRuntime } = await import(
-    '@vybestack/llxprt-code-providers/runtime.js'
-  );
-  const providerContributions = input.runtimeOverrides.providerContributions;
-  const finalRuntime = assembleCliProviderRuntime({
-    settingsService,
-    config,
-    runtimeId: bootstrapRuntimeId,
-    metadata: baseBootstrapMetadata,
-    oauthSettings: createOAuthSettingsAdapter(),
-    ...(providerContributions !== undefined ? { providerContributions } : {}),
-  });
-  runtimeState.providerManager =
-    finalRuntime.providerManager as ProviderManager;
-  runtimeState.oauthManager = finalRuntime.oauthManager;
-  runtimeState.runtimeMessageBus = finalRuntime.runtimeMessageBus;
-  config.setProviderManager(finalRuntime.providerManager);
-  config.setRuntimeMessageBus(finalRuntime.runtimeMessageBus);
-  // Associate the exact assembled OAuthManager with the Config's runtime bundle
-  // (#2378 Finding 3). fromConfig adopts THIS manager by reference, so the
-  // OAuthManager the Agent sees is the exact one assembled on the same bus — no
-  // second OAuthManager is constructed or looked up.
-  config.setRuntimeOAuthManager(finalRuntime.oauthManager);
-
-  // Wire the Codex image backend resolver. resolveBackend is called lazily
-  // (when the model invokes generate_image), so even though the tool registry
-  // was already created during config.initialize(), the lazy closure reads
-  // this resolver at invocation time.
-  const imageBackendResolver = createCodexImageBackendResolver({
-    oauthManager: finalRuntime.oauthManager,
-    getActiveProvider: () => runtimeState.providerManager.getActiveProvider(),
-  });
-  config.setImageBackendResolver(imageBackendResolver);
-
-  // Wire the common image-operation runner so `/image` and direct CLI image
-  // mode converge on the SAME service as the generate_image tool. The runner
-  // is bound to the workspace root and the image backend resolver; it owns
-  // request normalization, output/input path validation, provider dispatch,
-  // atomic write, and the normalized result.
-  config.setRunImageOperation((input) =>
-    runImageOperation(
-      {
-        prompt: input.prompt,
-        outputPath: input.outputPath,
-        ...(input.inputPaths !== undefined
-          ? { inputPaths: input.inputPaths }
-          : {}),
-        ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      },
-      {
-        workspaceRoot: config.getTargetDir(),
-        resolveBackend: () => {
-          const backend = imageBackendResolver();
-          if (backend === null) {
-            return null;
-          }
-          return backend as ImageOperationBackend | null;
-        },
-      },
-    ),
-  );
-
-  logger.debug(
-    () => `[bootstrap] Runtime context set, runtimeId=${bootstrapRuntimeId}`,
-  );
 }
 
 /**
@@ -328,49 +356,33 @@ async function setupRuntimeContext(
  */
 async function activateProviderAndProfile(
   input: PostConfigInput,
+  profileApplication: AgentProfileApplication,
+  activationOperation: Pick<AgentActivationOperation, 'preflight'>,
 ): Promise<string | undefined> {
   const { bootstrapArgs, argv, profileLoadResult, providerModelResult } = input;
 
-  const profileApplicationResult = await applyProfileToRuntime({
-    loadedProfile: profileLoadResult.loadedProfile,
-    profileToLoad: profileLoadResult.profileToLoad ?? undefined,
-    bootstrapArgs,
-    argv,
-    finalModel: providerModelResult.model,
-    finalProvider: providerModelResult.provider,
-    profileWarnings: [...profileLoadResult.profileWarnings],
-  });
+  const profileApplicationResult = await applyProfileToRuntime(
+    {
+      loadedProfile: profileLoadResult.loadedProfile,
+      profileToLoad: profileLoadResult.profileToLoad ?? undefined,
+      bootstrapArgs,
+      argv,
+      finalModel: providerModelResult.model,
+      finalProvider: providerModelResult.provider,
+      profileWarnings: [...profileLoadResult.profileWarnings],
+    },
+    profileApplication,
+  );
 
   const finalProvider = profileApplicationResult.resolvedFinalProvider;
-
-  const runtimeContext = getCliRuntimeContext();
-  const bootstrapResult = createBootstrapResult({
-    runtime: runtimeContext,
-    providerManager: input.runtimeState.providerManager,
-    oauthManager: input.runtimeState.oauthManager,
-    bootstrapArgs,
-    profileApplication: {
-      providerName:
-        profileApplicationResult.resolvedProviderAfterProfile ??
-        finalProvider ??
-        null,
-      modelName:
-        profileApplicationResult.resolvedModelAfterProfile ??
-        providerModelResult.model,
-      ...(profileApplicationResult.resolvedBaseUrlAfterProfile
-        ? { baseUrl: profileApplicationResult.resolvedBaseUrlAfterProfile }
-        : {}),
-      warnings: [...profileApplicationResult.profileWarnings],
-    },
-  });
 
   // Store bootstrap args on config
   (
     input.config as Config & { _bootstrapArgs?: BootstrapProfileArgs }
   )._bootstrapArgs = bootstrapArgs;
 
-  if (bootstrapResult.profile.warnings.length > 0) {
-    for (const warning of bootstrapResult.profile.warnings) {
+  if (profileApplicationResult.profileWarnings.length > 0) {
+    for (const warning of profileApplicationResult.profileWarnings) {
       logger.warn(() => `[bootstrap] ${warning}`);
     }
   }
@@ -379,33 +391,7 @@ async function activateProviderAndProfile(
     finalProvider !== undefined &&
     !profileApplicationResult.appliedFromLoadedProfile
   ) {
-    try {
-      // The preflight's authMode 'none' path swallows the provider-switch error
-      // internally (safeActivateProvider does not throw) and surfaces it via
-      // result.switchError. The surrounding try/catch remains necessary because
-      // the 'none' path also calls applyRuntimeProviderOverrides (file I/O for
-      // auth-keyfile resolution) and applyModelAndParams, which can still throw.
-      // The CLI routes this declarative provider switch through the public
-      // agent-bootstrap preflight (#2378) rather than the runtime activation
-      // primitive directly.
-      const activationResult = await preflightAgentActivation(input.config, {
-        provider: finalProvider,
-        authMode: 'none',
-      });
-      if (activationResult.switchError !== undefined) {
-        logger.warn(
-          () =>
-            `[bootstrap] Failed to switch active provider to ${finalProvider}: ${activationResult.switchError}`,
-        );
-      }
-    } catch (error) {
-      logger.warn(
-        () =>
-          `[bootstrap] Failed to switch active provider to ${finalProvider}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-      );
-    }
+    await activateUnprofiledProvider(finalProvider, activationOperation);
   }
 
   return finalProvider;
@@ -435,11 +421,19 @@ function hasCliArgumentOverrides(args: BootstrapProfileArgs): boolean {
  * The provider switch clears ephemerals, so we reapply CLI args here.
  */
 async function reapplyCliOverrides(
-  input: ReapplyCliOverridesInput,
+  input: ReapplyCliOverridesInput & {
+    readonly sessionSettings: Pick<
+      AgentPostConfigSettings,
+      | 'writeUserParameter'
+      | 'writeSessionOverride'
+      | 'readNamedParameter'
+      | 'chooseModel'
+    >;
+  },
   finalProvider: string | undefined,
 ): Promise<void> {
   const { config, bootstrapArgs, argv } = input;
-  const settingsService = getSettingsService(input);
+  const preflight = input.runtimeState;
 
   const cliModelOverride = (() => {
     if (typeof argv.model === 'string') {
@@ -455,13 +449,9 @@ async function reapplyCliOverrides(
 
   if (cliModelOverride) {
     if (finalProvider !== undefined) {
-      settingsService.setProviderSetting(
-        finalProvider,
-        'model',
-        cliModelOverride,
-      );
+      preflight.chooseProviderModel(finalProvider, cliModelOverride);
+      input.sessionSettings.chooseModel(cliModelOverride);
     }
-    config.setModel(cliModelOverride);
     (config as Config & { _cliModelOverride?: string })._cliModelOverride =
       cliModelOverride;
     logger.debug(
@@ -471,10 +461,8 @@ async function reapplyCliOverrides(
   }
 
   if (hasCliArgumentOverrides(bootstrapArgs)) {
-    const { applyCliArgumentOverrides } = await import(
-      '@vybestack/llxprt-code-providers/runtime.js'
-    );
-    await applyCliArgumentOverrides(
+    await preflight.applyArgumentOverrides(
+      input.sessionSettings,
       {
         key: argv.key,
         keyfile: argv.keyfile,
@@ -489,9 +477,18 @@ async function reapplyCliOverrides(
 /**
  * Step 15: Apply tool governance policy (ephemeral settings for allowed/excluded tools).
  */
-function applyToolPolicies(input: ApplyToolPoliciesInput): void {
-  const { config, argv, profileSettingsWithTools, approvalMode, interactive } =
-    input;
+function applyToolPolicies(
+  input: ApplyToolPoliciesInput & {
+    readonly sessionSettings: Pick<
+      AgentPostConfigSettings,
+      | 'writeUserParameter'
+      | 'writeSessionOverride'
+      | 'readNamedParameter'
+      | 'chooseModel'
+    >;
+  },
+): void {
+  const { argv, profileSettingsWithTools, approvalMode, interactive } = input;
 
   const explicitAllowedTools = buildNormalizedToolSet(
     argv.allowedTools && argv.allowedTools.length > 0
@@ -505,9 +502,9 @@ function applyToolPolicies(input: ApplyToolPoliciesInput): void {
 
   const applyPolicy = (allowedSet: Set<string> | undefined): void => {
     if (allowedSet === undefined) {
-      config.setEphemeralSetting('tools.allowed', undefined);
+      input.sessionSettings.writeUserParameter('tools.allowed', undefined);
     } else {
-      config.setEphemeralSetting(
+      input.sessionSettings.writeUserParameter(
         'tools.allowed',
         Array.from(allowedSet).sort(),
       );
@@ -552,26 +549,42 @@ function applyToolPolicies(input: ApplyToolPoliciesInput): void {
 /**
  * Step 16: Apply emojifilter, profile ephemeral settings, CLI /set args, disabled hooks.
  */
-function applyEphemeralSettings(input: PostConfigInput): void {
-  const { config, argv, profileSettingsWithTools, runtimeOverrides } = input;
+function applyEphemeralSettings(
+  input: PostConfigInput & {
+    readonly sessionSettings: Pick<
+      AgentPostConfigSettings,
+      | 'writeUserParameter'
+      | 'writeSessionOverride'
+      | 'readNamedParameter'
+      | 'chooseModel'
+    >;
+  },
+): void {
+  const { config, argv, profileSettingsWithTools } = input;
 
-  const settingsService = getSettingsService(input);
-  if (!runtimeOverrides.settingsService) {
-    logger.warn(
-      '[cli-runtime] loadCliConfig called without runtime SettingsService override; using bootstrap-scoped instance (temporary compatibility path).',
-    );
-  }
+  const preflight = input.runtimeState;
+
   if (
     profileSettingsWithTools.emojifilter !== undefined &&
-    settingsService.get('emojifilter') === undefined
+    preflight.readSetting('emojifilter') === undefined
   ) {
-    settingsService.set('emojifilter', profileSettingsWithTools.emojifilter);
+    preflight.writeSetting('emojifilter', profileSettingsWithTools.emojifilter);
   }
 
   // Apply stream idle timeout from settings.json and profile ephemerals.
   // Global stream idle timeout settings are always applied; profile-specific
   // ephemeral settings are skipped if --provider was explicitly specified.
-  applyGlobalAndProfileEphemeralSettings(input);
+  applyGlobalAndProfileEphemeralSettings({
+    ...input,
+    config: input.sessionSettings,
+  });
+
+  applyDumpContextStartupSettings(input.sessionSettings, {
+    userDefault: input.userSettings?.dumpcontext,
+    userRetention: input.userSettings?.dumpRetention,
+    dumponerrorFlag: argv.dumponerror,
+    set: input.bootstrapArgs.setOverrides ?? argv.set ?? [],
+  });
 
   // In non-interactive mode, tool governance is enforced from approval mode,
   // so /set must not override governance-managed keys after step 15.
@@ -591,7 +604,15 @@ function applyEphemeralSettings(input: PostConfigInput): void {
     enforceGovernanceSetProtection &&
     setArgsForApplication.length < rawSetArgs.length;
 
-  const cliSetResult = applyCliSetArguments(config, setArgsForApplication);
+  const cliSetResult = applyCliSetArguments(
+    {
+      setEphemeralSetting: (key, value) =>
+        key === 'dumpcontext'
+          ? input.sessionSettings.writeSessionOverride(key, value)
+          : input.sessionSettings.writeUserParameter(key, value),
+    },
+    setArgsForApplication,
+  );
 
   if (Object.keys(cliSetResult.modelParams).length > 0) {
     (
@@ -603,6 +624,7 @@ function applyEphemeralSettings(input: PostConfigInput): void {
   if (hadGovernanceOverrides) {
     applyToolPolicies({
       config,
+      sessionSettings: input.sessionSettings,
       argv,
       profileSettingsWithTools,
       approvalMode: input.approvalMode,
@@ -614,7 +636,17 @@ function applyEphemeralSettings(input: PostConfigInput): void {
 /**
  * Step 17: Seed default disabled tools, store profile model params, store bootstrap args, log warnings.
  */
-function finalizeMetadata(input: PostConfigInput): void {
+function finalizeMetadata(
+  input: PostConfigInput & {
+    readonly sessionSettings: Pick<
+      AgentPostConfigSettings,
+      | 'writeUserParameter'
+      | 'writeSessionOverride'
+      | 'readNamedParameter'
+      | 'chooseModel'
+    >;
+  },
+): void {
   const { config, profileLoadResult, defaultDisabledTools } = input;
 
   // Store profile model params on config
@@ -627,12 +659,12 @@ function finalizeMetadata(input: PostConfigInput): void {
   // Seed tools.disabled with defaultDisabledTools from settings
   if (Array.isArray(defaultDisabledTools) && defaultDisabledTools.length > 0) {
     const currentDisabled = Array.isArray(
-      config.getEphemeralSetting('tools.disabled'),
+      input.sessionSettings.readNamedParameter('tools.disabled'),
     )
-      ? (config.getEphemeralSetting('tools.disabled') as string[])
+      ? (input.sessionSettings.readNamedParameter('tools.disabled') as string[])
       : [];
     const currentAllowed = buildNormalizedToolSet(
-      config.getEphemeralSetting('tools.allowed'),
+      input.sessionSettings.readNamedParameter('tools.allowed'),
     );
     const disabledSet = new Set(currentDisabled);
     for (const toolName of defaultDisabledTools) {
@@ -640,7 +672,10 @@ function finalizeMetadata(input: PostConfigInput): void {
         disabledSet.add(toolName);
       }
     }
-    config.setEphemeralSetting('tools.disabled', Array.from(disabledSet));
+    input.sessionSettings.writeUserParameter(
+      'tools.disabled',
+      Array.from(disabledSet),
+    );
   }
 }
 
@@ -649,16 +684,24 @@ function finalizeMetadata(input: PostConfigInput): void {
 /**
  * Orchestrates all post-Config side effects in the correct order.
  *
- * Step 10: setCliRuntimeContext()
- * Step 11: registerCliProviderInfrastructure() — re-registration, conditional, dynamic import
+ * Steps 10-11: recompose the bootstrap handle with the exact Config and policy bus
  * Step 12: applyProfileToRuntime() — snapshot application
- * Step 13: preflightAgentActivation() — declarative provider switch (authMode 'none'; auth happens later)
+ * Step 13: activationOperation.preflight() — declarative provider switch (authMode 'none'; auth happens later)
  * Step 14: reapplyCliOverrides() — CLI args win after provider switch clears ephemerals
  * Step 15: applyToolGovernance() — tool policy (ephemeral settings for allowed/excluded tools)
  * Step 16: applyEphemeralSettings() — emojifilter, profile ephemerals, CLI /set args, disabled hooks
  * Step 17: finalizeMetadata() — seed default disabled tools, store model params, store bootstrap args, log warnings
  */
-export async function finalizeConfig(input: PostConfigInput): Promise<Config> {
+export async function finalizeConfig(
+  original: PostConfigInput,
+  settingsOwner?: SessionSettingsOwner,
+  onActivationBootstrapReady?: (operation: AgentActivationOperation) => void,
+  onProfileApplicationReady?: (application: AgentProfileApplication) => void,
+  onProviderSwitchReady?: (switchProvider: ProviderSwitcher) => void,
+  finishPostConfiguration = true,
+): Promise<Config> {
+  const sessionSettings = original.runtimeState;
+  const input = { ...original, sessionSettings };
   // Propagate security.disableOsKeyring into the storage package's process-wide
   // opt-out (issue #2928 R3.2) BEFORE any profile/auth application. Profile
   // auth wiring (applyProfileToRuntime → createProviderKeyStorage().getKey())
@@ -667,27 +710,81 @@ export async function finalizeConfig(input: PostConfigInput): Promise<Config> {
   // who sets security.disableOsKeyring still gets a Keychain prompt at startup.
   // The env var LLXPRT_DISABLE_OS_KEYRING=1 is independent and read directly in
   // storage, so it keeps working with zero CLI involvement.
-  setOsKeyringDisabledBySetting(
-    input.profileSettingsWithTools.security?.disableOsKeyring === true,
+  await input.runtimeState.prepareConfiguredWorkspace(
+    input.config,
+    () => {
+      setOsKeyringDisabledBySetting(
+        input.profileSettingsWithTools.security?.disableOsKeyring === true,
+      );
+
+      applyDisabledHooks(input);
+    },
+    settingsOwner,
   );
+  input.bindMcpSettings?.();
+  const activationOperation = input.runtimeState;
+  const switchProvider = activationOperation.captureSwitchOperation();
+  const profileApplication = activationOperation.captureProfileOperation();
+  try {
+    onProviderSwitchReady?.(switchProvider);
+    onProfileApplicationReady?.(profileApplication);
+    const finalProvider = await activateProviderAndProfile(
+      input,
+      profileApplication,
+      activationOperation,
+    );
 
-  // Step 10-11: Set runtime context + re-register provider infra
-  await setupRuntimeContext(input);
+    // Step 14: Reapply CLI overrides after provider switch
+    await reapplyCliOverrides(input, finalProvider);
 
-  // Steps 12-13: Apply profile + switch provider
-  const finalProvider = await activateProviderAndProfile(input);
+    // Step 15: Apply tool governance policy
+    applyToolPolicies(input);
 
-  // Step 14: Reapply CLI overrides after provider switch
-  await reapplyCliOverrides(input, finalProvider);
+    // Step 16: Apply ephemeral settings
+    applyEphemeralSettings(input);
 
-  // Step 15: Apply tool governance policy
-  applyToolPolicies(input);
+    // Step 17: Finalize metadata
+    finalizeMetadata(input);
 
-  // Step 16: Apply ephemeral settings
-  applyEphemeralSettings(input);
+    if (onActivationBootstrapReady !== undefined) {
+      activationOperation.transferActivation(onActivationBootstrapReady);
+    }
+    return input.config;
+  } finally {
+    if (finishPostConfiguration)
+      await activationOperation.finishPostConfiguration();
+  }
+}
 
-  // Step 17: Finalize metadata
-  finalizeMetadata(input);
-
-  return input.config;
+async function activateUnprofiledProvider(
+  finalProvider: string,
+  activationOperation: Pick<AgentActivationOperation, 'preflight'>,
+): Promise<void> {
+  try {
+    // The preflight's authMode 'none' path swallows the provider-switch error
+    // internally (safeActivateProvider does not throw) and surfaces it via
+    // result.switchError. The surrounding try/catch remains necessary because
+    // the 'none' path also calls applyRuntimeProviderOverrides (file I/O for
+    // auth-keyfile resolution) and applyModelAndParams, which can still throw.
+    // The CLI routes this declarative provider switch through the public
+    // agent-bootstrap preflight (#2378) rather than the runtime activation
+    // primitive directly.
+    const activationResult = await activationOperation.preflight({
+      provider: finalProvider,
+      authMode: 'none',
+    });
+    if (activationResult.switchError !== undefined) {
+      logger.warn(
+        () =>
+          `[bootstrap] Failed to switch active provider to ${finalProvider}: ${activationResult.switchError}`,
+      );
+    }
+  } catch (error) {
+    logger.warn(
+      () =>
+        `[bootstrap] Failed to switch active provider to ${finalProvider}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+    );
+  }
 }

@@ -1,3 +1,13 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProfileDefinitionReads } from '@vybestack/llxprt-code-core';
+import {
+  applyProfileSettings,
+  AuthConfigSchema,
+} from '@vybestack/llxprt-code-settings';
+import type { PrepareProviderInvocation } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
 /**
  * @license
  * Copyright 2025 Google LLC
@@ -14,11 +24,11 @@ import type {
   LoadBalancerProfile,
   StandardProfile,
 } from '@vybestack/llxprt-code-settings';
-import { createProviderKeyStorage } from '@vybestack/llxprt-code-providers/auth.js';
+import type { ProviderKeyStorageLike } from '@vybestack/llxprt-code-storage';
 import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
 import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { AgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { CompressionProviderResult } from '@vybestack/llxprt-code-core/core/compression/types.js';
@@ -29,12 +39,52 @@ import type { CompressionLoadBalancerCandidate } from './CompressionLoadBalancin
 import { deriveCompressionInteractionMode } from '../compression/compressionSystemPrompt.js';
 
 /**
+ * What an isolated auxiliary profile is for. Compression and refusal review
+ * (issue #4036) resolve a saved profile the same way: its own settings
+ * service and runtime id, request-scoped fetch, the session's identity and
+ * load-balancer members. Only the labels differ.
+ */
+export interface AuxiliaryProfilePurpose {
+  /** The setting that names the profile, for actionable errors. */
+  readonly setting: string;
+  /** Runtime id suffix: `<runtimeId>::<runtimeSegment>:<profile>`. */
+  readonly runtimeSegment: string;
+  /** `metadata.source` of requests resolved for this purpose. */
+  readonly source: string;
+  /** Metadata keys that name the profile and its provider. */
+  readonly profileKey: string;
+  readonly providerKey: string;
+  /** The error for a profile that cannot be used. */
+  readonly notFound: (profileName: string, cause?: string) => Error;
+}
+
+export const COMPRESSION_PROFILE_PURPOSE: AuxiliaryProfilePurpose = {
+  setting: 'compression.profile',
+  runtimeSegment: 'compression-profile',
+  source: 'ChatSession.resolveCompressionProvider',
+  profileKey: 'compressionProfile',
+  providerKey: 'compressionProvider',
+  notFound: (profileName, cause) =>
+    new CompressionProfileNotFoundError(profileName, cause),
+};
+
+function purposeOf(
+  ctx: CompressionProfileResolverContext,
+): AuxiliaryProfilePurpose {
+  return ctx.purpose ?? COMPRESSION_PROFILE_PURPOSE;
+}
+
+/**
  * Callbacks and runtime state required to resolve a compression profile
  * into a concrete provider + runtime context. ChatSession supplies these.
  */
 export interface CompressionProfileResolverContext {
-  /** The base provider-runtime snapshot (runtimeId, metadata, config). */
-  readonly providerRuntime: ProviderRuntimeContext;
+  /** Defaults to compression; refusal review passes its own purpose. */
+  readonly purpose?: AuxiliaryProfilePurpose;
+  readonly profileDefinitions?: Pick<ProfileDefinitionReads, 'loadProfile'>;
+  /** The base provider-runtime snapshot (runtimeId, metadata). */
+  readonly providerRuntime: ProviderRequestCollaborators;
+  readonly prepareProviderInvocation: PrepareProviderInvocation;
   /**
    * The runtime state of the session being compressed. Used to derive the
    * interaction mode for load-balanced compression (issue #3176, D8).
@@ -48,8 +98,21 @@ export interface CompressionProfileResolverContext {
     profileName: string,
     providerName: string,
   ): IProvider;
+  /**
+   * The key storage of the session's credential owner. Read only when a
+   * compression profile names a key.
+   */
+  readProviderKeys(): ProviderKeyStorageLike;
   /** Map of round-robin indexes, mutated in place when strategy is round-robin. */
   readonly roundRobinIndexes: Map<string, number>;
+}
+
+/**
+ * A compression profile request leaves through the root network that the
+ * compressed session's own invocations carry.
+ */
+function readRootFetch(ctx: CompressionProfileResolverContext): NetworkFetch {
+  return ctx.prepareProviderInvocation(ctx.runtimeState.provider).fetch;
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +310,7 @@ export function buildCompressionProfileEphemeralsSnapshot(
 export async function resolveCompressionProfileAuthToken(
   profileSettings: SettingsService,
   provider: string,
+  readStorage: () => Pick<ProviderKeyStorageLike, 'getKey'>,
 ): Promise<{ authToken: string } | Record<string, never>> {
   const providerSettings = profileSettings.getProviderSettings(provider);
   const directAuth = getStringSettingFromValues([
@@ -262,7 +326,7 @@ export async function resolveCompressionProfileAuthToken(
     profileSettings.get('auth-key-name'),
   ]);
   if (keyName) {
-    const token = await createProviderKeyStorage().getKey(keyName);
+    const token = await readStorage().getKey(keyName);
     if (token) {
       return { authToken: token };
     }
@@ -291,6 +355,7 @@ export async function resolveCompressionProfileAuthToken(
 export async function buildCompressionProfileResolvedOptions(
   profileSettings: SettingsService,
   profile: StandardProfile,
+  readStorage: () => Pick<ProviderKeyStorageLike, 'getKey'>,
 ): Promise<RuntimeGenerateChatOptions['resolved']> {
   const providerSettings = profileSettings.getProviderSettings(
     profile.provider,
@@ -313,6 +378,7 @@ export async function buildCompressionProfileResolvedOptions(
     ...(await resolveCompressionProfileAuthToken(
       profileSettings,
       profile.provider,
+      readStorage,
     )),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
@@ -323,6 +389,16 @@ export async function buildCompressionProfileResolvedOptions(
 // Orchestrating resolvers
 // ---------------------------------------------------------------------------
 
+function withoutCompressionKeys(
+  ephemerals: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(ephemerals).filter(
+      ([key]) => !['auth-key', 'auth-key-name', 'auth-keyfile'].includes(key),
+    ),
+  );
+}
+
 /**
  * Resolve a single standard compression profile into a provider + runtime +
  * resolved options + invocation context.
@@ -331,51 +407,67 @@ export async function resolveStandardCompressionProvider(
   ctx: CompressionProfileResolverContext,
   profileName: string,
   profile: StandardProfile,
-  profileManager: NonNullable<ReturnType<Config['getProfileManager']>>,
+  profileManager: Pick<ProfileDefinitionReads, 'loadProfile'>,
   config: Config | undefined,
   parentEphemerals: Record<string, unknown> = {},
 ): Promise<CompressionProviderResult> {
+  const auth = AuthConfigSchema.optional().parse(profile.auth);
+  const explicitOAuth =
+    auth?.type === 'oauth' &&
+    (auth.bucketSelector === 'all' || (auth.buckets?.length ?? 0) > 0);
+  const effectiveProfile: StandardProfile = explicitOAuth
+    ? {
+        ...profile,
+        ephemeralSettings: withoutCompressionKeys({
+          ...profile.ephemeralSettings,
+        }),
+      }
+    : profile;
   const provider = ctx.resolveExplicitCompressionProvider(
     profileName,
     profile.provider,
   );
   const profileSettings = new SettingsService();
-  await profileManager.applyLoadedProfile(
-    profileName,
-    profile,
-    profileSettings,
-  );
+  await applyProfileSettings(profileName, effectiveProfile, profileSettings);
   applyCompressionProfileParentEphemerals(
     profileSettings,
     profile.provider,
-    parentEphemerals,
+    explicitOAuth ? withoutCompressionKeys(parentEphemerals) : parentEphemerals,
   );
 
-  applyCompressionProfileSettings(profileSettings, profileName, profile);
+  applyCompressionProfileSettings(
+    profileSettings,
+    profileName,
+    effectiveProfile,
+  );
 
-  const runtimeId = `${ctx.providerRuntime.runtimeId}::compression-profile:${profileName}`;
+  const purpose = purposeOf(ctx);
+  const runtimeId = `${ctx.providerRuntime.runtimeId}::${purpose.runtimeSegment}:${profileName}`;
   const metadata = {
     ...(ctx.providerRuntime.metadata ?? {}),
-    source: 'ChatSession.resolveCompressionProvider',
-    compressionProfile: profileName,
-    compressionProvider: profile.provider,
+    ...(explicitOAuth ? { profileId: profileName, authIntent: 'oauth' } : {}),
+    source: purpose.source,
+    [purpose.profileKey]: profileName,
+    [purpose.providerKey]: profile.provider,
     runtimeId,
     provider: profile.provider,
     model: profile.model,
   };
-  const runtime: ProviderRuntimeContext = {
-    settingsService: profileSettings,
-    config,
+  const runtime: ProviderRequestCollaborators = {
     runtimeId,
     metadata,
   };
   const resolved = await buildCompressionProfileResolvedOptions(
     profileSettings,
     profile,
+    () => ctx.readProviderKeys(),
   );
   const invocation = createRuntimeInvocationContext({
-    runtime,
-    settings: profileSettings,
+    runtimeId: runtime.runtimeId,
+    fetch: readRootFetch(ctx),
+    sessionId: ctx.runtimeState.sessionId,
+    runtimeMetadata: runtime.metadata,
+
     providerName: profile.provider,
     ephemeralsSnapshot: buildCompressionProfileEphemeralsSnapshot(
       profileSettings,
@@ -403,13 +495,13 @@ export async function buildCompressionLoadBalancerCandidates(
   profileName: string,
   profile: LoadBalancerProfile,
   config: Config | undefined,
-  profileManager: NonNullable<ReturnType<Config['getProfileManager']>>,
+  profileManager: Pick<ProfileDefinitionReads, 'loadProfile'>,
 ): Promise<CompressionLoadBalancerCandidate[]> {
   const candidates: CompressionLoadBalancerCandidate[] = [];
   for (const subProfileName of profile.profiles) {
     const subProfile = await profileManager.loadProfile(subProfileName);
     if (isLoadBalancerProfile(subProfile)) {
-      throw new CompressionProfileNotFoundError(
+      throw purposeOf(ctx).notFound(
         profileName,
         `load-balanced compression profile references nested load-balanced profile '${subProfileName}'`,
       );
@@ -423,7 +515,7 @@ export async function buildCompressionLoadBalancerCandidates(
       profile.ephemeralSettings as Record<string, unknown>,
     );
     if (!candidate.invocation) {
-      throw new CompressionProfileNotFoundError(
+      throw purposeOf(ctx).notFound(
         profileName,
         `failed to build invocation context for subprofile '${subProfileName}'`,
       );
@@ -449,7 +541,11 @@ export async function resolveLoadBalancedCompressionProvider(
   profileName: string,
   profile: LoadBalancerProfile,
   config: Config | undefined,
-  profileManager: NonNullable<ReturnType<Config['getProfileManager']>>,
+  profileManager: Pick<ProfileDefinitionReads, 'loadProfile'>,
+  mediaResolver: RequestMediaResolutionService | undefined,
+  requestMediaBudgetBytes: number | undefined,
+  providerFileBindings: ProviderFileBindingStore | undefined,
+  providerFileLifecycle: ProviderFileLifecycle | undefined,
 ): Promise<CompressionProviderResult> {
   const candidates = await buildCompressionLoadBalancerCandidates(
     ctx,
@@ -478,35 +574,37 @@ export async function resolveLoadBalancedCompressionProvider(
     candidates,
     initialIndex,
     interactionMode,
+    mediaResolver,
+    requestMediaBudgetBytes,
+    providerFileBindings,
+    providerFileLifecycle,
   );
-  const runtimeId = `${ctx.providerRuntime.runtimeId}::compression-profile:${profileName}`;
-  const settings = new SettingsService();
-  settings.setCurrentProfileName(profileName);
-  settings.set('activeProvider', 'load-balancer');
-  settings.set('model', profile.model || provider.getDefaultModel());
-  for (const [key, value] of Object.entries(profile.ephemeralSettings)) {
-    if (value !== undefined) {
-      settings.set(key, value);
-    }
-  }
+  const purpose = purposeOf(ctx);
+  const runtimeId = `${ctx.providerRuntime.runtimeId}::${purpose.runtimeSegment}:${profileName}`;
+  const settings = compressionLoadBalancerSettings(
+    profileName,
+    profile,
+    profile.model || provider.getDefaultModel(),
+  );
   const metadata = {
     ...(ctx.providerRuntime.metadata ?? {}),
-    source: 'ChatSession.resolveCompressionProvider',
-    compressionProfile: profileName,
-    compressionProvider: 'load-balancer',
+    source: purpose.source,
+    [purpose.profileKey]: profileName,
+    [purpose.providerKey]: 'load-balancer',
     runtimeId,
     provider: 'load-balancer',
     model: settings.get('model'),
   };
-  const runtime: ProviderRuntimeContext = {
-    settingsService: settings,
-    config,
+  const runtime: ProviderRequestCollaborators = {
     runtimeId,
     metadata,
   };
   const invocation = createRuntimeInvocationContext({
-    runtime,
-    settings,
+    runtimeId: runtime.runtimeId,
+    fetch: readRootFetch(ctx),
+    sessionId: ctx.runtimeState.sessionId,
+    runtimeMetadata: runtime.metadata,
+
     providerName: 'load-balancer',
     ephemeralsSnapshot: buildCompressionProfileEphemeralsSnapshot(
       settings,
@@ -533,20 +631,26 @@ export async function resolveCompressionProvider(
   ctx: CompressionProfileResolverContext,
   profileName: string | undefined,
   resolveDefaultProvider: () => IProvider,
+  mediaResolver: RequestMediaResolutionService | undefined,
+  requestMediaBudgetBytes: number | undefined,
+  providerFileBindings: ProviderFileBindingStore | undefined,
+  providerFileLifecycle: ProviderFileLifecycle | undefined,
+  config: Config | undefined,
 ): Promise<CompressionProviderResult> {
   if (!profileName) {
     const runtime = ctx.providerRuntime;
+    const provider = resolveDefaultProvider();
     return {
-      provider: resolveDefaultProvider(),
+      provider,
       runtime,
-      config: runtime.config,
+      config,
+      invocation: ctx.prepareProviderInvocation(provider.name),
     };
   }
 
-  const config = ctx.providerRuntime.config;
-  const profileManager = config?.getProfileManager();
+  const profileManager = ctx.profileDefinitions;
   if (!profileManager) {
-    throw new CompressionProfileNotFoundError(
+    throw purposeOf(ctx).notFound(
       profileName,
       'profile manager is unavailable',
     );
@@ -556,7 +660,7 @@ export async function resolveCompressionProvider(
   try {
     profile = await profileManager.loadProfile(profileName);
   } catch (error) {
-    throw new CompressionProfileNotFoundError(
+    throw purposeOf(ctx).notFound(
       profileName,
       error instanceof Error ? error.message : String(error),
     );
@@ -569,6 +673,10 @@ export async function resolveCompressionProvider(
       profile,
       config,
       profileManager,
+      mediaResolver,
+      requestMediaBudgetBytes,
+      providerFileBindings,
+      providerFileLifecycle,
     );
   }
 
@@ -579,4 +687,21 @@ export async function resolveCompressionProvider(
     profileManager,
     config,
   );
+}
+
+function compressionLoadBalancerSettings(
+  profileName: string,
+  profile: LoadBalancerProfile,
+  model: string,
+): SettingsService {
+  const settings = new SettingsService();
+  settings.setCurrentProfileName(profileName);
+  settings.set('activeProvider', 'load-balancer');
+  settings.set('model', model);
+  for (const [key, value] of Object.entries(profile.ephemeralSettings)) {
+    if (value !== undefined) {
+      settings.set(key, value);
+    }
+  }
+  return settings;
 }

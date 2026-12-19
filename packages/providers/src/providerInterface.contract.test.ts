@@ -5,6 +5,7 @@
  * @pseudocode provider-invocation.md lines 3-12
  */
 
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 import { describe, it, expect, beforeEach } from 'bun:test';
 import type {
   BaseProviderConfig,
@@ -16,6 +17,10 @@ import type { IModel } from './IModel.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { createProviderWithRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
 import { createProviderCallOptions } from '@vybestack/llxprt-code-test-utils/core/providerCallOptions.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const asContent = (text: string): IContent => ({
   speaker: 'human',
@@ -80,23 +85,23 @@ describe('generateChatCompletion contract', () => {
 
     expect(contractProvider.lastOptions?.contents).toStrictEqual([message]);
     expect(contractProvider.lastOptions?.tools).toBeUndefined();
-    expect(contractProvider.lastOptions?.settings).toBe(options.settings);
+    expect(contractProvider.lastOptions?.resolved.model).toBe(
+      contractProvider.getDefaultModel(),
+    );
+    expect(contractProvider.lastOptions).not.toHaveProperty('settings');
   });
 
   it('honours provided GenerateChatOptions payload', async () => {
-    const {
-      provider,
-      runtime,
-      settingsService: customSettings,
-    } = createProviderWithRuntime<OptionRecorderProvider>(
-      ({ settingsService: svc }) => {
-        svc.set('auth-key', 'options-token');
-        return new OptionRecorderProvider({ name: 'contract' });
-      },
-      {
-        runtimeId: 'contract.options',
-      },
-    );
+    const { provider, settingsService: customSettings } =
+      createProviderWithRuntime<OptionRecorderProvider>(
+        ({ settingsService: svc }) => {
+          svc.set('auth-key', 'options-token');
+          return new OptionRecorderProvider({ name: 'contract' });
+        },
+        {
+          runtimeId: 'contract.options',
+        },
+      );
     const fakeConfig = {
       getUserMemory: () => 'contract-memory',
       getModel: () => 'contract-model',
@@ -107,17 +112,25 @@ describe('generateChatCompletion contract', () => {
 
     const options = {
       contents: [asContent('options-call')],
-      settings: customSettings,
-      config: fakeConfig,
+      invocation: captureProviderInvocation(
+        {
+          fetch: requestFetch,
+          runtimeId: 'options-test',
+          globalSettings: customSettings.getAllGlobalSettings(),
+          providerSettings: customSettings.getProviderSettings('contract'),
+        },
+        'contract',
+      ),
       metadata: { requestId: 'options-test' },
     } satisfies Parameters<OptionRecorderProvider['generateChatCompletion']>[0];
 
-    runtime.config ??= fakeConfig;
-
     await provider.generateChatCompletion(options).next();
 
-    expect(provider.lastOptions?.settings).toBe(customSettings);
-    expect(provider.lastOptions?.config).toBe(fakeConfig);
+    expect(provider.lastOptions?.invocation.getEphemeral('auth-key')).toBe(
+      'options-token',
+    );
+    expect(provider.lastOptions).not.toHaveProperty('settings');
+    expect(provider.lastOptions).not.toHaveProperty('config');
     expect(provider.lastOptions?.metadata).toMatchObject({
       requestId: 'options-test',
     });

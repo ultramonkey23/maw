@@ -1,3 +1,4 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -14,6 +15,8 @@
  * helper now fills the gap.
  */
 
+import { createRuntimeConfigStub } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { describe, it, expect, vi, type Mock } from 'bun:test';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type {
@@ -36,6 +39,10 @@ import {
   CompressionLoadBalancingProvider,
   type CompressionLoadBalancerCandidate,
 } from '../core/CompressionLoadBalancingProvider.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 const COMPRESSION_SYSTEM_PROMPT = 'COMPRESSION_CORE_PROMPT';
 
@@ -50,7 +57,6 @@ void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
     const model = args.model ?? 'NO_MODEL';
     return `${COMPRESSION_SYSTEM_PROMPT} mode=${mode} provider=${provider} model=${model}`;
   }),
-  getCompressionPrompt: vi.fn(() => 'COMPRESS_PROMPT'),
 }));
 
 // ---------------------------------------------------------------------------
@@ -117,18 +123,23 @@ function buildContext(
     config: Config;
   }> = {},
 ): CompressionContext {
+  const invocationSettings = new SettingsService();
   const contextProviderRuntime = {
-    settingsService: {
-      get: () => undefined,
-      set: () => {},
-      getProviderSettings: () => ({}),
-    },
-    config: overrides.config,
     runtimeId: 'test-provider-runtime',
     metadata: { source: 'test' },
   };
 
   const resolveProvider = (): CompressionProviderResult => ({
+    invocation: captureProviderInvocation(
+      {
+        fetch: requestFetch,
+        runtimeId: contextProviderRuntime.runtimeId,
+        metadata: contextProviderRuntime.metadata,
+        globalSettings: invocationSettings.getAllGlobalSettings(),
+        providerSettings: invocationSettings.getProviderSettings(provider.name),
+      },
+      provider.name,
+    ),
     provider,
     runtime: contextProviderRuntime,
     config: overrides.config,
@@ -204,7 +215,12 @@ describe('Compression system instruction (issue #3136, Step 3)', () => {
     const history = generateHistory(20);
     const context = buildContext(provider, { history });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     const result = await strategy.compress(context);
 
     expect(result.kind).toBe('applied');
@@ -224,7 +240,12 @@ describe('Compression system instruction (issue #3136, Step 3)', () => {
       preserveThreshold: 0.2,
     });
 
-    const strategy = new MiddleOutStrategy();
+    const strategy = new MiddleOutStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     const result = await strategy.compress(context);
 
     expect(result.kind).toBe('applied');
@@ -240,7 +261,20 @@ describe('Compression system instruction (issue #3136, Step 3)', () => {
     const provider = createCapturingProvider(captured, 'VERIFIED');
     const context = buildContext(provider);
 
-    await runVerificationPass(provider, 'initial summary', context);
+    const resolved = context.resolveProvider();
+    await runVerificationPass(
+      provider,
+      'initial summary',
+      context,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      resolved.runtime,
+      undefined,
+      undefined,
+      resolved.invocation,
+    );
 
     expect(captured.length).toBe(1);
     const sysInstr = captured[0].systemInstruction;
@@ -258,7 +292,12 @@ describe('Compression system instruction (issue #3136, Step 3)', () => {
       compressionVerification: true,
     });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     // First call = initial compression, second = verification pass
@@ -278,10 +317,12 @@ describe('Compression system instruction (issue #3136, Step 3)', () => {
  */
 describe('Compression request-scoped provider and interactionMode (issue #3176, D5+D8)', () => {
   function makeInteractiveConfig(interactive: boolean): Config {
-    return {
+    // Keep the real Config instance: spreading it would drop prototype
+    // methods (getTargetDir) that the compression strategies call.
+    return createRuntimeConfigStub(new SettingsService(), {
       isInteractive: () => interactive,
       getMcpClientManager: () => undefined,
-    } as unknown as Config;
+    });
   }
 
   // T8
@@ -294,7 +335,12 @@ describe('Compression request-scoped provider and interactionMode (issue #3176, 
       subagentName: 'typescript-expert',
     });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     expect(captured.length).toBeGreaterThanOrEqual(1);
@@ -311,7 +357,12 @@ describe('Compression request-scoped provider and interactionMode (issue #3176, 
       config: makeInteractiveConfig(true),
     });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     expect(captured.length).toBeGreaterThanOrEqual(1);
@@ -329,7 +380,12 @@ describe('Compression request-scoped provider and interactionMode (issue #3176, 
       config: makeInteractiveConfig(false),
     });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     expect(captured.length).toBeGreaterThanOrEqual(1);
@@ -347,7 +403,12 @@ describe('Compression request-scoped provider and interactionMode (issue #3176, 
     const history = generateHistory(20);
     const context = buildContext(provider, { history });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     expect(captured.length).toBeGreaterThanOrEqual(1);
@@ -362,7 +423,12 @@ describe('Compression request-scoped provider and interactionMode (issue #3176, 
     (provider as { name: string }).name = 'load-balancer';
     const context = buildContext(provider, { history: generateHistory(20) });
 
-    const strategy = new OneShotStrategy();
+    const strategy = new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     await strategy.compress(context);
 
     expect(captured.length).toBeGreaterThanOrEqual(1);
@@ -396,10 +462,7 @@ function createLoadBalancerCandidate(
   return {
     profileName: `${providerName}-profile`,
     provider,
-    runtime: {
-      settingsService:
-        {} as CompressionLoadBalancerCandidate['runtime']['settingsService'],
-    },
+    runtime: {},
     config: undefined,
     resolved: { model },
     invocation: {} as CompressionLoadBalancerCandidate['invocation'],
@@ -418,6 +481,10 @@ describe('Load-balanced compression prompt assembly (issue #3176, D5+D8)', () =>
       ],
       1,
       'subagent',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
     );
 
     for await (const _chunk of provider.generateChatCompletion({
@@ -449,6 +516,10 @@ describe('Load-balanced compression prompt assembly (issue #3176, D5+D8)', () =>
       ],
       0,
       'interactive',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
     );
 
     for await (const _chunk of provider.generateChatCompletion({
@@ -475,13 +546,22 @@ describe('Load-balanced compression prompt assembly (issue #3176, D5+D8)', () =>
       [createLoadBalancerCandidate('provider-a', 'model-a', calls)],
       0,
       'subagent',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
     );
     const context = buildContext(provider, {
       history: generateHistory(20),
       subagentName: 'worker',
     });
 
-    await new OneShotStrategy().compress(context);
+    await new OneShotStrategy(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ).compress(context);
 
     expect(getCoreSystemPromptAsync).toHaveBeenCalledTimes(1);
     expect(calls[0].systemInstruction).toContain(

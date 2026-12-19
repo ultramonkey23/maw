@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * Behavioral JSONL test for LoggingProviderWrapper verifying the
  * providers → storage dependency works correctly after extraction.
@@ -24,15 +27,17 @@ import type {
   GenerateChatOptions,
   ProviderToolset,
 } from './IProvider.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { SettingsService } from '@vybestack/llxprt-code-settings';
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import { SettingsService as SettingsServiceImpl } from '@vybestack/llxprt-code-settings';
 import { getConversationFileWriter } from '@vybestack/llxprt-code-storage/storage/ConversationFileWriter.js';
 // P06: intentional core deep import — verifies shim re-exports storage symbols correctly
 import { getConversationFileWriter as getFromCore } from '@vybestack/llxprt-code-core/storage/ConversationFileWriter.js';
-import { resetConversationFileWriterForTesting } from '@vybestack/llxprt-code-storage/testing';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 class FakeProvider implements IProvider {
   name = 'fake-test-provider';
@@ -63,36 +68,56 @@ class FakeProvider implements IProvider {
 }
 
 function buildConfigStub(tmpDir: string): Config {
-  return {
-    getConversationLoggingEnabled: () => true,
-    getConversationLogPath: () => tmpDir,
-    getRedactionConfig: () => ({
+  return new Config({
+    sessionId: 'wrapper-physical',
+    targetDir: process.cwd(),
+    model: 'test',
+    debugMode: false,
+    telemetry: {
+      enabled: false,
+      logConversations: true,
+      conversationLogPath: tmpDir,
+    },
+    redaction: {
       redactApiKeys: false,
       redactCredentials: false,
       redactFilePaths: false,
       redactUrls: false,
       redactEmails: false,
       redactPersonalInfo: false,
-    }),
-    getProviderManager: () => ({ accumulateSessionTokens: () => {} }),
-  } as unknown as Config;
+    },
+  });
 }
 
+const settingsRoots: SessionSettingsOwner[] = [];
 describe('LoggingProviderWrapper — behavioral JSONL output', () => {
-  afterEach(() => {
-    resetConversationFileWriterForTesting();
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      settingsRoots.splice(0).map((owner) => owner.dispose()),
+    );
+    const failures = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length > 0)
+      throw new AggregateError(failures, 'Wrapper test cleanup failed');
   });
 
   it('writes request and response JSONL entries to disk', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lpw-jsonl-test-'));
     const configStub = buildConfigStub(tmpDir);
     const settings = new SettingsServiceImpl();
+    const settingsOwner = new SessionSettingsOwner(settings);
+    settingsOwner.bindTelemetry(configStub);
+    settingsRoots.push(settingsOwner);
     const fake = new FakeProvider();
-    const wrapper = new LoggingProviderWrapper(fake);
+    const wrapper = new LoggingProviderWrapper(
+      fake,
+      configStub,
+      undefined,
+      () => captureProviderRequestDiagnostics(configStub, settingsOwner),
+    );
 
     const runtime: ProviderRuntimeContext = {
-      settingsService: settings as unknown as SettingsService,
-      config: configStub,
       runtimeId: 'test-runtime',
       metadata: { source: 'LoggingProviderWrapper.test' },
     };
@@ -106,9 +131,16 @@ describe('LoggingProviderWrapper — behavioral JSONL output', () => {
 
     const options: GenerateChatOptions = {
       contents: inputContent,
-      settings: settings as unknown as SettingsService,
-      runtime,
-      config: configStub,
+      invocation: captureProviderInvocation(
+        {
+          fetch: requestFetch,
+          runtimeId: runtime.runtimeId,
+          metadata: runtime.metadata,
+          globalSettings: settings.getAllGlobalSettings(),
+          providerSettings: settings.getProviderSettings(fake.name),
+        },
+        fake.name,
+      ),
     };
 
     // Consume the async iterator to completion
@@ -159,12 +191,8 @@ describe('LoggingProviderWrapper — behavioral JSONL output', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it('core shim and storage return the same singleton instance', () => {
-    const storageWriter = getConversationFileWriter();
-    const coreWriter = getFromCore();
-
-    // Strict identity: both paths resolve to the same object
-    expect(coreWriter).toBe(storageWriter);
+  it('core shim re-exports the storage writer factory', () => {
+    expect(getFromCore).toBe(getConversationFileWriter);
   });
 
   it('logs error to observable array when write fails', async () => {
@@ -199,6 +227,9 @@ describe('LoggingProviderWrapper — behavioral JSONL output', () => {
     );
     const configStub = buildConfigStub(tmpDir);
     const settings = new SettingsServiceImpl();
+    const settingsOwner = new SessionSettingsOwner(settings);
+    settingsOwner.bindTelemetry(configStub);
+    settingsRoots.push(settingsOwner);
     const throwingRedactor = {
       redactMessage: () => {
         throw new Error('redaction failed');
@@ -208,13 +239,13 @@ describe('LoggingProviderWrapper — behavioral JSONL output', () => {
     };
     const wrapper = new LoggingProviderWrapper(
       new FakeProvider(),
+      configStub,
       throwingRedactor,
+      () => captureProviderRequestDiagnostics(configStub, settingsOwner),
     );
     const warnSpy = vi.spyOn(DebugLogger.prototype, 'warn');
 
     const runtime: ProviderRuntimeContext = {
-      settingsService: settings as unknown as SettingsService,
-      config: configStub,
       runtimeId: 'request-log-failure-runtime',
       metadata: { source: 'LoggingProviderWrapper.test' },
     };
@@ -223,9 +254,16 @@ describe('LoggingProviderWrapper — behavioral JSONL output', () => {
       const chunks: IContent[] = [];
       for await (const chunk of wrapper.generateChatCompletion({
         contents: [{ speaker: 'user', blocks: [{ type: 'text', text: 'hi' }] }],
-        settings: settings as unknown as SettingsService,
-        runtime,
-        config: configStub,
+        invocation: captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: runtime.runtimeId,
+            metadata: runtime.metadata,
+            globalSettings: settings.getAllGlobalSettings(),
+            providerSettings: settings.getProviderSettings('fake'),
+          },
+          'fake',
+        ),
       })) {
         chunks.push(chunk);
       }

@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
+
 import { vi, describe, it, expect, beforeEach, type Mock } from 'bun:test';
 
 // Mock ink before any imports
@@ -23,13 +26,6 @@ void vi.mock('@vybestack/llxprt-code-core', () => ({
   unescapePath: (path: string) => path,
 }));
 
-// Mock clipboardy
-void vi.mock('clipboardy', () => ({
-  default: {
-    read: vi.fn(),
-  },
-}));
-
 // Mock the required hooks
 void vi.mock('../hooks/useShellHistory.js', () => ({
   useShellHistory: () => ({
@@ -44,6 +40,15 @@ void vi.mock('../hooks/useShellHistory.js', () => ({
 
 void vi.mock('../hooks/useCompletion.js', () => ({
   useCompletion: () => ({
+    setSuggestions: vi.fn(),
+    setVisibleStartIndex: vi.fn(),
+    setIsLoadingSuggestions: vi.fn(),
+    setIsPerfectMatch: vi.fn(),
+    setShowSuggestions: vi.fn(),
+    setActiveSuggestionIndex: vi.fn(),
+    isPerfectMatch: false,
+    navigateUp: vi.fn(),
+    navigateDown: vi.fn(),
     completionItems: [],
     selectedIndex: 0,
     moveSelection: vi.fn(),
@@ -66,11 +71,6 @@ void vi.mock('../hooks/useInputHistory.js', () => ({
     navigateHistory: vi.fn(),
     getCurrentEntry: vi.fn(),
   }),
-}));
-
-void vi.mock('../utils/clipboardUtils.js', () => ({
-  pasteClipboardImage: vi.fn(),
-  clipboardHasImage: vi.fn(),
 }));
 
 // Mocks for '../hooks/usePromptEnhancement.js' and
@@ -101,31 +101,28 @@ void vi.mock('../hooks/useMouse.js', () => ({
 }));
 
 // Now import components after all mocks are set up
-import { render } from 'ink-testing-library';
+import { renderWithProviders as render } from '../../__tests__/render.js';
 import { act } from 'react-dom/test-utils';
 import { InputPrompt } from './InputPrompt.js';
 import { AppDispatchProvider } from '../contexts/AppDispatchContext.js';
 import type { TextBuffer } from './shared/text-buffer.js';
-import type { CommandContext } from '../commands/types.js';
+import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import type { Config } from '@vybestack/llxprt-code-core';
-import clipboardy from 'clipboardy';
-import * as clipboardUtils from '../utils/clipboardUtils.js';
-import { useMouse, type MouseEvent } from '../hooks/useMouse.js';
 import { assertDefined } from '../../__tests__/assertions.js';
 import { testRegex } from '../../__tests__/regex.js';
+import { pasteConfig, pasteCompletion } from './InputPrompt.paste.fixture.js';
+
+function PasteInputPrompt(
+  props: Omit<
+    import('./inputPromptTypes.js').InputPromptProps,
+    'enableFuzzyFiltering' | 'generatePromptContent'
+  >,
+) {
+  return <InputPrompt {...pasteCompletion} {...props} />;
+}
 
 // Mock Config
-const mockConfig = {
-  apiKey: 'test-key',
-  model: 'test-model',
-  getProjectRoot: () => '/tmp/test',
-  getTargetDir: () => '/tmp/test',
-  getWorkspaceContext: () => ({
-    getDirectories: () => ['/tmp/test'],
-  }),
-  getEnablePromptCompletion: () => false,
-  getUtilityModel: () => undefined,
-} as unknown as Config;
+const mockConfig = pasteConfig as unknown as Config;
 
 describe('InputPrompt paste functionality', () => {
   let mockBuffer: TextBuffer;
@@ -210,14 +207,14 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -233,12 +230,8 @@ describe('InputPrompt paste functionality', () => {
 
     // Clear any initial calls that might have happened during mount
     mockOnSubmit.mockClear();
-    (
-      mockBuffer.setText as unknown as Mock<(...args: never[]) => unknown>
-    ).mockClear();
-    (
-      mockBuffer.insert as unknown as Mock<(...args: never[]) => unknown>
-    ).mockClear();
+    (mockBuffer.setText as Mock<typeof mockBuffer.setText>).mockClear();
+    (mockBuffer.insert as Mock<typeof mockBuffer.insert>).mockClear();
 
     await sendKey({
       name: 'paste',
@@ -266,14 +259,14 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -307,14 +300,14 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -355,14 +348,14 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -378,15 +371,9 @@ describe('InputPrompt paste functionality', () => {
 
     // Clear any initial calls that might have happened during mount
     mockOnSubmit.mockClear();
-    (
-      mockBuffer.setText as unknown as Mock<(...args: never[]) => unknown>
-    ).mockClear();
-    (
-      mockBuffer.insert as unknown as Mock<(...args: never[]) => unknown>
-    ).mockClear();
-    (
-      mockBuffer.handleInput as unknown as Mock<(...args: never[]) => unknown>
-    ).mockClear();
+    (mockBuffer.setText as Mock<typeof mockBuffer.setText>).mockClear();
+    (mockBuffer.insert as Mock<typeof mockBuffer.insert>).mockClear();
+    (mockBuffer.handleInput as Mock<typeof mockBuffer.handleInput>).mockClear();
 
     await sendKey({
       name: 'paste',
@@ -419,14 +406,14 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -472,90 +459,6 @@ describe('InputPrompt paste functionality', () => {
     expect(mockOnSubmit).toHaveBeenCalledWith(firstPaste + secondPaste);
   });
 
-  it('should paste clipboard text on right-click release (mouse event)', async () => {
-    const mockDispatch = vi.fn();
-
-    // Mock clipboardUtils to return false for image check
-    (
-      clipboardUtils.clipboardHasImage as Mock<
-        typeof clipboardUtils.clipboardHasImage
-      >
-    ).mockResolvedValue(false);
-    // Mock clipboardy to return test text
-    (clipboardy.read as Mock<typeof clipboardy.read>).mockResolvedValue(
-      'pasted text from mouse',
-    );
-
-    // Set up useMouse to capture the handler and allow us to trigger it
-    let mouseHandler: ((event: MouseEvent) => void) | null = null;
-    (useMouse as Mock<typeof useMouse>).mockImplementation((handler) => {
-      mouseHandler = handler;
-    });
-
-    mockBuffer.text = 'hello';
-    mockBuffer.lines = ['hello'];
-
-    render(
-      <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
-          buffer={mockBuffer}
-          onSubmit={mockOnSubmit}
-          userMessages={[]}
-          onClearScreen={mockOnClearScreen}
-          config={mockConfig}
-          slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
-          placeholder="Type a message..."
-          focus={true}
-          inputWidth={80}
-          suggestionsWidth={0}
-          shellModeActive={false}
-          setShellModeActive={mockSetShellModeActive}
-        />
-      </AppDispatchProvider>,
-    );
-
-    // Wait for component to mount and useMouse to be called
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    // Clear any initial calls
-    (
-      mockBuffer.replaceRangeByOffset as unknown as Mock<
-        (...args: never[]) => unknown
-      >
-    ).mockClear();
-
-    // Verify useMouse was set up
-    expect(mouseHandler).not.toBeNull();
-
-    // Simulate right mouse release event
-    await act(async () => {
-      mouseHandler!({
-        name: 'right-release',
-        col: 5,
-        row: 2,
-        shift: false,
-        meta: false,
-        ctrl: false,
-        button: 'right',
-      });
-    });
-
-    // Wait for async clipboard operations
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    // Verify clipboard functions were called
-    expect(clipboardUtils.clipboardHasImage).toHaveBeenCalled();
-    expect(clipboardy.read).toHaveBeenCalled();
-
-    // Verify paste was inserted into buffer
-    expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalledWith(
-      expect.any(Number),
-      expect.any(Number),
-      'pasted text from mouse',
-    );
-  });
-
   it('should expand a single large paste before steering', async () => {
     const mockDispatch = vi.fn();
     const mockOnSteer = vi.fn(() => true);
@@ -564,15 +467,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -618,15 +521,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -673,15 +576,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -729,15 +632,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -787,15 +690,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -822,13 +725,13 @@ describe('InputPrompt paste functionality', () => {
     // after the paste the cursor sits at the end of the placeholder, so
     // newline appends \n and advances the cursor one row — matching what a
     // real buffer would show after Ctrl+Enter falls through from declined steer.
-    (
-      mockBuffer.newline as unknown as Mock<(...args: never[]) => unknown>
-    ).mockImplementation(() => {
-      mockBuffer.text += '\n';
-      mockBuffer.lines = mockBuffer.text.split('\n');
-      mockBuffer.cursor = [mockBuffer.cursor[0] + 1, 0];
-    });
+    (mockBuffer.newline as Mock<typeof mockBuffer.newline>).mockImplementation(
+      () => {
+        mockBuffer.text += '\n';
+        mockBuffer.lines = mockBuffer.text.split('\n');
+        mockBuffer.cursor = [mockBuffer.cursor[0] + 1, 0];
+      },
+    );
 
     await sendKey({
       name: 'return',
@@ -865,15 +768,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -910,15 +813,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}
@@ -935,7 +838,7 @@ describe('InputPrompt paste functionality', () => {
     // sequence into observable buffer state (sub-threshold pastes bypass
     // the placeholder mechanism and delegate to buffer.handleInput).
     (
-      mockBuffer.handleInput as unknown as Mock<(...args: never[]) => unknown>
+      mockBuffer.handleInput as Mock<typeof mockBuffer.handleInput>
     ).mockImplementation((key: { sequence: string }) => {
       mockBuffer.text += key.sequence;
       mockBuffer.lines = mockBuffer.text.split('\n');
@@ -969,15 +872,15 @@ describe('InputPrompt paste functionality', () => {
 
     render(
       <AppDispatchProvider value={mockDispatch}>
-        <InputPrompt
+        <PasteInputPrompt
           buffer={mockBuffer}
           onSubmit={mockOnSubmit}
           onSteer={mockOnSteer}
           userMessages={[]}
           onClearScreen={mockOnClearScreen}
-          config={mockConfig}
+          config={composeFixtureRuntime(mockConfig)}
           slashCommands={[]}
-          commandContext={{} as unknown as CommandContext}
+          commandContext={createMockCommandContext()}
           placeholder="Type a message..."
           focus={true}
           inputWidth={80}

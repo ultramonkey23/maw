@@ -1,111 +1,134 @@
+import {
+  type DumpAttemptContext,
+  type ProviderFileLifecycle,
+} from '@vybestack/llxprt-code-providers';
+import type { ProviderRetryOperations } from '@vybestack/llxprt-code-core/runtime/contracts/ProviderRetryOperations.js';
 /**
  * @license
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { AgentClientGenerateConfig } from '@vybestack/llxprt-code-core/core/clientContract.js';
-import type { ChatSessionConfig, SendMessageParams } from './chatSession.js';
 import type {
-  ModelStreamChunk,
   ModelOutput,
+  ModelStreamChunk,
 } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import {
-  toModelStreamChunk,
-  toolDeclarationsFromLegacyToolset,
-} from '@vybestack/llxprt-code-core/llm-types/index.js';
-import { StreamOutputAccumulator } from './streamOutputAccumulator.js';
+import { toModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
+import { bindProviderMediaAndFiles } from '@vybestack/llxprt-code-core/runtime/bindProviderMediaAndFiles.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { MediaAdmissionRelease } from '@vybestack/llxprt-code-core/storage/media-admission-service.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
 import {
   isRetryableError,
   retryWithBackoff,
 } from '@vybestack/llxprt-code-core/utils/retry.js';
-import { prependAsyncGenerator } from '@vybestack/llxprt-code-core/utils/asyncIterator.js';
+import type { ChatSessionConfig, SendMessageParams } from './chatSession.js';
+import { StreamOutputAccumulator } from './streamOutputAccumulator.js';
 // @plan:PLAN-20260608-ISSUE1586.P15 — auth types from auth package
-import { flushRuntimeAuthScope } from '@vybestack/llxprt-code-auth';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type {
-  RuntimeGenerateChatOptions as GenerateChatOptions,
-  RuntimeProviderToolset as ProviderToolset,
-} from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
-import { recordSendSeamTelemetry } from './tokenUsageEstimateLogger.js';
-import {
-  prepareAtSendSeam,
-  preparePromptEnvelopeAfterEnforcement,
-} from './promptEnvelopeSendSeam.js';
-import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import type { ConversationManager } from './ConversationManager.js';
-import type { CompressionHandler } from '../compression/CompressionHandler.js';
-import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import { logApiError } from './turnLogging.js';
 import { EmptyStreamError } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
-import { isTerminalRetryError } from './turnAbortHelpers.js';
+import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
+import type { StreamProcessorRuntime } from './chatSessionPorts.js';
+import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { CompressionHandler } from '../compression/CompressionHandler.js';
+import { fireBeforeModelHook } from './beforeModelHookFire.js';
+import type { ConversationManager } from './ConversationManager.js';
 import {
-  AgentExecutionStoppedError,
-  AgentExecutionBlockedError,
-} from './chatSession.js';
-import { filterHookRestrictedBlocks } from './hookToolRestrictions.js';
-import {
-  attachStreamTiming,
-  logStreamTelemetry,
-  RawTokenDeltaBridge,
-  StreamTimingTracker,
-} from './streamTelemetryLogger.js';
-import {
-  LOGICAL_REQUEST_ID_KEY,
-  RAW_TOKEN_DELTA_SINK_KEY,
-} from '@vybestack/llxprt-code-providers';
+  admitRefusalAuditChunk,
+  recordToolResponses,
+  releasePromptTurnIdentity,
+} from './streamRefusalAuditBoundary.js';
+import { processAfterModelHook } from './streamAfterModelHook.js';
+import { RefusalDumpPairing } from './refusalDumpPairing.js';
+import { prepareAtSendSeam, releaseUnsent } from './promptEnvelopeSendSeam.js';
+import { prepareStreamEnvelope } from './streamEnvelopePreparation.js';
 import {
   applyToolSelectionHook,
   buildRequestContentsResult,
-  contentForTelemetryPreservingUsage,
-  selectRequestTools,
-  prepareRequestPayload,
   buildRuntimeContext,
-  resolveUserMemory,
+  contentForTelemetryPreservingUsage,
+  preserveProviderDiagnosticsAfterHook,
   logOutgoingRequest,
-  extractSystemInstructionText,
+  prepareRequestPayload,
+  selectRequestTools,
+  type PreparedRequest,
   type ToolSelectionHookResult,
 } from './streamRequestHelpers.js';
-import { fireBeforeModelHook } from './beforeModelHookFire.js';
-import { trackPromptTokens } from './streamResponseHelpers.js';
 import {
-  afterModelModifiedToChunk,
-  afterModelBlockingToModelOutput,
-} from './hookWireAdapter.js';
-import type { AfterModelHookOutput } from '@vybestack/llxprt-code-core/hooks/types.js';
-import { iContentFromBlocks } from '@vybestack/llxprt-code-core/llm-types/index.js';
+  consumeFirstChunkAndReturn,
+  createDumpIdChunk,
+  stripProviderAttemptDiagnostics,
+  trackPromptTokens,
+} from './streamResponseHelpers.js';
+import type {
+  ProviderReadyRequest,
+  SendRequestState,
+} from './sendRequestState.js';
+import {
+  accumulateStreamFinishInfo,
+  attachStreamTiming,
+  beginTokenUsageAttempt,
+  logStreamTelemetry,
+  startAttemptTiming,
+  type RawTokenDeltaBridge,
+  type StreamFinishInfo,
+} from './streamTelemetryLogger.js';
+import { captureSendBoundaryAudit } from './sendBoundaryAudit.js';
+import { isTerminalRetryError } from './turnAbortHelpers.js';
+import { logApiError, turnTelemetryPorts } from './turnLogging.js';
 
-import { withCompressionCallbackCleanup } from './streamCleanup.js';
-import { stampTurnIdentityOnInput } from './turnIdentity.js';
+import { assertAdmittedRoute } from './admittedRouteSecurity.js';
+import type { PreparedUserTurn } from './mediaAdmissionSeam.js';
 import type { SemanticMediaPurgeAttempt } from './semanticMediaPurgeSession.js';
+import { createCancellableStream } from './cancellableStream.js';
+import { replayOptions, snapshotSentOptions } from './requestReplay.js';
+import { buildStreamChatOptions } from './streamChatOptions.js';
+import { withCompressionCallbackCleanup } from './streamCleanup.js';
 import {
-  admitStreamChunkForHistory,
-  turnMediaAdmissionContext,
-  type PreparedUserTurn,
-} from './mediaAdmissionSeam.js';
-import { finalizeStreamResponse } from './streamResponseFinalizer.js';
+  failStreamProcessing,
+  finalizeStreamResponse,
+} from './streamResponseFinalizer.js';
+import {
+  mediaAdmissionPort,
+  reasoningInclusionPolicy,
+} from './runtimePorts.js';
+import { stampTurnIdentityOnInput } from './turnIdentity.js';
+import { resolveStreamUserInput } from './streamUserInput.js';
+import { throwIfRefused } from '../refusal/refusalDetection.js';
+import { RefusalStreamAudit } from '../refusal/refusalStreamAudit.js';
+import type { RefusalContextFingerprint } from '../refusal/refusalAudit.js';
 
-function isPreparedUserTurn(
-  value: IContent | IContent[] | PreparedUserTurn,
-): value is PreparedUserTurn {
-  return !Array.isArray(value) && 'userContents' in value;
-}
 export class StreamProcessor {
   private logger = new DebugLogger('llxprt:gemini:stream-processor');
+
+  private turnTelemetryPorts() {
+    return turnTelemetryPorts(this.ports.state, this.ports.telemetry);
+  }
   private eagerlyRecordedToolResponseCallIds = new Set<string>();
   private currentPromptEnvelopeEstimate: PromptEnvelopeEstimate | null = null;
+  private readonly refusalStreamAudit: RefusalStreamAudit;
+  private readonly releaseCompressionAuditListener: () => void;
+  private currentContextFingerprint: RefusalContextFingerprint | undefined;
 
   /** Canonical turn identity retained across retries for each logical prompt. */
   private readonly turnIdByPromptId = new Map<string, string>();
+  private readonly refusalDumpPairing = new RefusalDumpPairing(
+    () => this.currentAttemptIndex,
+  );
   private currentAttemptIndex = 0;
+  /** Whether the attempt in flight resends an earlier attempt of its send. */
+  private currentIsResend = false;
 
   /**
    * Raw token-delta bridge for the attempt in flight (#3493). Null when no
-   * attempt is in flight; minted fresh per attempt at the retry boundary in
+   * attempt is in flight or the attempt's token-usage level is `off`
+   * (#4068); minted fresh per attempt at the retry boundary in
    * _executeStreamApiCall — where retryWithBackoff re-invokes the apiCall
    * closure — so an abandoned attempt's stream cannot feed the next
    * attempt's tracker. The sink rides request metadata, which the
@@ -118,31 +141,65 @@ export class StreamProcessor {
     return this.currentPromptEnvelopeEstimate;
   }
 
+  rebindHistory(
+    ports: StreamProcessorRuntime,
+    providerFileBindings: ProviderFileBindingStore,
+  ): void {
+    this.ports = ports;
+    this.historyService = ports.history;
+    this.providerFileBindings = providerFileBindings;
+    this.refusalStreamAudit.rebind();
+  }
+
   constructor(
-    private readonly runtimeContext: AgentRuntimeContext,
+    private ports: StreamProcessorRuntime,
+    private readonly config: Config | undefined,
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
+    private readonly tryBucketFailover: ProviderRetryOperations['tryBucketFailover'],
+    private readonly readCurrentBucket: ProviderRetryOperations['readCurrentBucket'],
     private readonly conversationManager: ConversationManager,
     private readonly compressionHandler: CompressionHandler,
     private readonly providerResolver: (contextLabel: string) => IProvider,
     private readonly providerRuntimeBuilder: (
       source: string,
       extras?: Record<string, unknown>,
-    ) => ProviderRuntimeContext,
-    private readonly historyService: HistoryService,
+    ) => ProviderRequestCollaborators,
+    private historyService: HistoryService,
     private readonly generationConfig: ChatSessionConfig,
-    private readonly flushAuthScope: typeof flushRuntimeAuthScope = flushRuntimeAuthScope,
-  ) {}
+  ) {
+    this.refusalStreamAudit = new RefusalStreamAudit();
+    this.releaseCompressionAuditListener =
+      this.compressionHandler.setCompressionAuditListener((provenance) =>
+        this.refusalStreamAudit.recordCompression(provenance),
+      );
+  }
 
   /** Tracks tool responses already recorded during eager client streaming. */
+  private _finalizeStreamProcessing(
+    accumulated: ModelOutput,
+    options: Omit<Parameters<typeof finalizeStreamResponse>[0], 'accumulated'>,
+  ): Promise<void> {
+    return finalizeStreamResponse({ ...options, accumulated });
+  }
+
   markToolResponsesRecorded(callIds: readonly string[]): void {
-    for (const callId of callIds) {
-      if (typeof callId === 'string' && callId.length > 0) {
-        this.eagerlyRecordedToolResponseCallIds.add(callId);
-      }
-    }
+    recordToolResponses(this.eagerlyRecordedToolResponseCallIds, callIds);
   }
 
   releasePromptTurnIdentity(promptId: string): void {
-    this.turnIdByPromptId.delete(promptId);
+    releasePromptTurnIdentity(this.turnIdByPromptId, promptId);
+  }
+
+  resetRefusalContextBaseline(): void {
+    this.refusalStreamAudit.resetBaseline();
+  }
+
+  dispose(): void {
+    this.releaseCompressionAuditListener();
+    this.refusalStreamAudit.dispose();
   }
 
   /** Resolves the provider, sends the request with retry, and returns a response stream. */
@@ -152,33 +209,25 @@ export class StreamProcessor {
     userInput: IContent | IContent[] | PreparedUserTurn,
     attemptIndex?: number,
     semanticMediaPurge?: SemanticMediaPurgeAttempt,
+    sendState?: SendRequestState,
   ): Promise<AsyncGenerator<ModelStreamChunk>> {
     this.currentPromptEnvelopeEstimate = null;
     this.currentAttemptIndex = attemptIndex ?? 0;
-    const provider = this.providerResolver('stream');
+    this.currentIsResend = sendState?.begin() ?? this.currentAttemptIndex > 0;
+    const provider =
+      params.modelParameters?.route?.provider ??
+      this.providerResolver('stream');
 
-    const providerBaseUrl = this.runtimeContext.state.baseUrl;
-    let prepared: PreparedUserTurn | undefined;
-    let providerUserContent: IContent | IContent[];
-    let historyUserContent: IContent | IContent[];
-    if (isPreparedUserTurn(userInput)) {
-      prepared = userInput;
-      providerUserContent = userInput.userIContents;
-      historyUserContent = userInput.userContents;
-    } else {
-      prepared = undefined;
-      providerUserContent = userInput;
-      historyUserContent = userInput;
-    }
-    const existingTurnId = (
-      Array.isArray(providerUserContent)
-        ? providerUserContent
-        : [providerUserContent]
-    ).find((content) => content.metadata?.turnId !== undefined)?.metadata
-      ?.turnId;
+    const providerBaseUrl =
+      params.modelParameters?.route?.baseURL ?? this.ports.state.baseUrl;
+    const {
+      prepared,
+      providerUserContent,
+      historyUserContent,
+      establishedTurnId,
+    } = resolveStreamUserInput(userInput);
     const turnId =
-      prepared?.turnId ??
-      existingTurnId ??
+      establishedTurnId ??
       this.turnIdByPromptId.get(promptId) ??
       this.historyService.generateTurnKey();
     this.turnIdByPromptId.set(promptId, turnId);
@@ -192,7 +241,7 @@ export class StreamProcessor {
       {
         providerName: provider.name,
         providerDefaultModel: provider.getDefaultModel?.(),
-        configModel: this.runtimeContext.state.model,
+        configModel: this.ports.state.model,
         baseUrl: providerBaseUrl,
       },
     );
@@ -204,83 +253,34 @@ export class StreamProcessor {
       );
     }
 
+    this.currentContextFingerprint = undefined;
     const streamResponse = await this._executeStreamApiCall(
       params,
       promptId,
       stampedUserContent,
       provider,
       semanticMediaPurge,
+      sendState,
     );
 
-    return this._createCancellableStream(
-      streamResponse,
-      historyUserContent,
-      prepared,
-      semanticMediaPurge,
-      turnId,
-    );
-  }
-
-  private _createCancellableStream(
-    streamResponse: AsyncGenerator<ModelStreamChunk>,
-    userContent: IContent | IContent[],
-    prepared: PreparedUserTurn | undefined,
-    semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
-    turnId: string,
-  ): AsyncGenerator<ModelStreamChunk> {
-    let processedStream: AsyncGenerator<ModelStreamChunk> | undefined;
-    const ensureProcessedStream = (): AsyncGenerator<ModelStreamChunk> => {
-      processedStream ??= this.processStreamResponse(
+    const origin = params.recordingExecution?.historyOrigin;
+    const sentAttemptIndex = this.currentAttemptIndex;
+    const contextFingerprint = this.currentContextFingerprint;
+    return createCancellableStream(streamResponse, () =>
+      this.processStreamResponse(
         streamResponse,
-        userContent,
+        historyUserContent,
         semanticMediaPurge,
         turnId,
         prepared,
-      );
-      return processedStream;
-    };
-
-    const cancellableStream = {
-      async next(value?: unknown): Promise<IteratorResult<ModelStreamChunk>> {
-        return ensureProcessedStream().next(value);
-      },
-      async return(value?: unknown): Promise<IteratorResult<ModelStreamChunk>> {
-        if (processedStream) {
-          return typeof processedStream.return === 'function'
-            ? processedStream.return(value)
-            : { done: true, value: undefined };
-        }
-
-        if (typeof streamResponse.return === 'function') {
-          await streamResponse.return(value);
-        }
-
-        return { done: true, value: undefined };
-      },
-      async throw(error?: unknown): Promise<IteratorResult<ModelStreamChunk>> {
-        if (processedStream) {
-          if (typeof processedStream.throw === 'function') {
-            return processedStream.throw(error);
-          }
-          throw error;
-        }
-
-        if (typeof streamResponse.throw === 'function') {
-          return streamResponse.throw(error);
-        }
-
-        if (typeof streamResponse.return === 'function') {
-          await streamResponse.return(undefined);
-        }
-
-        throw error;
-      },
-      [Symbol.asyncIterator](): AsyncGenerator<ModelStreamChunk> {
-        return this as AsyncGenerator<ModelStreamChunk>;
-      },
-    };
-
-    return cancellableStream as AsyncGenerator<ModelStreamChunk>;
+        origin,
+        contextFingerprint,
+        promptId,
+        sentAttemptIndex,
+        params.config?.abortSignal,
+        sendState,
+      ),
+    );
   }
 
   /**
@@ -293,21 +293,36 @@ export class StreamProcessor {
     userContent: IContent | IContent[],
     provider: IProvider,
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
+    sendState: SendRequestState | undefined,
   ): Promise<AsyncGenerator<ModelStreamChunk>> {
     let requestAttempt = 0;
     // retryWithBackoff re-invokes this closure once per attempt, so the
     // bridge is minted here: each attempt's sink closure stays pointed at
     // its own tracker even after a later attempt attaches its own (#3493).
+    // This is also the attempt's request boundary for the live token-usage
+    // level (#4068); an unlogged attempt gets no bridge.
     const apiCall = () => {
-      if (requestAttempt > 0) semanticMediaPurge?.markRetryHandoff();
-      requestAttempt += 1;
-      this.currentRawTokenDeltaBridge = new RawTokenDeltaBridge();
+      if (requestAttempt++ > 0) semanticMediaPurge?.markRetryHandoff();
+      this.currentRawTokenDeltaBridge = beginTokenUsageAttempt(
+        this.compressionHandler.tokenUsageLogger,
+      );
+      const kept = sendState?.replayable();
+      if (kept !== undefined) {
+        return this._resendKeptRequest(
+          provider,
+          kept,
+          params,
+          promptId,
+          sendState,
+        );
+      }
       return this._buildAndSendStreamRequest(
         params,
         promptId,
         userContent,
         provider,
         semanticMediaPurge,
+        sendState,
       );
     };
 
@@ -321,283 +336,384 @@ export class StreamProcessor {
     });
   }
 
+  private _selectHookRequestTools(
+    params: SendMessageParams,
+  ): Promise<ToolSelectionHookResult> {
+    return this._applyToolSelectionHook(
+      selectRequestTools(params, this.generationConfig.tools),
+      params.hookOwner ?? params.recordingExecution?.hookOwner,
+    );
+  }
+
+  private _bindProviderMediaAndFiles(provider: IProvider): IProvider {
+    return bindProviderMediaAndFiles(
+      provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      this.config?.getTargetDir(),
+    );
+  }
+
   private async _buildAndSendStreamRequest(
     params: SendMessageParams,
     promptId: string,
     userContent: IContent | IContent[],
     provider: IProvider,
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
+    sendState: SendRequestState | undefined,
   ): Promise<AsyncGenerator<ModelStreamChunk>> {
-    const { contents: requestContents, pending: pendingUserIContents } =
-      this._buildRequestContents(userContent, semanticMediaPurge);
-
-    const configForHooks = this.runtimeContext.providerRuntime.config;
-    const toolSelection = await this._applyToolSelectionHook(
-      configForHooks,
-      this._selectRequestTools(params),
+    const dumpAttemptContext = this.refusalDumpPairing.createAttempt(promptId);
+    const requestDraft = this._buildContents(userContent, semanticMediaPurge);
+    const toolSelection = await this._selectHookRequestTools(params);
+    const { requestPayload, runtimeContext } = this._prepareRequestPayload(
+      requestDraft.contents,
+      toolSelection,
+      params,
     );
-    const { requestPayload, baseRuntimeContext, runtimeContext } =
-      this._prepareRequestPayload(requestContents, toolSelection.tools, params);
 
+    provider = this._bindProviderMediaAndFiles(provider);
+    // The projection this attempt holds until it hands it on to be sent.
+    let unsent: Awaited<ReturnType<typeof prepareAtSendSeam>> | undefined;
     try {
-      const originalContents = requestPayload.contents;
-      const { contents: finalContents, pendingContents } =
-        await fireBeforeModelHook({
-          configForHooks,
-          requestContents: originalContents,
-          pendingUserIContents,
-          tools: toolSelection.tools as ProviderToolset | undefined,
-          hookRestrictedAllowedTools: toolSelection.allowedFunctionNames,
-          model: this.runtimeContext.state.model,
-          log: (msg) => this.logger.debug(() => msg),
-        });
+      const { contents: finalContents, ...pendingRegion } =
+        await this._fireBeforeModel(
+          params,
+          requestPayload.contents,
+          requestDraft.pending,
+          toolSelection,
+        );
 
-      const streamPreparation = await preparePromptEnvelopeAfterEnforcement({
+      const streamPreparation = await prepareStreamEnvelope(
         provider,
-        contents: finalContents,
-        buildOptions: (contents) =>
-          this._buildStreamChatOptions(
+        finalContents,
+        pendingRegion,
+        (contents) =>
+          buildStreamChatOptions(
+            this.ports.prepareProviderInvocation,
+            provider.name,
             promptId,
             { contents, tools: toolSelection.tools },
-            runtimeContext,
-            baseRuntimeContext,
+            runtimeContext.metadata,
             params,
+            this.generationConfig,
+            this.currentRawTokenDeltaBridge,
+            dumpAttemptContext,
           ),
-        enforce: (contents, estimate) =>
-          this.compressionHandler.enforceProviderContents(
-            { contents, pendingContents },
-            promptId,
-            provider,
-            estimate,
-          ),
-        fallbackEstimate: (contents) =>
-          this.compressionHandler.estimatePendingTokens(contents),
-      });
-      requestPayload.contents = streamPreparation.contents;
-      logOutgoingRequest(
-        this.runtimeContext,
-        requestPayload,
-        this.runtimeContext.state.model,
+        this.compressionHandler,
         promptId,
+        params.recordingExecution,
+        params.modelParameters,
+        this.ports.promptEstimator,
       );
 
+      unsent = streamPreparation.prepared;
+      // What a resend replays is what was sent: an attempt abandoned while it
+      // was prepared leaves nothing behind for the attempt that replaced it.
+      params.config?.abortSignal?.throwIfAborted();
+      logOutgoingRequest(
+        this.turnTelemetryPorts(),
+        { ...requestPayload, contents: streamPreparation.contents },
+        this.ports.state.model,
+        promptId,
+      );
+      sendState?.keep({
+        contents: streamPreparation.contents,
+        toolSelection,
+        systemInstruction: this.generationConfig.systemInstruction,
+      });
+      unsent = undefined;
       const stream = await this._sendProviderRequest(
         provider,
-        requestPayload,
+        { ...requestPayload, contents: streamPreparation.contents },
         runtimeContext,
-        baseRuntimeContext,
         params,
         promptId,
         toolSelection.allowedFunctionNames,
         streamPreparation.prepared,
+        sendState,
+        dumpAttemptContext,
       );
-      return withCompressionCallbackCleanup(
-        stream,
-        provider,
-        this.compressionHandler,
-        params.config?.abortSignal,
-      );
+      return this._withCompressionCleanup(stream, provider, params);
     } catch (error) {
       this.compressionHandler.clearProviderCompressionCallback(provider);
+      await releaseUnsent(unsent, error);
       throw error;
     }
   }
+  private _withCompressionCleanup(
+    stream: AsyncGenerator<ModelStreamChunk>,
+    provider: IProvider,
+    params: SendMessageParams,
+  ): AsyncGenerator<ModelStreamChunk> {
+    return withCompressionCallbackCleanup(
+      stream,
+      provider,
+      this.compressionHandler,
+      params.config?.abortSignal,
+    );
+  }
+
+  private async _fireBeforeModel(
+    params: SendMessageParams,
+    requestContents: IContent[],
+    pendingUserIContents: IContent[],
+    toolSelection: ToolSelectionHookResult,
+  ): ReturnType<typeof fireBeforeModelHook> {
+    const fired = await fireBeforeModelHook({
+      owner: params.hookOwner ?? params.recordingExecution?.hookOwner,
+      requestContents,
+      pendingUserIContents,
+      tools: toolSelection.tools ?? [],
+      hookRestrictedAllowedTools: toolSelection.allowedFunctionNames,
+      model: this.ports.state.model,
+      log: (msg) => this.logger.debug(() => msg),
+    });
+    // An attempt abandoned while its hook ran must not go on to enforce the
+    // context limit for a request that will not be sent.
+    params.config?.abortSignal?.throwIfAborted();
+    return fired;
+  }
+
+  /**
+   * Sends a request that was already built, hooked and enforced, exactly as it
+   * was (issue #4036): the BeforeModel hook does not run again and the live
+   * history is not read.
+   */
+  private async _resendKeptRequest(
+    provider: IProvider,
+    kept: ProviderReadyRequest,
+    params: SendMessageParams,
+    promptId: string,
+    sendState: SendRequestState | undefined,
+  ): Promise<AsyncGenerator<ModelStreamChunk>> {
+    assertAdmittedRoute(params.modelParameters?.route);
+    const { requestPayload, runtimeContext } = this._prepareRequestPayload(
+      kept.contents,
+      kept.toolSelection,
+      params,
+    );
+    const bound = this._bindProviderMediaAndFiles(provider);
+    try {
+      logOutgoingRequest(
+        this.turnTelemetryPorts(),
+        requestPayload,
+        this.ports.state.model,
+        promptId,
+      );
+      const stream = await this._sendProviderRequest(
+        bound,
+        requestPayload,
+        runtimeContext,
+        params,
+        promptId,
+        kept.toolSelection.allowedFunctionNames,
+        undefined,
+        sendState,
+        this.refusalDumpPairing.createAttempt(promptId),
+        { ...this.generationConfig, systemInstruction: kept.systemInstruction },
+      );
+      return this._withCompressionCleanup(stream, bound, params);
+    } catch (error) {
+      this.compressionHandler.clearProviderCompressionCallback(bound);
+      throw error;
+    }
+  }
+
   private _prepareRequestPayload(
     requestContents: IContent[],
-    tools: AgentClientGenerateConfig['tools'],
+    toolSelection: ToolSelectionHookResult,
     params: SendMessageParams,
   ): {
-    requestPayload: { contents: IContent[]; tools: unknown };
-    baseRuntimeContext: ProviderRuntimeContext;
-    runtimeContext: ProviderRuntimeContext;
+    requestPayload: PreparedRequest['requestPayload'];
+    baseRuntimeContext: ProviderRequestCollaborators;
+    runtimeContext: ProviderRequestCollaborators;
   } {
     const { requestPayload, baseRuntimeContext } = prepareRequestPayload({
       requestContents,
-      tools,
+      tools: toolSelection.tools,
       logger: this.logger,
-      providerRuntimeBuilder: this.providerRuntimeBuilder,
-      providerName: this.providerResolver('stream').name,
-      modelName: this.runtimeContext.state.model,
-      baseUrl: this.runtimeContext.state.baseUrl,
+      providerRuntimeBuilder: (source, extras) =>
+        this.providerRuntimeBuilder(source, {
+          ...extras,
+          conversationLogEmptyTools: toolSelection.conversationLogEmptyTools,
+        }),
+      providerName:
+        params.modelParameters?.route?.provider.name ??
+        this.providerResolver('stream').name,
+      modelName: params.modelParameters?.route?.model ?? this.ports.state.model,
+      baseUrl:
+        params.modelParameters?.route?.baseURL ?? this.ports.state.baseUrl,
     });
 
-    const runtimeContext = this._buildRuntimeContext(
-      baseRuntimeContext,
-      params,
-    );
+    const runtimeContext = buildRuntimeContext(baseRuntimeContext, params);
 
     return { requestPayload, baseRuntimeContext, runtimeContext };
   }
 
+  /**
+   * The options this attempt sends: built from the live request for a first
+   * send, or the options of the kept request bound to this attempt's own
+   * signal and observers for an identical resend (issue #4093).
+   */
+  private _chatOptionsForSend(
+    provider: IProvider,
+    requestPayload: PreparedRequest['requestPayload'],
+    runtimeContext: ProviderRequestCollaborators,
+    params: SendMessageParams,
+    promptId: string,
+    generation: ChatSessionConfig,
+    sendState: SendRequestState | undefined,
+    dumpAttemptContext: DumpAttemptContext,
+  ): ReturnType<typeof buildStreamChatOptions> {
+    const keptOptions = sendState?.replayable()?.options;
+    if (keptOptions !== undefined) {
+      return replayOptions(keptOptions, {
+        signal: params.config?.abortSignal,
+        onProviderError: params.config?.onProviderError,
+        onStreamLiveness: params.config?.onStreamLiveness,
+        requestContext: params.config?.providerRequestContext,
+        rawTokenDeltaSink: this.currentRawTokenDeltaBridge?.notify,
+        dumpAttemptContext,
+      });
+    }
+    return buildStreamChatOptions(
+      this.ports.prepareProviderInvocation,
+      provider.name,
+      promptId,
+      requestPayload,
+      runtimeContext.metadata,
+      params,
+      generation,
+      this.currentRawTokenDeltaBridge,
+      dumpAttemptContext,
+    );
+  }
+
   // @plan:PLAN-20260617-COREAPI.P15
   // @requirement:REQ-001
-  private _buildRuntimeContext(
-    baseRuntimeContext: ProviderRuntimeContext,
-    params: SendMessageParams,
-  ): ProviderRuntimeContext {
-    // The runtime context's `config` MUST stay the live llxprt `Config`
-    // class instance so provider-side resolution (ProviderManager
-    // .resolveModelField -> config.getModel()) keeps working. buildRuntimeContext
-    // only layers the per-request abortSignal onto metadata, leaving the Config
-    // slot untouched (genai config and tools reach the provider via dedicated
-    // channels: requestPayload.tools, metadata.abortSignal, params.config reads).
-    return buildRuntimeContext(baseRuntimeContext, params);
-  }
-
-  private _buildStreamChatOptions(
-    promptId: string,
-    requestPayload: { contents: IContent[]; tools: unknown },
-    runtimeContext: ProviderRuntimeContext,
-    baseRuntimeContext: ProviderRuntimeContext,
-    params: SendMessageParams,
-  ): GenerateChatOptions {
-    const userMemory = resolveUserMemory(baseRuntimeContext.config);
-    return {
-      contents: requestPayload.contents,
-      tools: requestPayload.tools as ProviderToolset | undefined,
-      config: runtimeContext.config,
-      runtime: runtimeContext,
-      onProviderError: params.config?.onProviderError,
-      onStreamLiveness: params.config?.onStreamLiveness,
-      settings:
-        runtimeContext.settingsService as GenerateChatOptions['settings'],
-      metadata: {
-        ...runtimeContext.metadata,
-        abortSignal: params.config?.abortSignal,
-        _retryRequestContext: params.config?.providerRequestContext,
-        // Thread the caller-visible prompt id so provider-attempt records
-        // join caller-side registries (#3257); internal plumbing, never sent
-        // on the wire.
-        [LOGICAL_REQUEST_ID_KEY]: promptId,
-        // Raw token-delta timing sink for agents-layer per-attempt timing
-        // (#3493); internal plumbing, never sent on the wire.
-        [RAW_TOKEN_DELTA_SINK_KEY]: this.currentRawTokenDeltaBridge?.notify,
-      },
-      userMemory,
-      systemInstruction: extractSystemInstructionText(
-        this.generationConfig.systemInstruction,
-      ),
-      systemPromptAssembler: this.generationConfig.systemPromptAssembler,
-    } as GenerateChatOptions;
-  }
-
   private async _sendProviderRequest(
     provider: IProvider,
-    requestPayload: { contents: IContent[]; tools: unknown },
-    runtimeContext: ProviderRuntimeContext,
-    baseRuntimeContext: ProviderRuntimeContext,
+    requestPayload: PreparedRequest['requestPayload'],
+    runtimeContext: ProviderRequestCollaborators,
     params: SendMessageParams,
     promptId: string,
     hookRestrictedAllowedTools: string[] | undefined,
-    preparedAtEnforcement?: Awaited<ReturnType<typeof prepareAtSendSeam>>,
+    preparedAtEnforcement:
+      | Awaited<ReturnType<typeof prepareAtSendSeam>>
+      | undefined,
+    sendState: SendRequestState | undefined,
+    dumpAttemptContext: DumpAttemptContext,
+    generation: ChatSessionConfig = this.generationConfig,
   ): Promise<AsyncGenerator<ModelStreamChunk>> {
     const startTime = Date.now();
+    let dispatching = false;
+    // The projection this attempt holds until the provider is called with it.
+    let unsent = preparedAtEnforcement;
     try {
-      const chatOptions = this._buildStreamChatOptions(
-        promptId,
+      const chatOptions = this._chatOptionsForSend(
+        provider,
         requestPayload,
         runtimeContext,
-        baseRuntimeContext,
         params,
+        promptId,
+        generation,
+        sendState,
+        dumpAttemptContext,
       );
       const prepared =
         preparedAtEnforcement ??
-        (await prepareAtSendSeam(provider, chatOptions));
+        (await prepareAtSendSeam(
+          provider,
+          chatOptions,
+          this.ports.promptEstimator,
+        ));
+      unsent = prepared;
+      assertAdmittedRoute(params.modelParameters?.route);
+      // The dispatch boundary: an attempt abandoned while it was prepared (a
+      // slow hook, a purge lease) publishes nothing and sends nothing when it
+      // resumes. Everything below, up to the provider call, is synchronous.
+      params.config?.abortSignal?.throwIfAborted();
+      dispatching = true;
+      sendState?.keepOptions(snapshotSentOptions(prepared.options));
       this.currentPromptEnvelopeEstimate = prepared.estimate;
-      recordSendSeamTelemetry({
-        usageLogger: this.compressionHandler.tokenUsageLogger,
+      this.currentContextFingerprint = this._captureSendAudit(
+        prepared,
+        requestPayload,
+        generation,
         promptId,
-        estimate: prepared.estimate,
-        runtimeState: this.runtimeContext.state,
-        historyService: this.historyService,
-        requestContents: requestPayload.contents,
-        tools: requestPayload.tools,
-        systemInstruction: this.generationConfig.systemInstruction,
-        turnId: this.turnIdByPromptId.get(promptId) ?? null,
+        params,
+      );
+      const streamResponse = provider.generateChatCompletion({
+        ...prepared.options,
+        requestDiagnostics: this.ports.requestDiagnostics,
       });
-
-      const streamResponse = provider.generateChatCompletion(prepared.options);
       // Captured explicitly (not read inside the generator below): a later
       // attempt replaces the instance field, and the explicit parameter is
       // what keeps this attempt's stream wired to this attempt's tracker.
       const rawTokenDeltaBridge = this.currentRawTokenDeltaBridge;
 
-      return await this._consumeFirstChunkAndReturn(
+      return await consumeFirstChunkAndReturn(
         streamResponse,
         requestPayload,
         promptId,
         startTime,
+        this.currentAttemptIndex,
         hookRestrictedAllowedTools,
         rawTokenDeltaBridge,
+        params.hookOwner ?? params.recordingExecution?.hookOwner,
+        dumpAttemptContext,
+        params.config?.abortSignal,
+        this._convertIContentStream.bind(this),
       );
     } catch (error) {
-      const durationMs = Date.now() - startTime;
       logApiError(
-        this.runtimeContext,
-        this.runtimeContext.state,
-        this.runtimeContext.state.model,
+        this.turnTelemetryPorts(),
+        this.ports.state.model,
         promptId,
-        durationMs,
+        Date.now() - startTime,
         error,
       );
-      this.currentPromptEnvelopeEstimate = null;
+      // An attempt that never dispatched did not set the estimate, so it must
+      // not clear the one belonging to the attempt that replaced it.
+      if (dispatching) this.currentPromptEnvelopeEstimate = null;
+      else await releaseUnsent(unsent, error);
       throw error;
     }
   }
 
-  /**
-   * Eagerly consume first chunk within retry boundary (#1750).
-   */
-  private async _consumeFirstChunkAndReturn(
-    streamResponse: AsyncIterable<IContent>,
-    requestPayload: { contents: IContent[]; tools: unknown },
+  private _captureSendAudit(
+    prepared: Awaited<ReturnType<typeof prepareAtSendSeam>>,
+    requestPayload: PreparedRequest['requestPayload'],
+    generation: ChatSessionConfig,
     promptId: string,
-    startTime: number,
-    hookRestrictedAllowedTools: string[] | undefined,
-    rawTokenDeltaBridge: RawTokenDeltaBridge | null,
-  ): Promise<AsyncGenerator<ModelStreamChunk>> {
-    const convertedStream = this._convertIContentStream(
-      streamResponse,
-      requestPayload,
-      { promptId, startTime, attemptIndex: this.currentAttemptIndex },
-      hookRestrictedAllowedTools,
-      rawTokenDeltaBridge,
-    );
-
-    const firstChunk = await convertedStream.next();
-
-    if (firstChunk.done === true) {
-      throw new EmptyStreamError(
-        'Model stream ended immediately with no content.',
-      );
-    }
-
-    return prependAsyncGenerator(firstChunk.value, convertedStream);
-  }
-  private _selectRequestTools(
     params: SendMessageParams,
-  ): AgentClientGenerateConfig['tools'] {
-    return selectRequestTools(params, this.generationConfig.tools);
+  ): RefusalContextFingerprint | undefined {
+    return captureSendBoundaryAudit(
+      this.refusalStreamAudit,
+      this.compressionHandler,
+      this.ports,
+      this.historyService,
+      prepared,
+      requestPayload,
+      generation,
+      promptId,
+      params.logicalSend?.turnId ?? this.turnIdByPromptId.get(promptId) ?? null,
+    );
   }
 
   private async _applyToolSelectionHook(
-    configForHooks: AgentRuntimeContext['providerRuntime']['config'],
     tools: AgentClientGenerateConfig['tools'],
+    owner?: HookExecutionOwner,
   ): Promise<ToolSelectionHookResult> {
-    return applyToolSelectionHook(
-      configForHooks,
-      tools,
-      this.runtimeContext.state.model,
-    );
+    return applyToolSelectionHook(tools, this.ports.state.model, owner);
   }
 
-  private _buildRequestContents(
+  private _buildContents(
     userContent: IContent | IContent[],
     semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
-  ): {
-    contents: IContent[];
-    pending: IContent[];
-  } {
+  ): ReturnType<typeof buildRequestContentsResult> {
     return buildRequestContentsResult(
       userContent,
       this.historyService,
@@ -608,22 +724,15 @@ export class StreamProcessor {
   private async _handleBucketFailover(
     signal: AbortSignal | undefined,
   ): Promise<boolean | null> {
-    const failoverHandler =
-      this.runtimeContext.providerRuntime.config?.getBucketFailoverHandler();
+    const failoverHandler = this.tryBucketFailover;
     if (!failoverHandler) return null;
 
     this.logger.debug(() => 'Attempting bucket failover on persistent 429');
-    const success = await failoverHandler.tryFailover({ signal });
+    const success = await failoverHandler({ signal });
     if (success) {
-      const runtimeId =
-        this.runtimeContext.providerRuntime.runtimeId ??
-        this.runtimeContext.state.runtimeId;
-      if (typeof runtimeId === 'string' && runtimeId.trim() !== '') {
-        this.flushAuthScope(runtimeId);
-      }
       this.logger.debug(
         () =>
-          `Bucket failover successful, new bucket: ${failoverHandler.getCurrentBucket()}`,
+          `Bucket failover successful, new bucket: ${this.readCurrentBucket?.()}`,
       );
       return true;
     }
@@ -642,191 +751,87 @@ export class StreamProcessor {
    */
   private async *_convertIContentStream(
     streamResponse: AsyncIterable<IContent>,
-    requestPayload?: { contents: IContent[]; tools: unknown },
-    telemetryContext?: {
+    requestPayload: PreparedRequest['requestPayload'],
+    telemetryContext: {
       promptId: string;
       startTime: number;
       attemptIndex?: number;
     },
-    hookRestrictedAllowedTools?: string[],
-    rawTokenDeltaBridge?: RawTokenDeltaBridge | null,
+    hookRestrictedAllowedTools: string[] | undefined,
+    rawTokenDeltaBridge: RawTokenDeltaBridge | null | undefined,
+    owner: HookExecutionOwner | undefined,
+    dumpAttemptContext: DumpAttemptContext,
+    attemptSignal?: AbortSignal,
   ): AsyncGenerator<ModelStreamChunk> {
     let lastIContent: IContent | undefined;
-    // Constructed at generator-body start (first pull — the provider call
-    // boundary), so provider_request_ms covers the stream lifecycle alone
-    // and excludes send-seam estimation (#3257).
-    const timing = new StreamTimingTracker();
-    // The provider stream is only iterated inside this generator body, so
-    // attach always happens before any provider code can fire a raw delta.
-    // A null bridge means no attempt context threaded a sink (#3493): the
-    // tracker then runs on visible-chunk timing alone.
-    rawTokenDeltaBridge?.attach(timing);
+    let finish: StreamFinishInfo = {};
+    // Starts on first pull (provider-call boundary), excluding send-seam time (#3257).
+    // Attach precedes raw deltas; a null bridge means no token-usage tracker (#4068).
+    const timing = startAttemptTiming(rawTokenDeltaBridge);
 
     // The caller iterates this generator after _sendProviderRequest returned,
     // so a mid-stream failure never re-enters its try/catch; clear the failed
     // attempt's estimate here so only a successful one stays observable.
     try {
       for await (const iContent of streamResponse) {
-        timing.recordChunk(iContent);
-        this._trackPromptTokens(iContent);
+        // Data from an abandoned attempt is neither processed nor published.
+        attemptSignal?.throwIfAborted();
+        timing?.recordChunk(iContent);
+        trackPromptTokens(iContent, this.compressionHandler, this.logger);
         const chunk = toModelStreamChunk(iContent);
         if (hookRestrictedAllowedTools !== undefined) {
           chunk.hookRestrictions = {
             allowedToolNames: [...hookRestrictedAllowedTools],
           };
         }
-        const yieldedChunk =
-          (await this._processAfterModelHook(
+        const hookChunk =
+          (await processAfterModelHook({
+            model: this.ports.state.model,
             iContent,
             requestPayload,
             chunk,
             hookRestrictedAllowedTools,
-          )) ?? chunk;
+            owner,
+          })) ?? chunk;
+        const yieldedChunk = preserveProviderDiagnosticsAfterHook(
+          chunk,
+          hookChunk,
+        );
         lastIContent = contentForTelemetryPreservingUsage(
           yieldedChunk,
           lastIContent,
         );
+        finish = accumulateStreamFinishInfo(finish, yieldedChunk);
         yield yieldedChunk;
       }
+      // An EOF that arrives after the attempt was abandoned is not a success.
+      attemptSignal?.throwIfAborted();
     } catch (error) {
       this.currentPromptEnvelopeEstimate = null;
       attachStreamTiming(
         this.compressionHandler.tokenUsageLogger,
         telemetryContext,
-        timing.measure(),
+        timing?.measure(),
       );
       throw error;
     }
 
+    if (dumpAttemptContext.dumpBaseId !== undefined) {
+      const dumpIdChunk = createDumpIdChunk(dumpAttemptContext.dumpBaseId);
+      lastIContent = contentForTelemetryPreservingUsage(
+        dumpIdChunk,
+        lastIContent,
+      );
+      finish = accumulateStreamFinishInfo(finish, dumpIdChunk);
+      yield dumpIdChunk;
+    }
     await logStreamTelemetry(
-      this.runtimeContext,
+      this.turnTelemetryPorts(),
       telemetryContext,
       lastIContent,
       this.compressionHandler.tokenUsageLogger,
-      timing.measure(),
-    );
-  }
-
-  private _trackPromptTokens(iContent: IContent): void {
-    trackPromptTokens(iContent, this.compressionHandler, this.logger);
-  }
-
-  /**
-   * Process AfterModel hook for a single streamed chunk.
-   *
-   * Returns a neutral ModelStreamChunk when the hook modifies the response,
-   * or `undefined` for passthrough (yield the original chunk).
-   *
-   * Throws AgentExecutionStoppedError / AgentExecutionBlockedError on
-   * stop/block decisions.
-   *
-   * @plan:PLAN-20260707-AGENTNEUTRAL.P13
-   * @requirement:REQ-002.6
-   */
-  private async _processAfterModelHook(
-    iContent: IContent,
-    requestPayload: { contents: IContent[]; tools: unknown } | undefined,
-    chunk: ModelStreamChunk,
-    hookRestrictedAllowedTools: string[] | undefined,
-  ): Promise<ModelStreamChunk | undefined> {
-    const hookConfig = this.runtimeContext.providerRuntime.config;
-    if (
-      hookConfig === undefined ||
-      typeof hookConfig.getEnableHooks !== 'function' ||
-      hookConfig.getEnableHooks() !== true
-    ) {
-      return undefined;
-    }
-
-    const hookSystem =
-      typeof hookConfig.getHookSystem === 'function'
-        ? hookConfig.getHookSystem()
-        : undefined;
-    if (hookSystem === undefined) return undefined;
-
-    if (!hookSystem.isInitialized()) {
-      await hookSystem.initialize();
-    }
-
-    // Build the hook-visible IContent with restricted tool blocks filtered.
-    const filteredBlocks = filterHookRestrictedBlocks(
-      iContent.blocks,
-      hookRestrictedAllowedTools,
-    );
-    const hookIContent = iContentFromBlocks(filteredBlocks, iContent.speaker);
-
-    const afterModelResult = await hookSystem.fireAfterModelEvent(
-      {
-        model: this.runtimeContext.state.model,
-        contents: requestPayload?.contents ?? [],
-        ...(Array.isArray(requestPayload?.tools) &&
-        requestPayload.tools.length > 0
-          ? {
-              tools: toolDeclarationsFromLegacyToolset(
-                requestPayload.tools as ProviderToolset,
-              ),
-            }
-          : {}),
-      },
-      {
-        content: hookIContent,
-        // finishReason/rawStopReason live only on terminal chunks; toModelStreamChunk
-        // already lifted them onto the chunk when the provider emitted them.
-        ...(chunk.finishReason !== undefined
-          ? { finishReason: chunk.finishReason }
-          : {}),
-        ...(chunk.rawStopReason !== undefined
-          ? { rawStopReason: chunk.rawStopReason }
-          : {}),
-        ...(chunk.usage !== undefined ? { usage: chunk.usage } : {}),
-      },
-    );
-
-    if (afterModelResult?.shouldStopExecution() === true) {
-      throw new AgentExecutionStoppedError(
-        afterModelResult.getEffectiveReason(),
-        afterModelResult.systemMessage,
-      );
-    }
-
-    if (afterModelResult?.isBlockingDecision() === true) {
-      this._throwAfterModelBlocked(afterModelResult, chunk);
-    }
-
-    // MODIFY branch: convert hook's response to neutral chunk.
-    const modifiedResponse = afterModelResult?.getModifiedResponse();
-    if (modifiedResponse) {
-      return afterModelModifiedToChunk(modifiedResponse, chunk);
-    }
-
-    return undefined;
-  }
-
-  /**
-   * BLOCK branch of the AfterModel hook: build a ModelOutput from the
-   * hook-modified response or the current chunk, carry the block reason
-   * text, and throw AgentExecutionBlockedError.
-   *
-   * P13: neutral — no synthetic GenerateContentResponse is built here.
-   */
-  private _throwAfterModelBlocked(
-    afterModelResult: AfterModelHookOutput,
-    chunk: ModelStreamChunk,
-  ): never {
-    const effectiveReason = afterModelResult.getEffectiveReason();
-    const modifiedResponse = afterModelResult.getModifiedResponse();
-    const blockedOutput: ModelOutput = modifiedResponse
-      ? (afterModelModifiedToChunk(modifiedResponse, chunk) ?? { ...chunk })
-      : { ...chunk };
-    // P13: Use the neutral blocking adapter for the block reason text.
-    const finalBlockedOutput = afterModelBlockingToModelOutput(
-      effectiveReason,
-      blockedOutput,
-    );
-    throw new AgentExecutionBlockedError(
-      effectiveReason,
-      finalBlockedOutput,
-      afterModelResult.systemMessage,
+      timing?.measure(),
+      finish,
     );
   }
 
@@ -845,9 +850,14 @@ export class StreamProcessor {
     semanticMediaPurge?: SemanticMediaPurgeAttempt,
     capturedTurnId?: string,
     preparedUserTurn?: PreparedUserTurn,
+    origin?: object,
+    contextFingerprint?: RefusalContextFingerprint,
+    promptId = 'unknown',
+    attemptIndex = 0,
+    attemptSignal?: AbortSignal,
+    sendState?: SendRequestState,
   ): AsyncGenerator<ModelStreamChunk> {
-    const includeThoughts =
-      this.runtimeContext.ephemerals.reasoning.includeInContext();
+    const includeThoughts = this.ports.ephemerals.reasoning.includeInContext();
     const turnId = capturedTurnId ?? this.historyService.generateTurnKey();
 
     const accumulator = new StreamOutputAccumulator();
@@ -856,95 +866,62 @@ export class StreamProcessor {
     let failureCleanupStarted = false;
     try {
       for await (const chunk of streamResponse) {
-        const allowedToolNames = chunk.hookRestrictions?.allowedToolNames;
-        const filteredContent: IContent = {
-          ...chunk.content,
-          blocks: filterHookRestrictedBlocks(
-            chunk.content.blocks,
-            allowedToolNames,
-          ),
-        };
-        const historyChunk = await admitStreamChunkForHistory(
-          this.runtimeContext,
-          chunk,
-          filteredContent,
+        const admitted = await admitRefusalAuditChunk(
+          this.ports,
+          {
+            ...chunk,
+            content: stripProviderAttemptDiagnostics(chunk.content),
+          },
           turnId,
         );
-        admissions.push({
-          contents: [historyChunk.content],
-          context: turnMediaAdmissionContext(turnId, 'provider-stream-output'),
-          mode: 'content',
-        });
-        if (historyChunk.afcHistory !== undefined) {
-          admissions.push({
-            contents: historyChunk.afcHistory,
-            context: turnMediaAdmissionContext(
-              turnId,
-              'provider-stream-afc-history',
-            ),
-            mode: 'contents',
-          });
-        }
-        accumulator.add(historyChunk);
-        yield { ...chunk, content: filteredContent };
+        admissions.push(...admitted.admissions);
+        // Checked only once the admission is registered, so that what was
+        // admitted while the attempt was being abandoned is still released.
+        attemptSignal?.throwIfAborted();
+        accumulator.add(admitted.historyChunk);
+        yield { ...chunk, content: admitted.filteredContent };
       }
-      await this._finalizeStreamProcessing(
-        accumulator.materialize(),
+      attemptSignal?.throwIfAborted();
+      const accumulated = accumulator.materialize();
+      // Classified before validation, history commit and success accounting:
+      // a refused attempt's output never reaches any of them (issue #4036).
+      throwIfRefused(accumulated, turnId, contextFingerprint);
+      await this._finalizeStreamProcessing(accumulated, {
+        origin,
+        logger: this.logger,
+        conversationManager: this.conversationManager,
+        historyService: this.historyService,
+        compressionHandler: this.compressionHandler,
+        mediaAdmission: mediaAdmissionPort(this.ports),
+        reasoningInclusion: reasoningInclusionPolicy(this.ports),
         userInput,
         includeThoughts,
         semanticMediaPurge,
+        retryHandoff: this.currentIsResend,
+        eagerlyRecordedToolResponseCallIds:
+          this.eagerlyRecordedToolResponseCallIds,
         preparedUserTurn,
-        admissions,
+        mediaAdmissions: admissions,
+        attemptSignal,
+        sendState,
+      });
+      this.refusalStreamAudit.commit(
+        this.historyService.getAll(),
+        promptId,
+        attemptIndex,
       );
       finalized = true;
     } catch (error: unknown) {
       failureCleanupStarted = true;
-      await this._failStreamProcessing(error, admissions);
+      await failStreamProcessing(
+        error,
+        admissions,
+        mediaAdmissionPort(this.ports),
+      );
     } finally {
       if (!finalized && !failureCleanupStarted) {
-        await this.runtimeContext.mediaAdmission?.releaseAdmissions(admissions);
+        await this.ports.mediaAdmission?.releaseAdmissions(admissions);
       }
     }
-  }
-
-  private async _failStreamProcessing(
-    error: unknown,
-    admissions: readonly MediaAdmissionRelease[],
-  ): Promise<never> {
-    try {
-      await this.runtimeContext.mediaAdmission?.releaseAdmissions(admissions);
-    } catch (cleanupError: unknown) {
-      throw new AggregateError(
-        [error, cleanupError],
-        'Stream processing failed and media cleanup was incomplete',
-      );
-    }
-    throw error;
-  }
-
-  private _finalizeStreamProcessing(
-    acc: ModelOutput,
-    userInput: IContent | IContent[],
-    includeThoughts: boolean,
-    semanticMediaPurge: SemanticMediaPurgeAttempt | undefined,
-    preparedUserTurn: PreparedUserTurn | undefined,
-    mediaAdmissions: readonly MediaAdmissionRelease[],
-  ): Promise<void> {
-    return finalizeStreamResponse({
-      logger: this.logger,
-      conversationManager: this.conversationManager,
-      historyService: this.historyService,
-      compressionHandler: this.compressionHandler,
-      runtimeContext: this.runtimeContext,
-      accumulated: acc,
-      userInput,
-      includeThoughts,
-      semanticMediaPurge,
-      retryHandoff: this.currentAttemptIndex > 0,
-      eagerlyRecordedToolResponseCallIds:
-        this.eagerlyRecordedToolResponseCallIds,
-      preparedUserTurn,
-      mediaAdmissions,
-    });
   }
 }

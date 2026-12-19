@@ -3,6 +3,51 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+const retainedActivationOperations: Array<{ dispose(): void | Promise<void> }> =
+  [];
+
+const retainedConfigFixtures: Array<{
+  config: Awaited<ReturnType<typeof loadCliConfig>>;
+  settingsOwner: SessionSettingsOwner;
+}> = [];
+
+async function loadConfigFixture(
+  ...args: [
+    settings: CliConfigLoadInput['settings'],
+    extensions: CliConfigLoadInput['extensions'],
+    extensionEnablementManager: CliConfigLoadInput['extensionEnablementManager'],
+    sessionId: CliConfigLoadInput['sessionId'],
+    argv: CliConfigLoadInput['argv'],
+    cwd?: CliConfigLoadInput['cwd'],
+  ]
+) {
+  const store = new SettingsService();
+  const settingsOwner = new SessionSettingsOwner(store);
+  try {
+    const config = await loadCliConfigWithPreflight({
+      settings: args[0],
+      extensions: args[1],
+      extensionEnablementManager: args[2],
+      sessionId: args[3],
+      argv: args[4],
+      cwd: args[5],
+      settingsService: store,
+      settingsOwner,
+      authority: new CredentialAuthority(),
+      onActivationBootstrapReady: (operation) => {
+        retainedActivationOperations.push(operation);
+      },
+    });
+    const root = { config, settingsOwner };
+    retainedConfigFixtures.push(root);
+    return root;
+  } catch (error) {
+    await settingsOwner.dispose();
+    throw error;
+  }
+}
 
 import { restoreEnv, setEnv } from '@vybestack/llxprt-code-test-utils';
 import {
@@ -17,7 +62,7 @@ import {
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ApprovalMode } from '@vybestack/llxprt-code-core';
-import { loadCliConfig } from './config.js';
+import { loadCliConfig, type CliConfigLoadInput } from './config.js';
 import { parseArguments } from './cliArgParser.js';
 import type { Settings } from './settings.js';
 import { ExtensionStorage } from './extension.js';
@@ -25,6 +70,7 @@ import * as ServerConfig from '@vybestack/llxprt-code-core';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { isWorkspaceTrusted } from './trustedFolders.js';
 import { ExtensionEnablementManager } from './extensions/extensionEnablement.js';
+import { loadCliConfigWithPreflight } from '../__tests__/load-cli-config-fixture.js';
 
 const realTrustedFoldersModule = { ...(await import('./trustedFolders.js')) };
 const realLlxprtCodeCoreModule = {
@@ -102,143 +148,6 @@ const runtimeSettingsState = {
   oauthManager: null as unknown,
 };
 
-const actual = {
-  ...(await import('@vybestack/llxprt-code-providers/runtime.js')),
-};
-void vi.mock('@vybestack/llxprt-code-providers/runtime.js', () => {
-  const getProviderManager = () =>
-    runtimeSettingsState.providerManager ??
-    ({
-      listProviders: vi.fn(() => []),
-      getActiveProviderName: vi.fn(() => null),
-      setActiveProvider: vi.fn(),
-      getActiveProvider: vi.fn(() => undefined),
-      getAvailableModels: vi.fn(async () => []),
-      getProviderByName: vi.fn(() => ({
-        getDefaultModel: () => 'gemini-2.5-pro',
-      })),
-    } as unknown as ServerConfig.RuntimeProviderManager);
-
-  return {
-    ephemeralSettingHelp: actual.ephemeralSettingHelp,
-    parseEphemeralSettingValue: vi.fn(actual.parseEphemeralSettingValue),
-    applyCliSetArguments: vi.fn(actual.applyCliSetArguments),
-    applyProfileSnapshot: vi.fn(
-      async (profile: {
-        provider?: string;
-        model?: string;
-        baseUrl?: string;
-      }) => ({
-        providerName: profile.provider ?? '',
-        modelName: profile.model ?? '',
-        baseUrl: profile.baseUrl,
-        warnings: [],
-      }),
-    ),
-    getCliRuntimeContext: vi.fn(() => runtimeSettingsState.context),
-    setCliRuntimeContext: vi.fn(
-      (
-        settingsService: SettingsService,
-        config?: ServerConfig.Config,
-        options: {
-          metadata?: Record<string, unknown>;
-          runtimeId?: string;
-        } = {},
-      ) => {
-        runtimeSettingsState.context = {
-          settingsService,
-          config: config ?? null,
-          runtimeId: options.runtimeId ?? 'mock-runtime',
-          metadata: options.metadata ?? {},
-        };
-      },
-    ),
-    switchActiveProvider: vi.fn(async () => ({
-      changed: true,
-      previousProvider: null,
-      nextProvider: 'mock-provider',
-      infoMessages: [],
-    })),
-    registerCliProviderInfrastructure: vi.fn(
-      (manager: ServerConfig.RuntimeProviderManager, oauthManager: unknown) => {
-        runtimeSettingsState.providerManager = manager;
-        runtimeSettingsState.oauthManager = oauthManager ?? null;
-      },
-    ),
-    applyCliArgumentOverrides: vi.fn(async () => {}),
-    getCliRuntimeConfig: vi.fn(
-      () => runtimeSettingsState.context?.config ?? null,
-    ),
-    getCliRuntimeServices: vi.fn(() => ({
-      config: runtimeSettingsState.context?.config ?? null,
-      settingsService:
-        runtimeSettingsState.context?.settingsService ?? new SettingsService(),
-      providerManager: getProviderManager(),
-    })),
-    getCliProviderManager: vi.fn(() => runtimeSettingsState.providerManager),
-    getCliOAuthManager: vi.fn(() => runtimeSettingsState.oauthManager ?? null),
-    getActiveProviderStatus: vi.fn(() => ({
-      name:
-        runtimeSettingsState.providerManager?.getActiveProviderName() ??
-        runtimeSettingsState.context?.config?.getProvider() ??
-        null,
-    })),
-    listProviders: vi.fn(() => getProviderManager().listProviders()),
-    getActiveProviderName: vi.fn(() =>
-      getProviderManager().getActiveProviderName(),
-    ),
-    setActiveModel: vi.fn(async () => ({
-      changed: false,
-      previousModel: null,
-      nextModel: null,
-      infoMessages: [],
-    })),
-    listAvailableModels: vi.fn(async () =>
-      getProviderManager().getAvailableModels(),
-    ),
-    getActiveModelName: vi.fn(() => null),
-    getActiveProfileName: vi.fn(() => null),
-    getActiveModelParams: vi.fn(() => ({})),
-    getEphemeralSettings: vi.fn(() => ({})),
-    getEphemeralSetting: vi.fn(() => undefined),
-    setEphemeralSetting: vi.fn(),
-    setActiveModelParam: vi.fn(),
-    clearActiveModelParam: vi.fn(),
-    saveProfileSnapshot: vi.fn(async () => undefined),
-    saveLoadBalancerProfile: vi.fn(async () => undefined),
-    loadProfileByName: vi.fn(async () => undefined),
-    deleteProfileByName: vi.fn(async () => undefined),
-    listSavedProfiles: vi.fn(() => []),
-    getProfileByName: vi.fn(() => undefined),
-    setDefaultProfileName: vi.fn(),
-    updateActiveProviderBaseUrl: vi.fn(async () => undefined),
-    updateActiveProviderApiKey: vi.fn(async () => undefined),
-    getRuntimeDiagnosticsSnapshot: vi.fn(() => ({})),
-    getActiveToolFormatState: vi.fn(() => ({})),
-    setActiveToolFormatOverride: vi.fn(),
-    getActiveProviderMetrics: vi.fn(() => undefined),
-    getSessionTokenUsage: vi.fn(() => undefined),
-    assembleCliProviderRuntime: vi.fn(
-      (input: {
-        settingsService: unknown;
-        config: unknown;
-        runtimeId: string;
-        metadata?: Record<string, unknown>;
-      }) => ({
-        runtime: {
-          settingsService: input.settingsService,
-          config: input.config,
-          runtimeId: input.runtimeId,
-          metadata: input.metadata,
-        },
-        runtimeMessageBus: { kind: 'session-bus' },
-        providerManager: getProviderManager(),
-        oauthManager: { id: 'oauth-manager' },
-      }),
-    ),
-  };
-});
-
 void vi.mock('@vybestack/llxprt-code-core', () => {
   const actualServer = realLlxprtCodeCoreModule;
   return {
@@ -297,6 +206,33 @@ function normalizeDisabledTools(
 }
 
 describe('defaultDisabledTools', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    const retiring = retainedConfigFixtures.splice(0);
+    const results = await Promise.allSettled(
+      retiring.map(async ({ config, settingsOwner }) => {
+        await settingsOwner.dispose();
+        await config.dispose();
+      }),
+    );
+    const errors = results.flatMap((r) =>
+      r.status === 'rejected' ? [r.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Config fixture cleanup');
+  });
+
   const originalIsTTY = process.stdin.isTTY;
 
   beforeEach(() => {
@@ -314,17 +250,16 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled');
+    const disabled = configSettingsOwner.readNamedParameter('tools.disabled');
     expect(disabled).toStrictEqual(expect.arrayContaining(['read_file']));
   });
 
@@ -334,17 +269,16 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled');
+    const disabled = configSettingsOwner.readNamedParameter('tools.disabled');
     expect(disabled).toStrictEqual(
       expect.arrayContaining(['read_file', 'glob']),
     );
@@ -356,19 +290,18 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js', '--set', 'tools.disabled=["glob"]'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const currentDisabled = config.getEphemeralSetting('tools.disabled') as
-      | string[]
-      | undefined;
+    const currentDisabled = configSettingsOwner.readNamedParameter(
+      'tools.disabled',
+    ) as string[] | undefined;
     expect(currentDisabled).toStrictEqual(
       expect.arrayContaining(['glob', 'read_file']),
     );
@@ -385,17 +318,18 @@ describe('defaultDisabledTools', () => {
       'tools.disabled=["read_file"]',
     ];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled') as string[];
+    const disabled = configSettingsOwner.readNamedParameter(
+      'tools.disabled',
+    ) as string[];
     const readFileCount = disabled.filter((t) => t === 'read_file').length;
     expect(readFileCount).toBe(1);
   });
@@ -406,17 +340,16 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled');
+    const disabled = configSettingsOwner.readNamedParameter('tools.disabled');
     // Should be either undefined, null, or empty array
     expect(hasNoDisabledTools(disabled)).toBe(true);
   });
@@ -427,17 +360,16 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled');
+    const disabled = configSettingsOwner.readNamedParameter('tools.disabled');
     // Should be either undefined, null, or empty array
     expect(hasNoDisabledTools(disabled)).toBe(true);
   });
@@ -448,20 +380,23 @@ describe('defaultDisabledTools', () => {
     };
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
-      settings,
-      [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
-      'test-session',
-      argv,
-    );
+    const { config: config, settingsOwner: configSettingsOwner } =
+      await loadConfigFixture(
+        settings,
+        [],
+        new ExtensionEnablementManager(
+          ExtensionStorage.getUserExtensionsDir(),
+          { enabledOverride: argv.extensions },
+        ),
+        'test-session',
+        argv,
+      );
     // read_file should NOT be in excludeTools
     expect(config.getExcludeTools()).not.toContain('read_file');
     // But it SHOULD be in tools.disabled
-    const disabled = config.getEphemeralSetting('tools.disabled') as string[];
+    const disabled = configSettingsOwner.readNamedParameter(
+      'tools.disabled',
+    ) as string[];
     expect(disabled).toContain('read_file');
   });
 
@@ -476,28 +411,54 @@ describe('defaultDisabledTools', () => {
       'tools.allowed=["read_file"]',
     ];
     const argv = await parseArguments({} as Settings);
-    const config = await loadCliConfig(
+    const { settingsOwner: configSettingsOwner } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
-    const disabled = config.getEphemeralSetting('tools.disabled') as
-      | string[]
-      | undefined;
+    const disabled = configSettingsOwner.readNamedParameter(
+      'tools.disabled',
+    ) as string[] | undefined;
     // read_file is in tools.allowed, so it must NOT be added to tools.disabled
     expect(normalizeDisabledTools(disabled)).not.toContain('read_file');
   });
 });
 
 describe('loadCliConfig disableYoloMode', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    const retiring = retainedConfigFixtures.splice(0);
+    const results = await Promise.allSettled(
+      retiring.map(async ({ config, settingsOwner }) => {
+        await settingsOwner.dispose();
+        await config.dispose();
+      }),
+    );
+    const errors = results.flatMap((r) =>
+      r.status === 'rejected' ? [r.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Config fixture cleanup');
+  });
+
   beforeEach(() => {
     resetRuntimeSettingsState();
-    vi.resetAllMocks();
+    vi.clearAllMocks();
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue('/mock/home/user');
     setEnv('GEMINI_API_KEY', 'test-api-key');
     (isWorkspaceTrusted as Mock<typeof isWorkspaceTrusted>).mockReturnValue(
@@ -516,13 +477,12 @@ describe('loadCliConfig disableYoloMode', () => {
     const settings: Settings = {
       security: { disableYoloMode: true },
     };
-    const config = await loadCliConfig(
+    const { config: config } = await loadConfigFixture(
       settings,
       [],
-      new ExtensionEnablementManager(
-        ExtensionStorage.getUserExtensionsDir(),
-        argv.extensions,
-      ),
+      new ExtensionEnablementManager(ExtensionStorage.getUserExtensionsDir(), {
+        enabledOverride: argv.extensions,
+      }),
       'test-session',
       argv,
     );
@@ -536,12 +496,12 @@ describe('loadCliConfig disableYoloMode', () => {
       security: { disableYoloMode: true },
     };
     await expect(
-      loadCliConfig(
+      loadConfigFixture(
         settings,
         [],
         new ExtensionEnablementManager(
           ExtensionStorage.getUserExtensionsDir(),
-          argv.extensions,
+          { enabledOverride: argv.extensions },
         ),
         'test-session',
         argv,
@@ -553,9 +513,36 @@ describe('loadCliConfig disableYoloMode', () => {
 });
 
 describe('loadCliConfig secureModeEnabled', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    const retiring = retainedConfigFixtures.splice(0);
+    const results = await Promise.allSettled(
+      retiring.map(async ({ config, settingsOwner }) => {
+        await settingsOwner.dispose();
+        await config.dispose();
+      }),
+    );
+    const errors = results.flatMap((r) =>
+      r.status === 'rejected' ? [r.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Config fixture cleanup');
+  });
+
   beforeEach(() => {
     resetRuntimeSettingsState();
-    vi.resetAllMocks();
+    vi.clearAllMocks();
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue('/mock/home/user');
     setEnv('GEMINI_API_KEY', 'test-api-key');
     (isWorkspaceTrusted as Mock<typeof isWorkspaceTrusted>).mockReturnValue(
@@ -575,12 +562,12 @@ describe('loadCliConfig secureModeEnabled', () => {
       admin: { secureModeEnabled: true },
     };
     await expect(
-      loadCliConfig(
+      loadConfigFixture(
         settings,
         [],
         new ExtensionEnablementManager(
           ExtensionStorage.getUserExtensionsDir(),
-          argv.extensions,
+          { enabledOverride: argv.extensions },
         ),
         'test-session',
         argv,

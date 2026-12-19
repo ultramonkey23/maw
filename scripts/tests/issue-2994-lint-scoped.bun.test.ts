@@ -374,8 +374,11 @@ describe('issue-2994 changed-files mode (real hermetic temporary git repos)', ()
     // reverseClosure('core') = {a2a-server, agents, auth, cli, mcp,
     // providers, test-utils, tools, zed-acp}: auth/mcp/tools join via their
     // test-only imports of test-utils (which itself imports core), and
-    // test-utils imports core directly.
-    expect(extractScopedTargets(result.stdout)).toEqual([
+    // test-utils imports core directly. ide-integration and
+    // vscode-ide-companion are absent: ide-integration's test files import
+    // no workspace package other than telemetry, so it is not downstream of
+    // core.
+    expect(extractScopedTargets(result.stdout)).toStrictEqual([
       'integration-tests',
       'packages/a2a-server',
       'packages/agents',
@@ -687,6 +690,12 @@ describe('issue-2994 classifyRunnerFailure (loud interruption)', () => {
 
   it('maps SIGTERM to exit 143 with an interruption message', () => {
     const failure = classifyRunnerFailure({ signalCode: 'SIGTERM' });
+    expect(failure.exitCode).toBe(143);
+    expect(failure.message).toContain('interruption');
+  });
+
+  it('maps a runner cancellation to exit 143 even when the child reports an exit code', () => {
+    const failure = classifyRunnerFailure({ isCanceled: true, exitCode: 1 });
     expect(failure.exitCode).toBe(143);
     expect(failure.message).toContain('interruption');
   });

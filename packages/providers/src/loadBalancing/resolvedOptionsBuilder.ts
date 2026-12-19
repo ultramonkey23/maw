@@ -1,3 +1,4 @@
+import { applyAdmittedReasoning } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -13,6 +14,7 @@
 
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
 import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 import { isSessionScopedSettingKey } from '@vybestack/llxprt-code-settings';
 import type { GenerateChatOptions } from '../IProvider.js';
 import type {
@@ -22,9 +24,19 @@ import type {
 import { isResolvedSubProfile } from '../LoadBalancingProvider.js';
 import { getRequestSignal } from '../utils/abortSignal.js';
 
+export function normalizeLoadBalancerOptions(
+  options: GenerateChatOptions,
+): GenerateChatOptions {
+  const runtimeOptions: Partial<GenerateChatOptions> = options;
+  return runtimeOptions.contents === undefined
+    ? { ...options, contents: [] }
+    : options;
+}
+
 export interface OptionsBuildContext {
   lbProfileEphemeralSettings: Record<string, unknown> | undefined;
   lbProfileModelParams: Record<string, unknown> | undefined;
+  memberParameters?: AdmittedModelParameters;
   logger: DebugLogger;
   providerName: string;
   getEffectiveContextLimit: () => number | undefined;
@@ -135,20 +147,10 @@ function buildResolvedSubProfileOptions(
     ...extractUpstreamSessionEphemerals(options),
   };
 
-  const temperature = readNumericSetting(
-    mergedInvocationEphemerals,
-    'temperature',
-    'temperature',
-  );
-  const maxTokens = readNumericSetting(
-    mergedInvocationEphemerals,
-    'maxTokens',
-    'max_tokens',
-  );
-  const streaming = readBooleanSetting(
+  const { temperature, maxTokens, streaming } = resolveMemberNumericSettings(
     mergedEphemeralSettings,
-    'streaming',
-    'stream',
+    mergedInvocationEphemerals,
+    ctx.memberParameters,
   );
 
   // authToken isolation: strip parent resolved.authToken so a sub-profile that
@@ -158,9 +160,10 @@ function buildResolvedSubProfileOptions(
 
   const resolvedOptions: GenerateChatOptions = {
     ...options,
+    ...(ctx.memberParameters ? { modelParameters: ctx.memberParameters } : {}),
     resolved: {
       ...resolvedWithoutAuth,
-      model: subProfile.model,
+      model: ctx.memberParameters?.modelOverride ?? subProfile.model,
       ...(typeof subProfile.baseURL === 'string' &&
         subProfile.baseURL !== '' && { baseURL: subProfile.baseURL }),
       ...(typeof subProfile.authToken === 'string' &&
@@ -206,20 +209,41 @@ function createDelegateInvocation(
   ephemeralsSnapshot: Record<string, unknown>,
   ctx: OptionsBuildContext,
 ): GenerateChatOptions['invocation'] | undefined {
-  if (options.runtime === undefined || options.settings === undefined) {
-    return undefined;
+  const parent = options.invocation;
+  if (parent === undefined) {
+    throw new Error('Provider request requires the owner transport');
   }
-
   return createRuntimeInvocationContext({
-    runtime: options.runtime,
-    settings: options.settings,
+    runtimeId: parent.runtimeId,
+    fetch: parent.fetch,
+    sessionId: parent.sessionId,
+    runtimeMetadata: parent.metadata,
+
+    modelParams: ctx.memberParameters?.modelParams,
+    modelParamsProviderName: ctx.memberParameters?.providerName,
     providerName: subProfile.providerName,
-    ephemeralsSnapshot,
+    ephemeralsSnapshot: applyAdmittedReasoning(
+      ephemeralsSnapshot,
+      ctx.memberParameters?.reasoning,
+    ),
     telemetry: options.resolved?.telemetry,
     metadata: options.metadata,
     signal: getRequestSignal(options),
     fallbackRuntimeId: `${ctx.providerName}:${subProfile.name}`,
   });
+}
+
+function resolveMemberNumericSettings(
+  ephemerals: Record<string, unknown>,
+  merged: Record<string, unknown>,
+  admitted: AdmittedModelParameters | undefined,
+): { temperature?: number; maxTokens?: number; streaming?: boolean } {
+  const parameters = admitted?.modelParams ?? merged;
+  return {
+    temperature: readNumericSetting(parameters, 'temperature', 'temperature'),
+    maxTokens: readNumericSetting(parameters, 'maxTokens', 'max_tokens'),
+    streaming: readBooleanSetting(ephemerals, 'streaming', 'stream'),
+  };
 }
 
 function readNumericSetting(

@@ -6,7 +6,7 @@
 
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { UsageStats } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { ProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import {
   extractChunkMetadata,
   hasTokenBearingOutput,
@@ -54,6 +54,7 @@ function recordChunkToAttempt(
   chunkUsage: UsageStats | undefined,
   chunkText: string,
   lastFinishReason: string | undefined,
+  refusalCategory: string | null | undefined,
   recorder: AttemptRecorder,
 ): void {
   if (isTokenBearing) {
@@ -62,6 +63,7 @@ function recordChunkToAttempt(
       chunkUsage,
       chunkText,
       lastFinishReason,
+      refusalCategory,
     );
     return;
   }
@@ -70,6 +72,7 @@ function recordChunkToAttempt(
       currentAttemptId,
       chunkUsage,
       lastFinishReason,
+      refusalCategory,
     );
   }
 }
@@ -147,6 +150,7 @@ export function processStreamChunk(
       chunkUsage,
       chunkText,
       acc.lastFinishReason,
+      chunk.metadata?.stopDetails?.category,
       recorder,
     );
   }
@@ -192,6 +196,7 @@ export function processLoggedStreamChunk(
       chunkUsage,
       content,
       acc.lastFinishReason,
+      chunk.metadata?.stopDetails?.category,
       recorder,
     );
   }
@@ -199,7 +204,7 @@ export function processLoggedStreamChunk(
 }
 
 export async function* processStreamWithRecorderGen(
-  config: Config | undefined,
+  config: ProviderRequestDiagnostics | undefined,
   stream: AsyncIterableIterator<IContent>,
   modelName: string,
   _promptId: string,
@@ -290,7 +295,7 @@ async function handleLoggedStreamError(
   modelName: string,
   acc: StreamAccumulatorState,
   recorder: AttemptRecorder,
-  config: Config,
+  config: ProviderRequestDiagnostics,
   ctx: StreamProcessContext,
   writeLog: (
     content: string,
@@ -342,7 +347,7 @@ async function handleLoggedStreamError(
 }
 
 export async function* logResponseStreamWithRecorderGen(
-  config: Config,
+  config: ProviderRequestDiagnostics,
   stream: AsyncIterableIterator<IContent>,
   promptId: string,
   modelName: string,

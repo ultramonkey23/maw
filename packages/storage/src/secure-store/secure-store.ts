@@ -33,10 +33,8 @@ import {
 } from './envelope.js';
 import { verifyKeyringWrite } from './keyring-write-verification.js';
 import { isKeychainGrantPersistenceBroken as isKeychainGrantPersistenceBrokenState } from './keychain-grant-persistence.js';
-import {
-  assertRuntimeNotReplaced,
-  RUNTIME_REPLACED_REMEDIATION,
-} from './runtime-replaced-errors.js';
+import { assertRuntimeNotReplaced } from './runtime-replaced-errors.js';
+import { getRemediation } from './secure-store-remediation.js';
 import {
   createDefaultKeyringAdapter,
   setKeyringLogger,
@@ -46,6 +44,11 @@ import {
   noteKeyringError,
 } from './keyring-session-state.js';
 import { CredentialWriteLock } from './credential-write-lock.js';
+import { isInteractionNotAllowedError } from './classify-error.js';
+import {
+  createKeychainLockedError,
+  findCredentialsConfirmingEmpty,
+} from './locked-keychain.js';
 
 export { createDefaultKeyringAdapter } from './default-keyring-adapter.js';
 export { resetRuntimeReplacedWarningForTesting } from './runtime-replaced-errors.js';
@@ -96,6 +99,12 @@ export interface KeyringAdapter {
 export interface SecureStoreOptions {
   fallbackDir?: string;
   fallbackPolicy?: 'allow' | 'deny';
+  /**
+   * Whether {@link SecureStore.assertKeychainReachable} probes for a keychain
+   * locked to this session. Defaults to true on macOS, the only platform with
+   * that state.
+   */
+  detectSessionLockedKeychain?: boolean;
   keyringLoader?: () => Promise<KeyringAdapter | null>;
   logger?: StorageLogger;
   machineSecretLoader?: () => Promise<Buffer | null>;
@@ -110,29 +119,6 @@ export interface SecureStoreOptions {
 // can classify and latch on keyring errors without importing from this module
 // (which would create a cycle). The shared noteKeyringError in
 // keyring-session-state.ts is imported below.
-
-function getRemediation(code: SecureStoreErrorCode): string {
-  switch (code) {
-    case 'UNAVAILABLE':
-      return 'Use --key, install a keyring backend, use seatbelt mode, or allow encrypted fallback storage';
-    case 'LOCKED':
-      return 'Unlock your keyring';
-    case 'DENIED':
-      return 'Check permissions, run as correct user';
-    case 'CORRUPT':
-      return 'Re-save the key or re-authenticate';
-    case 'TIMEOUT':
-      return 'Retry, check system load';
-    case 'NOT_FOUND':
-      return 'Save the key first';
-    case 'RUNTIME_REPLACED':
-      return RUNTIME_REPLACED_REMEDIATION;
-    case 'CONFLICT':
-      return 'Retry the operation; another process wrote this credential concurrently';
-    default:
-      return 'An unexpected error occurred';
-  }
-}
 
 /**
  * Keyring read classifications that may be safely degraded to the encrypted
@@ -165,9 +151,14 @@ export class SecureStore {
   private keyringInstance: KeyringAdapter | null | undefined = undefined;
   private keyringLoadAttempted = false;
   private probeCache: { available: boolean; timestamp: number } | null = null;
+  private sessionLockProbe: Promise<void> | undefined;
+  /** Set when a probe write was refused because the keychain is locked to this session. */
+  private keychainLockedToSession = false;
+  private readonly detectSessionLockedKeychain: boolean;
   private readonly PROBE_TTL_MS = 60000;
   private consecutiveKeyringFailures = 0;
   private readonly KEYRING_FAILURE_THRESHOLD = 3;
+  private readonly KEYRING_NULL_CONFIRMATION_READS = 2;
 
   constructor(serviceName: string, options?: SecureStoreOptions) {
     this.serviceName = serviceName;
@@ -183,6 +174,8 @@ export class SecureStore {
         serviceName,
       );
     this.fallbackPolicy = options?.fallbackPolicy ?? 'allow';
+    this.detectSessionLockedKeychain =
+      options?.detectSessionLockedKeychain ?? process.platform === 'darwin';
     this.keyringLoaderFn =
       options?.keyringLoader ?? createDefaultKeyringAdapter;
     this.logger = options?.logger ?? new NullStorageLoggerImpl();
@@ -304,6 +297,34 @@ export class SecureStore {
     }
   }
 
+  // ─── Keyring Reads ────────────────────────────────────────────────────────
+
+  /**
+   * Reads one keyring entry, re-reading a bounded number of times while the
+   * keyring reports null. The native binding converts backend read errors into
+   * null (issue #3067), so a null does not prove the entry is absent (issue
+   * #3965). A non-null value is returned from the first read with no extra
+   * work, and thrown errors propagate untouched. Confirming here, before the
+   * caller consults the fallback file, also keeps one or two consecutive
+   * transient nulls (within this read budget) from selecting an obsolete
+   * fallback over the authoritative keyring value. A longer run of nulls still
+   * falls through to the fallback file.
+   */
+  private async readKeyringConfirmingNull(
+    adapter: KeyringAdapter,
+    key: string,
+  ): Promise<string | null> {
+    let value = await adapter.getPassword(this.serviceName, key);
+    for (
+      let confirmation = 0;
+      value === null && confirmation < this.KEYRING_NULL_CONFIRMATION_READS;
+      confirmation += 1
+    ) {
+      value = await adapter.getPassword(this.serviceName, key);
+    }
+    return value;
+  }
+
   // ─── Key Validation ──────────────────────────────────────────────────────
 
   private validateKey(key: string): void {
@@ -415,6 +436,7 @@ export class SecureStore {
       return probeOk;
     } catch (error) {
       const code = noteKeyringError(error);
+      this.keychainLockedToSession ||= isInteractionNotAllowedError(error);
       const msg = error instanceof Error ? error.message : String(error);
       this.logger.debug(() => `[probe] keyring probe failed: ${msg}`);
       if (code === 'TIMEOUT') {
@@ -567,7 +589,7 @@ export class SecureStore {
     const adapter = await this.getKeyring();
     if (adapter !== null) {
       try {
-        const value = await adapter.getPassword(this.serviceName, key);
+        const value = await this.readKeyringConfirmingNull(adapter, key);
         if (value !== null) {
           this.recordKeyringSuccess();
           this.logger.debug(
@@ -614,6 +636,28 @@ export class SecureStore {
     }
     this.logger.debug(() => `[get] key='${key}' → not found anywhere`);
     return null;
+  }
+
+  /**
+   * Throws LOCKED when the macOS keychain is locked to this session (an SSH
+   * login), for a caller that found no credential at all and would otherwise
+   * report that none is stored (#4162). The binding reports such a keychain
+   * as empty (#3067), so an availability probe settles it. Only a probe in
+   * flight is shared, since the keychain can be locked or unlocked later; the
+   * availability cache limits keychain writes. Only macOS has this state.
+   */
+  async assertKeychainReachable(): Promise<void> {
+    if (!this.detectSessionLockedKeychain) return;
+    this.sessionLockProbe ??= this.probeForSessionLock().finally(() => {
+      this.sessionLockProbe = undefined;
+    });
+    await this.sessionLockProbe;
+    if (this.keychainLockedToSession) throw createKeychainLockedError();
+  }
+
+  /** Without a keyring backend the probe reports unavailable without a write. */
+  private async probeForSessionLock(): Promise<void> {
+    if (await this.isKeychainAvailable()) this.keychainLockedToSession = false;
   }
 
   // ─── CRUD: delete() ──────────────────────────────────────────────────────
@@ -687,17 +731,22 @@ export class SecureStore {
 
   // ─── CRUD: list() ────────────────────────────────────────────────────────
 
-  async list(): Promise<string[]> {
+  async list(options?: { readonly strict?: boolean }): Promise<string[]> {
     assertRuntimeNotReplaced();
     const keys = new Set<string>();
 
     const adapter = await this.getKeyring();
-    if (adapter !== null && typeof adapter.findCredentials === 'function') {
+    const findCredentials = adapter?.findCredentials;
+    if (adapter !== null && typeof findCredentials === 'function') {
       try {
-        const creds = await adapter.findCredentials(this.serviceName);
+        const creds = await findCredentialsConfirmingEmpty(
+          (service) => findCredentials.call(adapter, service),
+          this.serviceName,
+          options?.strict === true ? this.KEYRING_NULL_CONFIRMATION_READS : 0,
+        );
         this.addKeyringAccounts(keys, creds);
-      } catch {
-        // Keyring enumeration failed
+      } catch (error) {
+        if (options?.strict === true) throw error;
       }
     }
 
@@ -706,9 +755,7 @@ export class SecureStore {
       this.addFallbackFileKeys(keys, files);
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
-      if (err.code !== 'ENOENT') {
-        // Non-missing-dir errors
-      }
+      if (options?.strict === true && err.code !== 'ENOENT') throw error;
     }
 
     const sorted = Array.from(keys).sort();
@@ -757,7 +804,7 @@ export class SecureStore {
     const adapter = await this.getKeyring();
     if (adapter !== null) {
       try {
-        const value = await adapter.getPassword(this.serviceName, key);
+        const value = await this.readKeyringConfirmingNull(adapter, key);
         if (value !== null) {
           this.recordKeyringSuccess();
           return true;

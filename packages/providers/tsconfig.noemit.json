@@ -16,7 +16,10 @@
   "extends": "./tsconfig.json",
   // Set here as well as on the command line so a direct
   // `tsc -p tsconfig.noemit.json` cannot emit build output into the sources.
-  "compilerOptions": { "noEmit": true },
+  "compilerOptions": {
+    "rootDir": "../..",
+    "noEmit": true
+  },
   "exclude": [
     "node_modules",
     "dist",
@@ -56,7 +59,6 @@
     "src/__tests__/LoadBalancingProvider.failover.retryable.test.ts",
     "src/__tests__/LoadBalancingProvider.failover.selection.test.ts",
     "src/__tests__/LoadBalancingProvider.failover.settings.test.ts",
-    "src/__tests__/LoadBalancingProvider.failover.stickyIndex.test.ts",
     "src/__tests__/LoadBalancingProvider.failover.streaming.test.ts",
     "src/__tests__/LoadBalancingProvider.getCurrentModel.test.ts",
     "src/__tests__/LoadBalancingProvider.interface.test.ts",
@@ -227,19 +229,6 @@
     "src/providerInterface.contract.test.ts",
     "src/providerManager.context.test.ts",
     "src/retryConfigHandlers.test.ts",
-    "src/runtime/__tests__/issue2891-lazy-oauth-gating.test.ts",
-    "src/runtime/__tests__/profileApplication.authclear.test.ts",
-    "src/runtime/__tests__/profileApplication.authtiming.test.ts",
-    "src/runtime/__tests__/profileApplication.basics.test.ts",
-    "src/runtime/__tests__/profileApplication.issue2916.bun.test.ts",
-    "src/runtime/__tests__/profileApplication.unavailableProvider.test.ts",
-    "src/runtime/__tests__/providerManagerAdoption.behavior.test.ts",
-    "src/runtime/assembleCliProviderRuntime.test.ts",
-    "src/runtime/ephemeralSettings.mediaPdf.test.ts",
-    "src/runtime/isolatedRuntimeDefaultPointer.behavior.test.ts",
-    "src/runtime/profileSnapshot.test.ts",
-    "src/runtime/providerSwitch.spec.ts",
-    "src/runtime/runtimeAccessors.spec.ts",
     "src/tokenizers/Gpt56O200kPromptEstimator.test.ts",
     "src/tokenizers/Gpt56ProviderUsageParity.test.ts",
     "src/tokenizers/claude/claudeCalibrationGate.test.ts",

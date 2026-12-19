@@ -171,7 +171,10 @@ export interface ProviderClientConfig {
 export async function createOpenAIClient(
   options: NormalizedGenerateChatOptions,
   clientConfig: ProviderClientConfig,
-  customFetch?: typeof fetch,
+  customFetch?: (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ) => Promise<Response>,
   logger: Pick<DebugLogger, 'debug'> = new DebugLogger(
     'llxprt:provider:openaivercel',
   ),
@@ -204,8 +207,8 @@ export async function createOpenAIClient(
 
   const headers = clientConfig.customHeaders;
   const fetchWithCompatibility = shouldForceSystemRole
-    ? createDeveloperRoleToSystemFetch(customFetch ?? fetch)
-    : customFetch;
+    ? createDeveloperRoleToSystemFetch(customFetch ?? options.invocation.fetch)
+    : (customFetch ?? options.invocation.fetch);
 
   // The @ai-sdk/openai factory validates `apiKey` via `loadApiKey`, which throws
   // `LoadAPIKeyError` for `undefined` before any request is made. The guard above
@@ -236,9 +239,15 @@ export async function createConfiguredModel(
   captureBuffer: CaptureBuffer,
   logger: DebugLogger,
 ): Promise<{ model: LanguageModel }> {
+  const dumpEnabled =
+    captureBuffer.dumpMode === 'on' || captureBuffer.dumpMode === 'error';
   const customFetch =
-    streamingEnabled && rsEnabled
-      ? createReasoningCaptureFetch(captureBuffer, logger)
+    (streamingEnabled && rsEnabled) || dumpEnabled
+      ? createReasoningCaptureFetch(
+          captureBuffer,
+          logger,
+          options.invocation.fetch,
+        )
       : undefined;
   const openaiProvider = await createOpenAIClient(
     options,

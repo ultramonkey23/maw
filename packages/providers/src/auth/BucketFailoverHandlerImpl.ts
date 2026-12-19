@@ -11,7 +11,6 @@
  */
 
 import {
-  flushRuntimeAuthScope,
   type OAuthToken,
   type OAuthTokenRequestMetadata,
 } from '@vybestack/llxprt-code-auth';
@@ -31,7 +30,27 @@ type BucketSwitchStage =
   | 'pass-2 switch'
   | 'pass-3 token re-check switch'
   | 'final pass-3 token re-check switch'
-  | 'pass-3 reauth';
+  | 'pass-3 reauth'
+  | 'transient revisit';
+
+/**
+ * Reasons that say nothing about whether the credential can serve: the send
+ * failed in transit (connection error, timeout, server error) or waited on a
+ * refresh lock. A throttle is not included: the slot already had its
+ * same-slot retries, and #4149 limits a throttled request to one visit per
+ * slot. Every other reason (quota, payment, auth, a missing or unrefreshable
+ * credential) holds for the rest of the request.
+ */
+const TRANSIENT_BUCKET_FAILURES: ReadonlySet<BucketFailureReason> = new Set([
+  'provider-failed',
+  'lock-wait-failed',
+]);
+
+function isTransientBucketFailure(
+  reason: BucketFailureReason | undefined,
+): boolean {
+  return reason !== undefined && TRANSIENT_BUCKET_FAILURES.has(reason);
+}
 
 type TriggerClassificationResult = {
   reason: BucketFailureReason;
@@ -57,6 +76,11 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
   private readonly oauthManager: BucketFailoverOAuthManagerLike;
   private readonly metadata?: OAuthTokenRequestMetadata;
   private triedBucketsThisSession: Set<string>;
+  private readonly revisitedBuckets = new Set<string>();
+  private readonly coolingBuckets: ReadonlySet<string>;
+  private lastSwitchWasRevisit = false;
+  /** Where this handler's cursor began; transient revisits start here. */
+  private startBucketIndex = 0;
   private ensureBucketsAuthInFlight: Promise<void> | null = null;
   private foregroundReauthInFlightByBucket = new Map<
     string,
@@ -71,6 +95,12 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
   private lastFailoverReasons: Record<string, BucketFailureReason> = {};
 
   private readonly configuredAuthRetryTimeoutMs: number;
+  /**
+   * A request-local handler walks its own cursor and never reads or writes the
+   * shared session bucket, so concurrent requests on one scope cannot move
+   * each other's slot. Slot bindings come from the request, not from here.
+   */
+  private readonly requestLocal: boolean;
 
   static readonly DEFAULT_AUTH_RETRY_TIMEOUT_MS = 30000;
 
@@ -79,8 +109,17 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
     provider: string,
     oauthManager: BucketFailoverOAuthManagerLike,
     metadata?: OAuthTokenRequestMetadata,
-    options?: { authRetryTimeoutMs?: number },
+    options?: {
+      authRetryTimeoutMs?: number;
+      requestLocalStart?: string;
+      /**
+       * Slots out of quota until a known reset, soonest reset first. They are
+       * tried only after every other slot, in this order.
+       */
+      coolingSlots?: readonly string[];
+    },
   ) {
+    this.coolingBuckets = new Set(options?.coolingSlots);
     this.buckets = buckets;
     this.currentBucketIndex = 0;
     this.provider = provider;
@@ -90,10 +129,27 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
     this.configuredAuthRetryTimeoutMs =
       options?.authRetryTimeoutMs ??
       BucketFailoverHandlerImpl.DEFAULT_AUTH_RETRY_TIMEOUT_MS;
+    this.requestLocal = options?.requestLocalStart !== undefined;
 
-    // Align the handler state with any existing session override.
-    const sessionBucket = this.oauthManager.getSessionBucket(
+    if (options?.requestLocalStart !== undefined) {
+      const start = this.buckets.indexOf(options.requestLocalStart);
+      this.currentBucketIndex = start >= 0 ? start : 0;
+    } else {
+      this.alignWithSessionBucket();
+    }
+    this.startBucketIndex = this.currentBucketIndex;
+
+    logger.debug('BucketFailoverHandler initialized', {
       provider,
+      bucketCount: buckets.length,
+      buckets,
+    });
+  }
+
+  /** Align the handler state with any existing session override. */
+  private alignWithSessionBucket(): void {
+    const sessionBucket = this.oauthManager.getSessionBucket(
+      this.provider,
       this.metadata,
     );
     if (sessionBucket) {
@@ -103,18 +159,22 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
       }
     } else if (this.buckets.length > 0) {
       // Default to the first configured bucket for this session.
-      this.oauthManager.setSessionBucket(
-        provider,
-        this.buckets[0],
-        this.metadata,
-      );
+      this.writeAttemptBucket(this.buckets[0]);
     }
+  }
 
-    logger.debug('BucketFailoverHandler initialized', {
-      provider,
-      bucketCount: buckets.length,
-      buckets,
-    });
+  /**
+   * Internal slot writes go through the owner's attempt channel when it has
+   * one, so they are never mistaken for a user's manual starting slot.
+   */
+  private writeAttemptBucket(bucket: string): void {
+    if (this.requestLocal) return;
+    const owner = this.oauthManager;
+    if (owner.setAttemptBucket !== undefined) {
+      owner.setAttemptBucket(this.provider, bucket, this.metadata);
+      return;
+    }
+    owner.setSessionBucket(this.provider, bucket, this.metadata);
   }
 
   /**
@@ -161,7 +221,9 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
   private async tryFailoverInternal(
     context?: FailoverContext,
   ): Promise<boolean> {
-    this.lastFailoverReasons = {};
+    // A slot that already rejected this request keeps the reason it failed
+    // with; only a slot nobody classified is reported as skipped.
+    this.lastFailoverReasons = this.reasonsOfTriedBuckets();
     const authRetryTimeoutMs =
       context?.authRetryTimeoutMs ?? this.configuredAuthRetryTimeoutMs;
     this.syncCursorFromSession(context?.signal);
@@ -171,6 +233,9 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
       logger.debug('No current bucket to classify');
       return false;
     }
+
+    if (this.requestLocal)
+      return this.rotateRequestSlot(currentBucket, context);
 
     const classification = await this.classifyTriggeringBucket(
       currentBucket,
@@ -200,7 +265,89 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
     return false;
   }
 
+  unvisitedAlternativeCount(): number {
+    const current = this.getCurrentBucket();
+    return this.buckets.filter(
+      (slot) => slot !== current && !this.triedBucketsThisSession.has(slot),
+    ).length;
+  }
+
+  /** Whether the most recent switch went back to a slot this request already tried. */
+  lastSwitchRevisited(): boolean {
+    return this.lastSwitchWasRevisit;
+  }
+
+  private rotateRequestSlot(
+    current: string,
+    context?: FailoverContext,
+  ): boolean {
+    this.recordTriggeringBucket(
+      current,
+      context?.triggeringReason ?? 'no-token',
+    );
+    this.lastSwitchWasRevisit = false;
+    const fresh =
+      this.nextUntriedSlot((slot) => !this.coolingBuckets.has(slot)) ??
+      [...this.coolingBuckets].find(
+        (slot) => !this.triedBucketsThisSession.has(slot),
+      );
+    if (fresh !== undefined)
+      return this.switchToBucket(fresh, 'pass-2 switch', context?.signal);
+    return this.revisitTransientSlot(current, context?.signal);
+  }
+
+  private nextUntriedSlot(
+    eligible: (slot: string) => boolean,
+  ): string | undefined {
+    for (let offset = 1; offset < this.buckets.length; offset++) {
+      const candidate =
+        this.buckets[(this.currentBucketIndex + offset) % this.buckets.length];
+      if (!this.triedBucketsThisSession.has(candidate) && eligible(candidate))
+        return candidate;
+    }
+    return undefined;
+  }
+
+  /**
+   * Every slot has been tried. A slot that failed only transiently (a
+   * connection error, a server error, a lock wait) gets one more send in this
+   * request, starting from the slot the request began on, so a live
+   * credential is not written off because of a blip while the others are
+   * out of quota. Each slot is revisited at most once, which keeps the
+   * request from bouncing between slots.
+   */
+  private revisitTransientSlot(
+    current: string,
+    signal: AbortSignal | undefined,
+  ): boolean {
+    for (let offset = 0; offset < this.buckets.length; offset++) {
+      const candidate =
+        this.buckets[(this.startBucketIndex + offset) % this.buckets.length];
+      if (
+        candidate !== current &&
+        !this.revisitedBuckets.has(candidate) &&
+        isTransientBucketFailure(this.lastFailoverReasons[candidate])
+      ) {
+        this.revisitedBuckets.add(candidate);
+        this.lastSwitchWasRevisit = true;
+        return this.switchToBucket(candidate, 'transient revisit', signal);
+      }
+    }
+    return false;
+  }
+
+  private reasonsOfTriedBuckets(): Record<string, BucketFailureReason> {
+    const retained: Record<string, BucketFailureReason> = {};
+    for (const [bucket, reason] of Object.entries(this.lastFailoverReasons)) {
+      if (this.triedBucketsThisSession.has(bucket) && reason !== 'skipped') {
+        retained[bucket] = reason;
+      }
+    }
+    return retained;
+  }
+
   private syncCursorFromSession(signal: AbortSignal | undefined): void {
+    if (this.requestLocal) return;
     const sessionBucket = this.oauthManager.getSessionBucket(
       this.provider,
       this.metadata,
@@ -429,7 +576,7 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
     }
     this.triedBucketsThisSession.add(bucket);
     try {
-      this.oauthManager.setSessionBucket(this.provider, bucket, this.metadata);
+      this.writeAttemptBucket(bucket);
     } catch (setError) {
       logger.warn(`Failed to set session bucket during ${stage}: ${setError}`);
     }
@@ -651,10 +798,10 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
       );
 
       // @fix issue1658
-      // After a successful foreground reauth, eagerly authenticate any
-      // remaining unauthenticated buckets so subsequent failovers do not
-      // trigger additional mid-turn browser prompts. Best-effort: a failure
-      // here must not block the already-successful primary reauth.
+      // Prepare the remaining buckets now so later failovers do not trigger
+      // additional mid-turn browser prompts. Best-effort: a failure here must
+      // not block the already-successful primary reauth.
+      if (isAborted(signal)) return true;
       try {
         await this.ensureBucketsAuthenticated();
       } catch (eagerAuthError) {
@@ -766,6 +913,8 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
    */
   resetSession(): void {
     this.triedBucketsThisSession.clear();
+    this.revisitedBuckets.clear();
+    this.lastSwitchWasRevisit = false;
     logger.debug('Bucket failover session reset', {
       provider: this.provider,
     });
@@ -776,13 +925,12 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
    */
   reset(): void {
     this.currentBucketIndex = 0;
+    this.startBucketIndex = 0;
     this.triedBucketsThisSession.clear();
+    this.revisitedBuckets.clear();
+    this.lastSwitchWasRevisit = false;
     if (this.buckets.length > 0) {
-      this.oauthManager.setSessionBucket(
-        this.provider,
-        this.buckets[0],
-        this.metadata,
-      );
+      this.writeAttemptBucket(this.buckets[0]);
     }
     logger.debug('Bucket failover handler reset', {
       provider: this.provider,
@@ -801,14 +949,5 @@ export class BucketFailoverHandlerImpl implements BucketFailoverHandler {
 
   getAuthRetryTimeoutMs(): number {
     return this.configuredAuthRetryTimeoutMs;
-  }
-
-  /**
-   * Invalidate the auth cache for a runtime, forcing fresh keychain reads.
-   * Called at turn boundaries and after auth errors.
-   */
-  invalidateAuthCache(runtimeId: string): void {
-    flushRuntimeAuthScope(runtimeId);
-    logger.debug('Auth cache invalidated for runtime', { runtimeId });
   }
 }

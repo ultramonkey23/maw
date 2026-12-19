@@ -4,13 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import dns from 'node:dns';
-import { type Config, setGitStatsService } from '@vybestack/llxprt-code-core';
-import { DebugLogger, debugLogger } from '@vybestack/llxprt-code-telemetry';
-import type { SettingsService } from '@vybestack/llxprt-code-settings';
-import { loadProfileByName } from '@vybestack/llxprt-code-providers/runtime.js';
 import {
-  preflightAgentActivation,
+  type RuntimeProviderManager,
+  type Config,
+} from '@vybestack/llxprt-code-core';
+
+import dns from 'node:dns';
+import { DebugLogger, debugLogger } from '@vybestack/llxprt-code-telemetry';
+import {
+  type AgentProfileApplication,
+  type AgentActivationOperation,
   type ProviderActivationIntent,
   type ActivationPreflightToken,
 } from '@vybestack/llxprt-code-agents';
@@ -19,17 +22,16 @@ import { validateDnsResolutionOrder } from './cliBootstrap.js';
 import type { LoadedSettings } from './config/settings.js';
 import type { ParsedCliArgs } from './cliBootstrap.js';
 
-export type CliProviderManager = NonNullable<
-  ReturnType<Config['getProviderManager']>
->;
+export type CliProviderManager = RuntimeProviderManager;
 
 /**
  * Compute the merged model params (profile + CLI) that should be applied
- * before the first request for the configured provider.
+ * before the first request for the configured provider. A `--provider`
+ * override replaces the profile's provider/model selection but not its model
+ * params (`prepareProfileForApplication`, config/profileResolution.ts).
  */
 export function collectProviderModelParams(
   config: Config,
-  argv: ParsedCliArgs,
 ): Record<string, unknown> {
   const configWithParams = config as Config & {
     _profileModelParams?: Record<string, unknown>;
@@ -37,7 +39,7 @@ export function collectProviderModelParams(
   };
   const mergedModelParams: Record<string, unknown> = {};
 
-  if (!argv.provider && configWithParams._profileModelParams) {
+  if (configWithParams._profileModelParams) {
     Object.assign(mergedModelParams, configWithParams._profileModelParams);
   }
   if (configWithParams._cliModelParams) {
@@ -121,7 +123,7 @@ function buildActivationCliOverrides(
  * construction, changing the observable process lifecycle.
  *
  * The CLI builds a DECLARATIVE {@link ProviderActivationIntent} and calls the
- * public {@link preflightAgentActivation} agent-bootstrap entrypoint (#2378).
+ * agents-owned bootstrap operation’s preflight method (#2378).
  * The CLI does NOT import or execute the runtime activation primitive
  * (`executeProviderActivation`) directly; preflight owns that internally and
  * returns the typed declarative result. The SAME Config is later adopted by
@@ -136,8 +138,9 @@ export interface ConfiguredProviderActivationResult {
 
 export async function activateConfiguredProvider(
   config: Config,
-  providerManager: CliProviderManager,
+  providerManager: Pick<CliProviderManager, 'getActiveProviderName'>,
   argv: ParsedCliArgs,
+  operation: Pick<AgentActivationOperation, 'preflight'>,
 ): Promise<ConfiguredProviderActivationResult> {
   const configProvider = config.getProvider();
   const cliModelOverride = (config as Config & { _cliModelOverride?: string })
@@ -155,13 +158,13 @@ export async function activateConfiguredProvider(
     cliModelOverride.trim().length > 0
       ? { model: cliModelOverride.trim() }
       : {}),
-    modelParams: collectProviderModelParams(config, argv),
+    modelParams: collectProviderModelParams(config),
     cliOverrides: buildActivationCliOverrides(config, argv),
     authMode: 'auto',
   };
   let result;
   try {
-    result = await preflightAgentActivation(config, intent);
+    result = await operation.preflight(intent);
   } catch (error) {
     const bootstrapLogger = new DebugLogger('llxprt:bootstrap');
     bootstrapLogger.error(
@@ -185,13 +188,14 @@ export async function activateConfiguredProvider(
  */
 export async function reapplyBootstrapProfile(
   argv: ParsedCliArgs,
-  runtimeSettingsService: SettingsService,
+  readCurrentProfileName: () => string | null,
+  loadProfile: AgentProfileApplication['load'],
 ): Promise<void> {
   const envProfile = process.env.LLXPRT_BOOTSTRAP_PROFILE;
   const bootstrapProfileName =
     argv.profileLoad?.trim() ??
     (typeof envProfile === 'string' ? envProfile.trim() : '');
-  const currentProfileName = runtimeSettingsService.getCurrentProfileName();
+  const currentProfileName = readCurrentProfileName();
   if (
     argv.provider ||
     bootstrapProfileName === '' ||
@@ -200,7 +204,7 @@ export async function reapplyBootstrapProfile(
     return;
   }
   try {
-    await loadProfileByName(bootstrapProfileName);
+    await loadProfile(bootstrapProfileName);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     debugLogger.warn(
@@ -218,38 +222,31 @@ export async function configureProvidersAndServices(
   config: Config,
   settings: LoadedSettings,
   argv: ParsedCliArgs,
-  runtimeSettingsService: SettingsService,
-): Promise<CliProviderManager> {
-  const providerManager = config.getProviderManager();
-  if (!providerManager) {
-    throw new Error(
-      '[cli] Provider manager should have been initialized by loadCliConfig',
-    );
-  }
+  readCurrentProfileName: () => string | null,
+  loadProfile: AgentProfileApplication['load'],
+): Promise<void> {
+  await reapplyBootstrapProfile(argv, readCurrentProfileName, loadProfile);
 
-  await reapplyBootstrapProfile(argv, runtimeSettingsService);
-
-  if (config.getConversationLoggingEnabled()) {
-    const gitStatsService = new GitStatsServiceImpl(config);
-    setGitStatsService(gitStatsService);
-  }
+  config.setGitStatsService(
+    config.getConversationLoggingEnabled()
+      ? new GitStatsServiceImpl(config)
+      : null,
+  );
 
   dns.setDefaultResultOrder(
     validateDnsResolutionOrder(settings.merged.dnsResolutionOrder),
   );
-
-  return providerManager;
 }
 
 /** Connect the IDE companion client when IDE mode is enabled. */
-export async function connectIdeClientIfEnabled(config: Config): Promise<void> {
-  if (!config.getIdeMode()) {
+export async function connectIdeClientIfEnabled(
+  readIdeMode: () => boolean,
+  connectIdeClient: () => Promise<void>,
+): Promise<void> {
+  if (!readIdeMode()) {
     return;
   }
-  const ideClient = config.getIdeClient();
-  if (ideClient) {
-    await ideClient.connect();
-  }
+  await connectIdeClient();
 }
 
 /**
@@ -258,8 +255,12 @@ export async function connectIdeClientIfEnabled(config: Config): Promise<void> {
  * never throws or produces an unhandled rejection, but logs failures so they
  * are observable.
  */
-export function ensureAcpProviderActivated(config: Config): void {
-  const providerManagerForAcp = config.getProviderManager();
+export function ensureAcpProviderActivated(
+  config: Config,
+  providerManagerForAcp:
+    | Pick<RuntimeProviderManager, 'hasActiveProvider' | 'setActiveProvider'>
+    | undefined,
+): void {
   const configProvider = config.getProvider();
   if (!configProvider || !providerManagerForAcp) {
     return;

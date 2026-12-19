@@ -20,7 +20,11 @@ import * as fs from 'node:fs';
 import { getIdeProcessInfo } from './process-utils.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { detectIde, IDE_DEFINITIONS } from './detect-ide.js';
+import {
+  detectIde,
+  IDE_DEFINITIONS,
+  terminalAnnouncesSupportedIde,
+} from './detect-ide.js';
 import * as os from 'node:os';
 
 const realProcessUtilsModule = { ...(await import('./process-utils.js')) };
@@ -218,13 +222,18 @@ describe('IdeClient connection lifecycle isolation', () => {
   let createdFakes: FakeClientController[];
 
   beforeEach(async () => {
-    (IdeClient as unknown as { instance: IdeClient | undefined }).instance =
-      undefined;
+    IdeClient.resetInstance();
     process.env['LLXPRT_CODE_IDE_WORKSPACE_PATH'] = '/test/workspace';
     delete process.env['LLXPRT_CODE_IDE_SERVER_PORT'];
     delete process.env['LLXPRT_CODE_IDE_AUTH_TOKEN'];
 
     vi.spyOn(process, 'cwd').mockReturnValue('/test/workspace/sub-dir');
+    // These cases connect from inside an IDE terminal.
+    (
+      terminalAnnouncesSupportedIde as Mock<
+        typeof terminalAnnouncesSupportedIde
+      >
+    ).mockReturnValue(true);
     (detectIde as Mock<typeof detectIde>).mockReturnValue(
       IDE_DEFINITIONS.vscode,
     );
@@ -642,6 +651,46 @@ describe('IdeClient connection lifecycle isolation', () => {
     expect(ideContext.getIdeContext()?.workspaceState?.isTrusted).toBe(true);
 
     ideClient.removeTrustChangeListener(throwingListener);
+  });
+
+  it('throwing context observer cannot block denied-trust commit or delivery, and its error is surfaced', async () => {
+    const connectPromise = ideClient.connect();
+    await flushAsync();
+    const fake = createdFakes[0];
+    await driveSuccess(fake, { workspaceState: { isTrusted: true } });
+    await connectPromise;
+    expect(ideClient.getWorkspaceTrust()).toBe(true);
+
+    const observerFailure = new Error('context observer exploded');
+    const trustTransitions: Array<boolean | undefined> = [];
+    const trustListener = (isTrusted: boolean | undefined) => {
+      trustTransitions.push(isTrusted);
+    };
+    const contextsSeenByOtherObserver: Array<boolean | undefined> = [];
+    const throwingObserver = () => {
+      throw observerFailure;
+    };
+    const otherObserver = (
+      context: { workspaceState?: { isTrusted?: boolean } } | undefined,
+    ) => {
+      contextsSeenByOtherObserver.push(context?.workspaceState?.isTrusted);
+    };
+    ideClient.addTrustChangeListener(trustListener);
+    ideClient.addContextChangeListener(throwingObserver);
+    ideClient.addContextChangeListener(otherObserver);
+
+    expect(() =>
+      fake.fireContextNotification({ workspaceState: { isTrusted: false } }),
+    ).toThrow(observerFailure);
+
+    expect(ideClient.getWorkspaceTrust()).toBe(false);
+    expect(trustTransitions).toStrictEqual([false]);
+    expect(contextsSeenByOtherObserver).toStrictEqual([false]);
+    expect(ideClient.getIdeContext()?.workspaceState?.isTrusted).toBe(false);
+
+    ideClient.removeTrustChangeListener(trustListener);
+    ideClient.removeContextChangeListener(throwingObserver);
+    ideClient.removeContextChangeListener(otherObserver);
   });
 
   it('stale disconnect with multiple old diffs does not closeDiff a new-lifecycle diff through the new client', async () => {

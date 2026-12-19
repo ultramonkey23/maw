@@ -1,16 +1,54 @@
+import type { BucketAuthConsentRequest } from './auth-consent-contract.js';
+export type { BucketAuthConsentRequest } from './auth-consent-contract.js';
+import type { AgentSessionAuthentication } from './control/session-authentication.js';
+import type { AgentProviderFileOperations } from './provider-file-domain.js';
+import type { AgentModelParametersControl } from './model-parameters.js';
+import type { AgentSettingsControl } from './control/settings-control.js';
+import type { AgentToolFormatControl } from './control/tool-format-control.js';
+import type { SessionProviderReads } from './session-provider-reads.js';
+import type { RoutingRequestSnapshot } from '@vybestack/llxprt-code-core/runtime/contracts/index.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+import type { ImageOperationRunner } from '@vybestack/llxprt-code-core/services/image/imageCapability.js';
+import type {
+  SessionStartSource,
+  SessionEndReason,
+} from '@vybestack/llxprt-code-core/hooks/types.js';
+import type {
+  ProfileDefinitionReads,
+  ProfileDefinitionWrites,
+  SubagentDefinitionReads,
+  SubagentDefinitionWrites,
+  WorkspaceCheckpointOperations,
+  ChronologyTraceEntry,
+  RecordingIntegration,
+} from '@vybestack/llxprt-code-core';
+import type { DiscoveredMCPPrompt } from '@vybestack/llxprt-code-mcp';
+import type {
+  WorkspaceIgnoreOperations,
+  WorkspaceSearchOperations,
+  WorkspaceTextOperations,
+} from '@vybestack/llxprt-code-core/services/workspace-filesystem-owner.js';
 /**
  * @plan:PLAN-20260617-COREAPI.P05
  * @requirement:REQ-001, REQ-017
  * @plan:PLAN-20260621-COREAPIREMED.P06
  */
+import type { AgentIdeControl } from './ide-control-contract.js';
+export type { AgentIdeControl } from './ide-control-contract.js';
 
-import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { ChildToolDisplayCallbacks } from '../session/childToolDisplay.js';
+import type { Profile } from '@vybestack/llxprt-code-settings';
+import type { AgentProfileApplication } from './profileApplicationAssembly.js';
+import type { AgentExecutionCoordinator } from './agentExecutionCoordinator.js';
+
+import type { SessionRecordingEvent } from './control/recordSessionEvent.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { AgentInput, GenerateOptions } from './generation-options.js';
+export type { AgentInput, GenerateOptions } from './generation-options.js';
 import type {
   ApprovalMode,
   MCPServerConfig,
 } from '@vybestack/llxprt-code-core/config/config.js';
-import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 import type {
   HookEventName,
   HookInput,
@@ -25,10 +63,17 @@ import type {
   OutputUpdateHandler,
   ToolCallsUpdateHandler,
 } from '@vybestack/llxprt-code-core/scheduler/types.js';
-import type { PolicyDecision } from '@vybestack/llxprt-code-core';
-// @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-004 @pseudocode agents-projection.md line 95
-import type { McpOAuthStatus } from '@vybestack/llxprt-code-core';
-import type { EditorCallbacks } from './config-types.js';
+import type {
+  RuntimeModel,
+  ApiKeyUpdateResult,
+  PolicyDecision,
+  DiscoveredMCPResource,
+  ContinueTarget,
+  // @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-004 @pseudocode agents-projection.md line 95
+  McpOAuthStatus,
+} from '@vybestack/llxprt-code-core';
+import type { ToolCallRequestInfo } from '@vybestack/llxprt-code-core/core/turn.js';
+import type { BrowserListing, EditorCallbacks } from './config-types.js';
 import type {
   AgentEvent,
   AgentToolCall,
@@ -37,17 +82,14 @@ import type {
   ToolUpdate,
 } from './event-types.js';
 
+import type { SessionStats, CompressionResult } from './agentMetrics.js';
+import type { SessionMetricOperations } from '@vybestack/llxprt-code-telemetry';
+export type { SessionStats, CompressionResult } from './agentMetrics.js';
+
 export type Unsubscribe = () => void;
 
 export type AgentMessage = IContent;
 export type AgentHistoryItem = IContent;
-
-export type AgentInput =
-  | string
-  | readonly ContentBlock[]
-  | Readonly<{ readonly text: string; readonly role?: 'user' | 'system' }>
-  | IContent
-  | readonly IContent[];
 
 export type McpDiscoveryMode = 'await' | 'skip';
 
@@ -77,49 +119,12 @@ export interface TurnOptions {
   readonly mcpDiscovery?: McpDiscoveryMode;
 }
 
-export interface GenerateOptions {
-  readonly model?: string;
-  readonly config?: Readonly<Record<string, unknown>>;
-  readonly signal?: AbortSignal;
-  readonly promptId?: string;
-  readonly readHistory?: boolean;
-  readonly writeHistory?: boolean;
-}
-
-export interface SessionStats {
-  readonly promptTokens: number;
-  readonly candidateTokens: number;
-  readonly totalTokens: number;
-  readonly cachedTokens: number;
-  readonly contextWindowSize: number;
-  readonly contextWindowUsed: number;
-  readonly turnCount: number;
-  readonly apiRequests: number;
-  readonly apiErrors: number;
-  readonly toolCalls: number;
-  readonly toolSuccesses: number;
-  readonly toolFailures: number;
-  readonly toolCancellations: number;
-  readonly totalApiLatencyMs: number;
-  readonly totalToolDurationMs: number;
-  readonly completeTokensPerMinute: number;
-  readonly agentActiveTimeMs: number;
-  readonly sessionWallMs: number;
-}
-
 export interface AgentResult {
   readonly text: string;
   readonly toolCalls: readonly AgentToolCall[];
   readonly finishReason: DoneReason;
   readonly error?: AgentError;
   readonly usage?: SessionStats;
-}
-
-export interface CompressionResult {
-  readonly status: 'compressed' | 'skipped' | 'failed' | 'noop';
-  readonly originalTokenCount?: number;
-  readonly newTokenCount?: number;
-  readonly promptId?: string;
 }
 
 export interface ProviderInfo {
@@ -171,6 +176,8 @@ export type AgentOAuthUIEvent =
  * `agent.setProvider(name, model, opts)`.
  */
 export interface AgentProviderSwitchOptions {
+  readonly preserveEphemerals?: string[];
+  readonly skipModelDefaults?: boolean;
   /** When true, initiate OAuth automatically for providers that require it. */
   readonly autoOAuth?: boolean;
   /**
@@ -253,6 +260,7 @@ export interface McpServerInfo {
   readonly status:
     | 'connected'
     | 'connecting'
+    | 'disconnecting'
     | 'disconnected'
     | 'error'
     | 'disabled';
@@ -563,6 +571,24 @@ export interface AgentDisplayCallbacks {
 }
 
 export interface AgentToolControl {
+  subscribeChildTools(callbacks: ChildToolDisplayCallbacks): Unsubscribe;
+  /**
+   * Opens an Agent-owned client execution channel. Completion and history
+   * recording remain fixed for its lifetime; rendering subscriptions are
+   * removable. Release cancels and joins work without disposing borrowed state.
+   */
+  openClientChannel(
+    onComplete?: (calls: CompletedToolCall[]) => void | Promise<void>,
+  ): {
+    readonly ready: Promise<void>;
+    schedule(
+      request: ToolCallRequestInfo | ToolCallRequestInfo[],
+      signal: AbortSignal,
+    ): Promise<void>;
+    cancelAll(): void;
+    subscribe(callbacks: AgentDisplayCallbacks): Unsubscribe;
+    release(): Promise<void>;
+  };
   /**
    * Returns a frozen snapshot of every registered tool projected to
    * {@link ToolInfo} (name, displayName, description, parametersSchema,
@@ -570,6 +596,10 @@ export interface AgentToolControl {
    * for UI consumers (see #2376).
    */
   list(): readonly ToolInfo[];
+  describeConfiguration(): {
+    registered: Array<{ displayName: string }>;
+    unregistered: Array<{ displayName: string; reason?: string }>;
+  };
   /**
    * Named-tool lookup; returns the matching {@link AgentToolHandle} or
    * `undefined` when no tool is registered under `name`.
@@ -605,7 +635,13 @@ export interface AgentToolControl {
 }
 
 export interface AgentMcpControl {
+  listPrompts(server: string): DiscoveredMCPPrompt[];
+  listResources(): DiscoveredMCPResource[];
+  subscribeStatus(listener: () => void): Unsubscribe;
+  findResource(identifier: string): DiscoveredMCPResource | undefined;
+  readResource(server: string, uri: string): Promise<unknown>;
   listServers(): readonly McpServerInfo[];
+  listBlockedServers(): readonly McpBlockedServer[];
   status(): McpStatus;
   toolsByServer(): Readonly<Record<string, readonly ToolInfo[]>>;
   auth(server: string): Promise<McpServerAuthStatus>;
@@ -630,7 +666,10 @@ export interface AgentMcpControl {
    */
   reload(): Promise<void>;
   // @plan:PLAN-20260622-COREAPIGAP.P14 @requirement:REQ-006
-  authenticate(server: string): Promise<McpServerAuthStatus>;
+  authenticate(
+    server: string,
+    onDisplayMessage?: (message: string) => void,
+  ): Promise<McpServerAuthStatus>;
   // @plan:PLAN-20260622-COREAPIGAP.P14 @requirement:REQ-006
   details(opts?: McpDetailsOptions): Promise<McpDetailStatus>;
 }
@@ -647,7 +686,7 @@ export interface AgentAuthKeysControl {
   setRaw(
     apiKey: string | null,
     opts?: { readonly provider?: string },
-  ): Promise<void>;
+  ): Promise<ApiKeyUpdateResult>;
   setKeyFile(
     path: string | null,
     opts?: { readonly provider?: string },
@@ -655,6 +694,10 @@ export interface AgentAuthKeysControl {
 }
 
 export interface AgentAuthControl {
+  subscribeBucketConsent(
+    listener: (request: BucketAuthConsentRequest) => void,
+  ): Unsubscribe;
+  respondToBucketConsent(correlationId: string, confirmed: boolean): void;
   login(provider: string, opts?: { readonly bucket?: string }): Promise<void>;
   logout(
     provider: string,
@@ -677,15 +720,6 @@ export interface AgentAuthControl {
   listBucketStatuses(provider: string): Promise<readonly AuthBucketStatus[]>;
 }
 
-export interface AgentIdeControl {
-  current(): IdeInfo | null;
-  detected(): readonly IdeInfo[];
-  trust(name: string): Promise<void>;
-  status(): IdeStatus;
-  openEditor(): Promise<void>;
-  closeEditor(): Promise<void>;
-}
-
 export interface AgentSessionControl {
   /**
    * Resumes a previously recorded session (by 'latest' or a session
@@ -701,24 +735,71 @@ export interface AgentSessionControl {
    */
   resume(
     target: 'latest' | string,
-    options?: { readonly prefix?: boolean },
+    options?: {
+      readonly prefix?: boolean;
+      readonly startup?: boolean;
+      readonly onStartupRestoreFailure?: (
+        sessionId: string,
+        reason: string,
+      ) => void;
+    },
   ): Promise<readonly AgentHistoryItem[]>;
   /** Creates a durable branch point in the active recording. */
-  createCheckpoint(name: string): Promise<CheckpointInfo>;
+  createCheckpoint(
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<CheckpointInfo>;
+  /** Durably removes the last N human-led turns and updates the live history. */
+  restoreTurns(turns: number): Promise<{
+    readonly remainingHistory: readonly AgentHistoryItem[];
+    readonly itemsRemoved: number;
+  }>;
+  /** Native values only; chronology and media references are preserved. */
+  readHistorySnapshot(): {
+    readonly messages: IContent[];
+    readonly chronology: ChronologyTraceEntry[];
+  } | null;
+  isHistoryInitialized(): boolean;
+  readInitializedHistory(): readonly IContent[] | null;
+  replaceHistory(history: readonly IContent[]): Promise<void>;
+  subscribeHistoryTokens(publish: (count: number) => void): Unsubscribe;
+  attachRecordingHistory(recording: RecordingIntegration): void;
+  connectRecordingHistory(
+    readRecording: () => RecordingIntegration | null,
+  ): Unsubscribe;
+  /** Reads live conversation history through the session owner. */
+  getHistory(): Promise<readonly AgentHistoryItem[]>;
+  /**
+   * Durably clears non-initial turns and updates the live history.
+   */
+  clearHistory(): Promise<void>;
+  startNewSession(): Promise<void>;
+  getSessionId(): string;
   /** Creates and activates a self-contained child session from a checkpoint. */
   forkFromCheckpoint(ref: string): Promise<SessionInfo>;
   /** Lists live recording-native checkpoints in the current project. */
   listCheckpoints(): Promise<readonly CheckpointInfo[]>;
   /** Renames a checkpoint reference while preserving its branch point. */
-  renameCheckpoint(ref: string, name: string): Promise<void>;
+  renameCheckpoint(
+    ref: string,
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<void>;
   /** Tombstones a checkpoint reference without deleting existing children. */
   deleteCheckpoint(ref: string): Promise<void>;
   /** Assigns a project-unique name to the active living session. */
-  nameCurrentSession(name: string): Promise<void>;
+  nameCurrentSession(
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<void>;
   /** Activates a living session or forks a child from a checkpoint. */
   resumeSession(ref: string): Promise<SessionInfo>;
   /** Lists living recording sessions in the current project. */
   listSessions(): Promise<readonly SessionInfo[]>;
+  /** Lists browser targets with source paths and checkpoint identities. */
+  listBrowserTargets(): Promise<readonly ContinueTarget[]>;
+  /** Browser targets plus the recordings discovery skipped as unreadable. */
+  listBrowserTargetsDetailed(): Promise<BrowserListing>;
   /** Deletes a non-active session when no live checkpoint references block it. */
   deleteSession(ref: string): Promise<void>;
   /** Exports a living session and every reachable media object to a portable package. */
@@ -727,9 +808,15 @@ export interface AgentSessionControl {
   importSession(packageDirectory: string): Promise<SessionInfo>;
   setRecording(state: SessionRecordingState): Promise<void>;
   getRecording(): SessionRecordingState;
+  /** Flushes the active recording and its pending history persistence. */
+  flushRecording(): Promise<void>;
+  /** Records and durably flushes a provider, directory, or session event. */
+  recordRecordingEvent(event: SessionRecordingEvent): Promise<void>;
+  getRecordingTitle(): string | null | undefined;
+  recordRecordingTitle(title: string | null): Promise<void>;
 }
 
-export interface AgentProfileControl {
+export interface AgentProfileControl extends AgentProfileApplication {
   list(): readonly ProfileSummary[];
   get(name: string): ProfileDetail | undefined;
   create(
@@ -748,12 +835,25 @@ export interface AgentSessionStartResult {
   readonly additionalContext?: string;
 }
 
+export type HookExecutionPhase =
+  | {
+      readonly phase: 'start';
+      readonly eventName: string;
+      readonly correlationId: string;
+    }
+  | { readonly phase: 'end'; readonly correlationId: string };
+
 export interface AgentHookControl {
+  subscribeExecutionPhase(
+    listener: (phase: HookExecutionPhase) => void,
+  ): Unsubscribe;
   onHookExecution(
     cb: (req: HookExecutionRequest, resp: HookExecutionResponse) => void,
   ): Unsubscribe;
-  triggerSessionStart(): Promise<AgentSessionStartResult>;
-  triggerSessionEnd(): Promise<void>;
+  triggerSessionStart(
+    source?: SessionStartSource,
+  ): Promise<AgentSessionStartResult>;
+  triggerSessionEnd(reason?: SessionEndReason): Promise<void>;
   clear(): void;
   // @plan:PLAN-20260622-COREAPIGAP.P10 @requirement:REQ-004
   listHooks(): readonly HookInfo[];
@@ -796,6 +896,7 @@ export interface PolicyRuleView {
  * @requirement:REQ-002
  */
 export interface AgentPolicyControl {
+  reloadUserRules(mode: ApprovalMode): Promise<void>;
   getRules(): readonly PolicyRuleView[];
   getDefaultDecision(): PolicyDecision;
   isNonInteractive(): boolean;
@@ -848,6 +949,10 @@ export type AgentTaskInfo = AgentSubagentTaskInfo | AgentShellJobInfo;
  * @requirement:REQ-003
  */
 export interface AgentTasksControl {
+  subscribeNotifications(
+    isBusy: () => boolean,
+    deliver: (message: string) => Promise<void | 'deferred'>,
+  ): (() => void) & { drain(): Promise<void>; schedule(): void };
   list(): readonly AgentTaskInfo[];
   listRunning(): readonly AgentTaskInfo[];
   get(id: string): AgentTaskInfo | undefined;
@@ -896,7 +1001,7 @@ export interface SkillInfo {
 }
 
 /**
- * Skills query/reload operations (REQ-013). Backed by Config.getSkillManager()
+ * Skills query/reload operations (REQ-013). Backed by workspace skill operations
  * so clients no longer need raw Config for skill queries.
  * @plan:PLAN-20260626-RUNTIMEBOUNDARY.P03
  */
@@ -913,7 +1018,16 @@ export interface AgentSkillsControl {
  * no longer need raw Config for workspace queries.
  * @plan:PLAN-20260626-RUNTIMEBOUNDARY.P04
  */
-export interface AgentWorkspaceControl {
+export interface AgentWorkspaceControl
+  extends WorkspaceIgnoreOperations,
+    WorkspaceSearchOperations,
+    WorkspaceTextOperations {
+  readonly checkpoints: WorkspaceCheckpointOperations;
+  readonly profileDefinitions: ProfileDefinitionReads;
+  readonly profileWrites: ProfileDefinitionWrites;
+  readonly subagentDefinitions: SubagentDefinitionReads;
+  readonly subagentWrites: SubagentDefinitionWrites;
+  containsPath(filePath: string): boolean;
   getDirectories(): readonly string[];
   addDirectory(path: string): void;
   getWorkingDirectory(): string;
@@ -954,7 +1068,35 @@ export interface AgentLspControl {
   status(): Promise<LspStatusSnapshot>;
 }
 
-export interface Agent {
+export interface Agent extends AgentProviderFileOperations {
+  readonly modelParameters: AgentModelParametersControl;
+  readonly settings: AgentSettingsControl;
+  readonly toolFormat: AgentToolFormatControl;
+  readonly providerReads: SessionProviderReads;
+  readonly sessionClient: {
+    readonly fetch: NetworkFetch;
+    readonly runImageOperation: ImageOperationRunner;
+    refreshAuth(authMethod?: string): Promise<void>;
+    publishTools(): Promise<void>;
+  };
+  captureProfile(): Profile;
+  saveProfileSnapshot(
+    name: string,
+    additionalConfig?: Partial<Profile>,
+  ): Promise<Profile>;
+  deleteProfileByName(name: string): Promise<void>;
+  getActiveProfileName(): string | null;
+  setDefaultProfileName(name: string | null): void;
+  getRuntimeDiagnosticsSnapshot(): {
+    providerName: string | null;
+    modelName: string | null;
+    profileName: string | null;
+    modelParams: Record<string, unknown>;
+    ephemeralSettings: Record<string, unknown>;
+    /** Redacted trace of this agent's recent routed requests, oldest first. */
+    routingRequests?: readonly RoutingRequestSnapshot[];
+  };
+
   chat(input: AgentInput, opts?: TurnOptions): Promise<AgentResult>;
   stream(input: AgentInput, opts?: TurnOptions): AsyncIterable<AgentEvent>;
 
@@ -973,6 +1115,9 @@ export interface Agent {
     options?: AgentProviderSwitchOptions,
   ): Promise<AgentProviderSwitchResult>;
   getProviderStatus(): ProviderStatus;
+  hasActiveProvider(): boolean;
+  getProviderContextLimit(): number | undefined;
+  listAvailableModels(provider?: string): Promise<RuntimeModel[]>;
   getModel(): string;
   setModel(model: string): Promise<void>;
   getCurrentSequenceModel(): string | null;
@@ -1008,7 +1153,6 @@ export interface Agent {
    * @plan:PLAN-20270110-ISSUE2378.P01
    * @requirement:REQ-2378-001
    */
-  getMessageBus(): MessageBus;
   /** @plan:PLAN-20260621-COREAPIREMED.P10 @requirement:REQ-002 */
   getEphemeralSetting(key: string): unknown;
   /** @plan:PLAN-20260621-COREAPIREMED.P10 @requirement:REQ-002 */
@@ -1020,11 +1164,18 @@ export interface Agent {
   clearModelParam(key: string): void;
 
   readonly profiles: AgentProfileControl;
+  /** Per-owner safe window for future revision-bearing profile commands. */
+  readonly execution: Pick<
+    AgentExecutionCoordinator,
+    'withSafeBoundary' | 'executeCommand'
+  >;
   readonly tools: AgentToolControl;
   readonly mcp: AgentMcpControl;
   readonly auth: AgentAuthControl;
+  readonly authentication: AgentSessionAuthentication;
   readonly ide: AgentIdeControl;
   readonly session: AgentSessionControl;
+  readonly metrics: SessionMetricOperations;
   readonly hooks: AgentHookControl;
   readonly policy: AgentPolicyControl;
   /** @plan:PLAN-20260622-COREAPIGAP.P08 @requirement:REQ-003 */
@@ -1052,6 +1203,7 @@ export interface Agent {
   getStats(): SessionStats;
   onStats(cb: (stats: SessionStats) => void): Unsubscribe;
 
+  /** Runs model hooks without a tool loop; history reads and writes are opt-in. */
   generate(input: AgentInput, opts?: GenerateOptions): Promise<string>;
   generateJson(
     contents: readonly AgentMessage[],

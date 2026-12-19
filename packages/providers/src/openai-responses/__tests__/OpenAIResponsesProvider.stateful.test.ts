@@ -35,6 +35,10 @@ import type { OAuthManager } from '@vybestack/llxprt-code-auth';
 import { createOpenAIResponsesAliasProvider } from '../../composition/aliasProviderFactory.js';
 import type { ProviderAliasEntry } from '../../composition/providerAliases.js';
 import { declaredMediaTransportCapabilities } from '../../providerMediaTransportCapabilities.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 const TEST_RUNTIME_ID = 'stateful-test-runtime';
 const originalFetch = global.fetch;
@@ -91,16 +95,20 @@ async function captureRequestBody(
   );
 
   const runtime = createProviderRuntimeContext({
-    settingsService: settings,
     runtimeId: TEST_RUNTIME_ID,
-    config: createRuntimeConfigStub(settings),
   });
 
   const invocation = createRuntimeInvocationContext({
-    runtime,
-    settings,
+    fetch: requestFetch,
+    runtimeId: runtime.runtimeId,
+    runtimeMetadata: runtime.metadata,
+
     providerName: provider.name,
-    ephemeralsSnapshot: ephemerals,
+    ephemeralsSnapshot: {
+      ...settings.getAllGlobalSettings(),
+      [provider.name]: { ...settings.getProviderSettings(provider.name) },
+      ...ephemerals,
+    },
   });
 
   const options = createProviderCallOptions({

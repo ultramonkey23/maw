@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 
-import { finalizeMutationEffects } from './historyMutationFailure.js';
+import { validateHistoryBatch } from './history-batch-validation.js';
+import {
+  finalizeMutationEffects,
+  settleMutationEffects,
+  notifyObservers,
+  rollbackAndRethrow,
+} from './historyMutationFailure.js';
+import { retainContentOrigins } from './historyOrigin.js';
 import { CompressionOperationQueue } from './historyCompressionQueue.js';
 import {
   type ChronologyMarker,
@@ -53,19 +60,45 @@ import {
   type ChronologyState,
 } from './historyChronology.js';
 
-// Preserve the CompressionConfig export from the same path for consumers.
+// Preserve the CompressionConfig type export from the same path for consumers.
 export type { CompressionConfig };
 
 import {
   type MutationFailure,
   combineMutationFailures,
 } from './historyMutationFailure.js';
+import { prepareMutationEffects } from './historyMutationEffects.js';
+
+type HistoryTokenizerSelection = Pick<RuntimeTokenizerFactory, 'getTokenizer'>;
 
 export interface PreparedHistoryBatchEffect {
   publish(): void | Promise<void>;
   rollback(): void | Promise<void>;
+  /**
+   * The effect's commit step, run after the history is published. A failure
+   * reverts the whole mutation, so everything that must still be reversible
+   * belongs after this point, not in it.
+   */
   finalize?(): void | Promise<void>;
+  /**
+   * Cleanup that runs only after every effect finalized: the mutation is
+   * committed, so a failure here is logged and never reverts the history.
+   */
+  settle?(): void | Promise<void>;
 }
+
+/**
+ * Builds a caller-owned effect for one history commit, given the history that
+ * is about to be committed. It joins the commit like a batch participant: it
+ * is published before the history, finalized after it, and rolled back if the
+ * commit fails anywhere. Returning undefined opts out of the effect.
+ */
+export type HistoryEffectFactory = (
+  nextHistory: readonly IContent[],
+) =>
+  | PreparedHistoryBatchEffect
+  | undefined
+  | Promise<PreparedHistoryBatchEffect | undefined>;
 
 export type HistoryBatchParticipant = (
   publication: HistoryBatchPublication,
@@ -106,12 +139,16 @@ export interface HistoryMediaOwner {
 
 export interface HistoryBatchPublication {
   readonly contents: readonly IContent[];
+  readonly origin?: object;
+  readonly recordingCompletion?: 'appended';
   readonly nextHistory: readonly IContent[];
   readonly addedTokens: number;
   readonly totalTokens: number;
 }
 
 export interface HistoryBatchOptions {
+  readonly origin?: object;
+  readonly recordingCompletion?: 'appended';
   readonly afterPublication?: () => void | Promise<void>;
   readonly adoptedOwners?: readonly HistoryOwnedMediaReservation[];
 }
@@ -146,13 +183,14 @@ export abstract class HistoryServiceCore
   ): Promise<void>;
 
   protected history: IContent[] = [];
+  protected contentOrigins = new Map<IContent, object>();
   protected totalTokens: number = 0;
   protected baseTokenOffset: number = 0;
   protected tokenizerCache = new Map<string, ITokenizer>();
   protected tokenizerLock: Promise<void> = Promise.resolve();
   protected pendingTokenizerFailure: { error: unknown } | undefined;
   private syncGeneration: number = 0;
-  private historyMutationInProgress = false;
+  protected historyMutationInProgress = false;
   private historyMutationQueue: QueuedHistoryMutation[] = [];
   private batchParticipants = new Set<HistoryBatchParticipant>();
   protected mediaOwner: HistoryMediaOwner | undefined;
@@ -182,7 +220,7 @@ export abstract class HistoryServiceCore
    * to obtain tokenizers instead of constructing provider tokenizers directly.
    * This eliminates the core→providers import dependency on the injection path.
    */
-  private tokenizerFactory?: RuntimeTokenizerFactory;
+  protected tokenizerFactory?: HistoryTokenizerSelection;
   protected activeTokenizationModel = 'gpt-4.1';
   protected activeTokenizationProvider?: string;
 
@@ -210,7 +248,7 @@ export abstract class HistoryServiceCore
    * When set, getTokenizerForModel will prefer the factory over
    * constructing provider tokenizers directly.
    */
-  setTokenizerFactory(factory: RuntimeTokenizerFactory): void {
+  setTokenizerFactory(factory: HistoryTokenizerSelection): void {
     this.tokenizerFactory = factory;
     this.tokenizerCache.clear();
   }
@@ -503,19 +541,19 @@ export abstract class HistoryServiceCore
    * provider-facing history (z.ai rejects empty human turns with HTTP 400
    * error 1213). All other content with a valid speaker is accepted.
    */
-  add(content: IContent, modelName?: string): void {
+  add(content: IContent, modelName?: string, origin?: object): void {
     if (this.isCompressing) {
       logQueuedDuringCompression(this.logger, content);
       this.queueCompressionOperation(() => {
         this.runSynchronousHistoryMutation(() => {
-          this.addInternal(content, modelName);
+          this.addInternal(content, modelName, origin);
         });
       });
       return;
     }
 
     this.runSynchronousHistoryMutation(() => {
-      this.addInternal(content, modelName);
+      this.addInternal(content, modelName, origin);
     });
   }
 
@@ -556,7 +594,11 @@ export abstract class HistoryServiceCore
     }
   }
 
-  private addInternal(content: IContent, modelName?: string): void {
+  private addInternal(
+    content: IContent,
+    modelName?: string,
+    origin?: object,
+  ): void {
     // Reject zero-block turns: a Content with no blocks corrupts provider-
     // facing history (notably z.ai rejects empty human turns with HTTP 400
     // error 1213, issue #2410). This is a systemic safety net — earlier
@@ -589,8 +631,10 @@ export abstract class HistoryServiceCore
     this.history.push(content);
 
     try {
-      this.emit('contentAdded', content);
+      this.emit('contentAdded', content, origin);
       this.mediaOwner?.adopt([content]);
+      if (origin !== undefined) this.contentOrigins.set(content, origin);
+      else this.contentOrigins.delete(content);
     } catch (error: unknown) {
       // Roll back the insertion. The consumed chronology sequence number is
       // intentionally NOT reclaimed: sequence numbers are never reused, and
@@ -686,7 +730,7 @@ export abstract class HistoryServiceCore
   ): Promise<void> {
     const batch = [...contents];
     return this.enqueueAsynchronousHistoryMutation(async () => {
-      this.validateBatch(batch);
+      validateHistoryBatch(batch);
       if (batch.length === 0) return;
       await this.waitForTokenUpdates();
       const addedTokens = await this.estimateTokensForContents(
@@ -709,7 +753,7 @@ export abstract class HistoryServiceCore
   ): Promise<void> {
     const replacement = [...contents];
     return this.enqueueAsynchronousHistoryMutation(async () => {
-      this.validateBatch(replacement);
+      validateHistoryBatch(replacement);
       await this.waitForTokenUpdates();
       const replacementTokens = await this.estimateTokensForContents(
         replacement,
@@ -733,7 +777,7 @@ export abstract class HistoryServiceCore
   ): Promise<void> {
     return this.enqueueAsynchronousHistoryMutation(async () => {
       const replacement = [...(await transform([...this.history]))];
-      this.validateBatch(replacement);
+      validateHistoryBatch(replacement);
       await this.waitForTokenUpdates();
       const replacementTokens = await this.estimateTokensForContents(
         replacement,
@@ -838,19 +882,6 @@ export abstract class HistoryServiceCore
     });
   }
 
-  private validateBatch(contents: readonly IContent[]): void {
-    for (const [index, content] of contents.entries()) {
-      const validSpeaker = ['human', 'ai', 'tool'].includes(content.speaker);
-      const validBlocks =
-        Array.isArray(content.blocks) && content.blocks.length > 0;
-      if (!validSpeaker || !validBlocks) {
-        throw new Error(
-          `History batch entry ${index} is invalid: ${validSpeaker ? 'content has no blocks' : 'speaker is invalid'}`,
-        );
-      }
-    }
-  }
-
   private stampHistory(contents: readonly IContent[]): {
     readonly state: ChronologyState;
     readonly entries: readonly ChronologyRollbackEntry[];
@@ -888,48 +919,14 @@ export abstract class HistoryServiceCore
     }
   }
 
-  private async prepareMutationEffects(
-    effects: PreparedHistoryBatchEffect[],
-    publication: HistoryBatchPublication | undefined,
-    previousHistory: readonly IContent[],
-    nextHistory: readonly IContent[],
-    adopted: readonly HistoryOwnedMediaReservation[],
-  ): Promise<void> {
-    if (this.mediaOwner !== undefined) {
-      effects.push(
-        await this.mediaOwner.prepareReplacement({
-          previous: previousHistory,
-          next: nextHistory,
-          adopted,
-        }),
-      );
-    }
-    if (publication !== undefined) {
-      for (const participant of this.batchParticipants) {
-        effects.push(await participant(publication));
-      }
-    }
-  }
-
-  private async rollbackMutationEffects(
-    effects: readonly PreparedHistoryBatchEffect[],
-  ): Promise<unknown[]> {
-    const failures: unknown[] = [];
-    for (const effect of [...effects].reverse()) {
-      try {
-        await effect.rollback();
-      } catch (error: unknown) {
-        failures.push(error);
-      }
-    }
-    return failures;
-  }
-
-  private async commitHistoryMutation(input: {
+  protected async commitHistoryMutation(input: {
     readonly nextHistory: readonly IContent[];
     readonly nextHistoryTokens: number;
     readonly publishedContents?: readonly IContent[];
     readonly options: HistoryBatchOptions;
+    readonly prepareEffect?: HistoryEffectFactory;
+    /** Aborting before the finalizers run rolls the mutation back. */
+    readonly signal?: AbortSignal;
   }): Promise<void> {
     const previousHistory = this.history;
     const previousTokens = this.totalTokens;
@@ -941,6 +938,8 @@ export abstract class HistoryServiceCore
         ? undefined
         : {
             contents: input.publishedContents,
+            origin: input.options.origin,
+            recordingCompletion: input.options.recordingCompletion,
             nextHistory,
             addedTokens,
             totalTokens: this.baseTokenOffset + input.nextHistoryTokens,
@@ -948,44 +947,56 @@ export abstract class HistoryServiceCore
     const effects: PreparedHistoryBatchEffect[] = [];
     let historyPublished = false;
     try {
-      await this.prepareMutationEffects(
-        effects,
+      await prepareMutationEffects(effects, {
+        mediaOwner: this.mediaOwner,
+        participants: this.batchParticipants,
         publication,
         previousHistory,
         nextHistory,
-        input.options.adoptedOwners ?? [],
-      );
+        adopted: input.options.adoptedOwners ?? [],
+        prepareEffect: input.prepareEffect,
+        signal: input.signal,
+      });
       for (const effect of effects) {
         await effect.publish();
+        input.signal?.throwIfAborted();
       }
 
       this.invalidatePendingSyncs();
       this.history = nextHistory;
       this.totalTokens = input.nextHistoryTokens;
       historyPublished = true;
-      if (input.publishedContents !== undefined) {
-        this.emit('contentBatchAdded', input.publishedContents);
-      }
+      if (publication) this.emit('contentBatchAdded', publication.contents);
       this.emit('tokensUpdated', {
         totalTokens: this.getTotalTokens(),
         addedTokens,
         contentId: null,
       });
       await input.options.afterPublication?.();
-      await finalizeMutationEffects(effects);
+      await finalizeMutationEffects(effects, input.signal);
+      this.contentOrigins = retainContentOrigins(
+        this.contentOrigins,
+        nextHistory,
+        input.publishedContents,
+        input.options.origin,
+        previousHistory,
+      );
     } catch (error: unknown) {
       if (historyPublished) {
         this.invalidatePendingSyncs();
         this.history = previousHistory;
         this.totalTokens = previousTokens;
+        if (publication !== undefined) {
+          notifyObservers(this.logger, 'contentBatchRolledBack', () =>
+            this.emit('contentBatchRolledBack', publication.contents),
+          );
+        }
       }
       this.restoreChronology(chronology);
-      const rollbackFailures = await this.rollbackMutationEffects(effects);
-      if (rollbackFailures.length === 0) throw error;
-      throw new AggregateError(
-        [error, ...rollbackFailures],
-        'History mutation and rollback failed',
-      );
+      await rollbackAndRethrow(effects, error);
+    }
+    for (const failure of await settleMutationEffects(effects)) {
+      this.logger.warn('History mutation cleanup failed after commit', failure);
     }
   }
 
@@ -994,7 +1005,7 @@ export abstract class HistoryServiceCore
    */
   async estimateTokensForContents(
     contents: readonly IContent[],
-    modelName?: string,
+    modelName = this.activeTokenizationModel,
   ): Promise<number> {
     return estimateTokensForContentsImpl(
       [...contents],

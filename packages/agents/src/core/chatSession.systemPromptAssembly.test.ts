@@ -1,3 +1,7 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { configureProviderTokenizer } from '@vybestack/llxprt-code-providers/composition.js';
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -16,36 +20,43 @@
  * Subagent persona and interactionMode are covered in
  * subagentRuntimeSetup.assembler.test.ts.
  */
+import { installModelToolFixture } from './__tests__/model-tool-fixture.js';
+const modelTools = installModelToolFixture();
 
-import { describe, it, expect, vi, beforeEach } from 'bun:test';
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
+import {
+  AfterModelHookOutput,
+  BeforeModelHookOutput,
+} from '@vybestack/llxprt-code-core/hooks/types.js';
+import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
+import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
+import {
+  createProviderRuntimeContext,
+  type ProviderRuntimeContext,
+} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import {
+  createProviderAdapterFromManager,
+  createTelemetryAdapter,
+  createToolRegistryViewFromRegistry,
+} from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
+import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { beforeEach, describe, expect, it, vi } from 'bun:test';
+import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
+import { createConfigParams } from './chatSession-runtime-helpers.js';
 import type {
   ChatSessionConfig,
   SystemPromptAssembler,
 } from './chatSession.js';
 import { ChatSession } from './chatSession.js';
-import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
-import { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import {
-  createProviderRuntimeContext,
-  type ProviderRuntimeContext,
-} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
-import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
-import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
-import {
-  createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
-  createToolRegistryViewFromRegistry,
-} from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
-import {
-  AfterModelHookOutput,
-  BeforeModelHookOutput,
-} from '@vybestack/llxprt-code-core/hooks/types.js';
-import { createConfigParams } from './chatSession-runtime-helpers.js';
+import { chatSessionPorts } from './chatSessionPorts.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 /**
  * Test fixture: a ChatSession wired to a stub provider whose
@@ -57,6 +68,7 @@ interface AssemblyFixture {
   chat: ChatSession;
   historyService: HistoryService;
   settingsService: SettingsService;
+  settingsOwner: SessionSettingsOwner;
   capturedCalls: GenerateChatOptions[];
 }
 
@@ -65,21 +77,20 @@ function buildFixture(
   initialModel: string,
 ): AssemblyFixture {
   const settingsService = new SettingsService();
-  const config = new Config(createConfigParams(settingsService));
-  // The system prompt resolves its model through config.getModel()
-  // (issue #3138), so drive that -- it is what a real `/model` change moves.
-  Object.defineProperty(config, 'getModel', {
-    value: () => settingsService.get('model') as string,
-    configurable: true,
+  const config = new Config({
+    ...createConfigParams(settingsService),
+    provider: 'stub',
+    model: initialModel,
   });
-
+  const { settingsOwner } = createSessionSettingsFixture(
+    config,
+    settingsService,
+  );
   settingsService.set('providers.stub.base-url', 'https://stub.example.com');
   settingsService.set('providers.stub.auth-key', 'stub-api-key');
   settingsService.set('model', initialModel);
 
   const providerRuntime: ProviderRuntimeContext = createProviderRuntimeContext({
-    settingsService,
-    config,
     runtimeId: 'test.runtime.assembly',
     metadata: { source: 'systemPromptAssembly.test' },
   });
@@ -107,7 +118,7 @@ function buildFixture(
 
   const manager = new TestRuntimeProviderManager(providerRuntime);
   manager.setConfig(config);
-  config.setProviderManager(manager);
+  configureProviderTokenizer(manager);
   manager.registerProvider(provider);
 
   // Minimal hook stubs so sendMessage does not crash on hook lookups.
@@ -133,7 +144,15 @@ function buildFixture(
   const historyService = new HistoryService();
 
   const view = createAgentRuntimeContext({
-    state: runtimeState,
+    state: {
+      ...runtimeState,
+      get model() {
+        const model = settingsOwner.readSelectedModel();
+        if (model === undefined)
+          throw new Error('Fixture requires a selected model');
+        return model;
+      },
+    },
     history: historyService,
     settings: {
       compressionThreshold: 0.8,
@@ -142,10 +161,26 @@ function buildFixture(
       telemetry: { enabled: false, target: null },
       'reasoning.includeInContext': true,
     },
-    provider: createProviderAdapterFromManager(config.getProviderManager()),
-    telemetry: createTelemetryAdapterFromConfig(config),
-    tools: createToolRegistryViewFromRegistry(config.getToolRegistry()),
+    provider: createProviderAdapterFromManager(manager),
+    telemetry: createTelemetryAdapter(
+      config,
+      createSessionSettingsFixture(config).settingsOwner.telemetry,
+    ),
+    tools: createToolRegistryViewFromRegistry(modelTools()),
     providerRuntime,
+    prepareProviderInvocation: (name, parameters, signal) =>
+      captureProviderInvocation(
+        {
+          fetch: requestFetch,
+          runtimeId: providerRuntime.runtimeId,
+          metadata: providerRuntime.metadata,
+          globalSettings: settingsService.getAllGlobalSettings(),
+          providerSettings: settingsService.getProviderSettings(name),
+        },
+        name,
+        parameters,
+        signal,
+      ),
   });
 
   const generationConfig: ChatSessionConfig = {
@@ -153,7 +188,14 @@ function buildFixture(
   };
 
   const chat = new ChatSession(
-    view,
+    chatSessionPorts(view),
+    config,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
     {} as unknown as ContentGenerator,
     generationConfig,
     [],
@@ -161,7 +203,13 @@ function buildFixture(
     assembler,
   );
 
-  return { chat, historyService, settingsService, capturedCalls };
+  return {
+    chat,
+    historyService,
+    settingsService,
+    settingsOwner,
+    capturedCalls,
+  };
 }
 
 // -------------------------------------------------------------------------
@@ -186,7 +234,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
     expect(fx.capturedCalls[0].systemInstruction).toBe('[model=old-model]');
 
     // Simulate /model change
-    fx.settingsService.set('model', 'brand-new-model');
+    fx.settingsOwner.chooseModel('brand-new-model');
 
     // Second turn — must name the NEW model
     await fx.chat.sendMessage({ message: 'second' }, 'p2');
@@ -195,7 +243,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
     );
 
     // The rendered model must equal what the provider resolves as body.model
-    const providerModel = fx.settingsService.get('model');
+    const providerModel = fx.settingsOwner.readSelectedModel();
     expect(fx.capturedCalls[1].systemInstruction).toContain(
       `[model=${providerModel}]`,
     );
@@ -212,8 +260,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
     expect(offsetAfterFirst).toBeGreaterThan(0);
 
     // Change to a model name with a very different length
-    fx.settingsService.set(
-      'model',
+    fx.settingsOwner.chooseModel(
       'a-much-longer-model-name-that-changes-token-count-significantly',
     );
 
@@ -242,7 +289,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
       '[stream model=old-stream-model]',
     );
 
-    fx.settingsService.set('model', 'new-stream-model');
+    fx.settingsOwner.chooseModel('new-stream-model');
 
     const stream2 = await fx.chat.sendMessageStream(
       { message: 'second-stream' },
@@ -269,7 +316,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
       '[direct model=old-direct-model]',
     );
 
-    fx.settingsService.set('model', 'new-direct-model');
+    fx.settingsOwner.chooseModel('new-direct-model');
 
     await fx.chat.generateDirectMessage({ message: 'second-direct' }, 'pd2');
     expect(fx.capturedCalls[1].systemInstruction).toBe(
@@ -336,8 +383,6 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
     settingsService.set('model', 'whatever');
 
     const providerRuntime = createProviderRuntimeContext({
-      settingsService,
-      config,
       runtimeId: 'test.runtime.no-assembler',
       metadata: { source: 'test' },
     });
@@ -358,7 +403,7 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
     };
     const manager = new TestRuntimeProviderManager(providerRuntime);
     manager.setConfig(config);
-    config.setProviderManager(manager);
+    configureProviderTokenizer(manager);
     manager.registerProvider(provider);
     Object.defineProperties(config, {
       getConversationLoggingEnabled: { value: () => false },
@@ -389,14 +434,37 @@ describe('ChatSession per-turn system prompt assembly (issue #3136)', () => {
         telemetry: { enabled: false, target: null },
         'reasoning.includeInContext': true,
       },
-      provider: createProviderAdapterFromManager(config.getProviderManager()),
-      telemetry: createTelemetryAdapterFromConfig(config),
-      tools: createToolRegistryViewFromRegistry(config.getToolRegistry()),
+      provider: createProviderAdapterFromManager(manager),
+      telemetry: createTelemetryAdapter(
+        config,
+        createSessionSettingsFixture(config).settingsOwner.telemetry,
+      ),
+      tools: createToolRegistryViewFromRegistry(modelTools()),
       providerRuntime,
+      prepareProviderInvocation: (name, parameters, signal) =>
+        captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: providerRuntime.runtimeId,
+            metadata: providerRuntime.metadata,
+            globalSettings: settingsService.getAllGlobalSettings(),
+            providerSettings: settingsService.getProviderSettings(name),
+          },
+          name,
+          parameters,
+          signal,
+        ),
     });
 
     const chat = new ChatSession(
-      view,
+      chatSessionPorts(view),
+      config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
       {} as unknown as ContentGenerator,
       { systemInstruction: 'FROZEN_PROMPT' },
       [],

@@ -4,7 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { emptyInstructionReads } from '@vybestack/llxprt-code-test-utils/core/instructions.js';
+
 import { describe, it, expect, beforeEach, afterEach, vi } from 'bun:test';
+import { installTestWorkspaceFilesystem } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const makeFixtureFilesystem = installTestWorkspaceFilesystem();
+let fixtureFilesystem: ReturnType<typeof makeFixtureFilesystem> | undefined;
+function fixturePaths() {
+  fixtureFilesystem ??= makeFixtureFilesystem({
+    targetDir: process.cwd(),
+    isTrusted: () => true,
+  });
+  return fixtureFilesystem.paths;
+}
+
+import { LocalMediaStore } from '@vybestack/llxprt-code-core/storage/local-media-store.js';
 import {
   Config,
   TodoStore,
@@ -19,7 +33,7 @@ import {
   createAgentClient,
   type AgentClientContract,
 } from '@vybestack/llxprt-code-agents';
-import { SettingsService, Storage } from '@vybestack/llxprt-code-settings';
+import { Storage } from '@vybestack/llxprt-code-settings';
 import {
   createTempDirectory,
   cleanupTempDirectory,
@@ -37,8 +51,13 @@ const TITLE_LIST_ITEM_LABEL = 'To' + 'do';
  * by testing the real components and their interactions without mocking core functionality.
  */
 describe('Task-list Continuation Integration Tests', () => {
+  afterEach(() => {
+    fixtureFilesystem = undefined;
+  });
+
   let tempDir: string;
   let config: Config;
+  let sessionRoot: Awaited<ReturnType<typeof initializeTestConfig>>;
   let agentClient: AgentClientContract;
   let todoStore: TodoStore;
   let sessionId: string;
@@ -102,19 +121,29 @@ describe('Task-list Continuation Integration Tests', () => {
     config = new Config({
       sessionId,
       targetDir: tempDir,
-      settingsService: new SettingsService(),
+      initialSettings: {},
       debugMode: false,
       model: 'gemini-2.0-flash-exp',
       cwd: tempDir,
     });
 
-    await initializeTestConfig(config);
+    sessionRoot = await initializeTestConfig(config);
 
     const runtimeState = createRuntimeStateFromConfig(config, {
       runtimeId: `${sessionId}-todo-runtime`,
     });
 
-    agentClient = createAgentClient(config, runtimeState);
+    agentClient = createAgentClient(
+      config,
+      runtimeState,
+      () => undefined,
+      new LocalMediaStore({
+        rootDirectory: `/tmp/media-fixture-${crypto.randomUUID()}`,
+        quotaBytes: 1024 * 1024,
+      }),
+      fixturePaths(),
+      emptyInstructionReads,
+    );
   });
 
   afterEach(async () => {
@@ -130,46 +159,50 @@ describe('Task-list Continuation Integration Tests', () => {
   describe('Configuration Persistence', () => {
     it('@requirement REQ-004 should persist continuation setting in Config', async () => {
       // Given: Initially no setting
-      expect(config.getEphemeralSetting('todo-continuation')).toBeUndefined();
+      expect(
+        sessionRoot.getEphemeralSetting('todo-continuation'),
+      ).toBeUndefined();
 
       // When: Set continuation setting to true
-      config.setEphemeralSetting('todo-continuation', true);
+      sessionRoot.setEphemeralSetting('todo-continuation', true);
 
       // Then: Setting should be persisted
-      expect(config.getEphemeralSetting('todo-continuation')).toBe(true);
+      expect(sessionRoot.getEphemeralSetting('todo-continuation')).toBe(true);
 
       // When: Set to false
-      config.setEphemeralSetting('todo-continuation', false);
+      sessionRoot.setEphemeralSetting('todo-continuation', false);
 
       // Then: Setting should be updated
-      expect(config.getEphemeralSetting('todo-continuation')).toBe(false);
+      expect(sessionRoot.getEphemeralSetting('todo-continuation')).toBe(false);
 
       // When: Remove setting
-      config.setEphemeralSetting('todo-continuation', undefined);
+      sessionRoot.setEphemeralSetting('todo-continuation', undefined);
 
       // Then: Setting should be undefined
-      expect(config.getEphemeralSetting('todo-continuation')).toBeUndefined();
+      expect(
+        sessionRoot.getEphemeralSetting('todo-continuation'),
+      ).toBeUndefined();
     });
 
     it('@requirement REQ-004 should not persist across Config instances by default', async () => {
       // Given: Set setting in first instance
-      config.setEphemeralSetting('todo-continuation', true);
-      expect(config.getEphemeralSetting('todo-continuation')).toBe(true);
+      sessionRoot.setEphemeralSetting('todo-continuation', true);
+      expect(sessionRoot.getEphemeralSetting('todo-continuation')).toBe(true);
 
       // When: Create new Config instance
       const newConfig = new Config({
         sessionId: 'new-session',
         targetDir: tempDir,
-        settingsService: new SettingsService(),
+        initialSettings: {},
         debugMode: false,
         model: 'gemini-2.0-flash-exp',
         cwd: tempDir,
       });
-      await initializeTestConfig(newConfig);
+      const newSessionRoot = await initializeTestConfig(newConfig);
 
       // Then: Setting should not be persisted
       expect(
-        newConfig.getEphemeralSetting('todo-continuation'),
+        newSessionRoot.getEphemeralSetting('todo-continuation'),
       ).toBeUndefined();
     });
 
@@ -187,10 +220,10 @@ describe('Task-list Continuation Integration Tests', () => {
 
       for (const testCase of testCases) {
         // When: Set various types
-        config.setEphemeralSetting(testCase.key, testCase.value);
+        sessionRoot.setEphemeralSetting(testCase.key, testCase.value);
 
         // Then: Should retrieve correctly
-        expect(config.getEphemeralSetting(testCase.key)).toStrictEqual(
+        expect(sessionRoot.getEphemeralSetting(testCase.key)).toStrictEqual(
           testCase.value,
         );
       }
@@ -354,7 +387,7 @@ describe('Task-list Continuation Integration Tests', () => {
       const yoloConfig = new Config({
         sessionId: 'yolo-session',
         targetDir: tempDir,
-        settingsService: new SettingsService(),
+        initialSettings: {},
         debugMode: false,
         model: 'gemini-2.0-flash-exp',
         cwd: tempDir,
@@ -480,8 +513,8 @@ describe('Task-list Continuation Integration Tests', () => {
 
   describe('Real Component Data Flow', () => {
     function enableTodoContinuationForEndToEndDataFlow(): unknown {
-      config.setEphemeralSetting('todo-continuation', true);
-      return config.getEphemeralSetting('todo-continuation');
+      sessionRoot.setEphemeralSetting('todo-continuation', true);
+      return sessionRoot.getEphemeralSetting('todo-continuation');
     }
 
     it('@requirement REQ-001, REQ-002, REQ-003, REQ-004 should demonstrate end-to-end data flow', async () => {
@@ -611,18 +644,18 @@ describe('Task-list Continuation Integration Tests', () => {
 
       // When: Set all ephemeral settings
       for (const setting of testSettings) {
-        config.setEphemeralSetting(setting.key, setting.value);
+        sessionRoot.setEphemeralSetting(setting.key, setting.value);
       }
 
       // Then: All should be retrievable
       for (const setting of testSettings) {
-        expect(config.getEphemeralSetting(setting.key)).toStrictEqual(
+        expect(sessionRoot.getEphemeralSetting(setting.key)).toStrictEqual(
           setting.value,
         );
       }
 
       // When: Get all settings at once
-      const allSettings = config.getEphemeralSettings();
+      const allSettings = sessionRoot.getEphemeralSettings();
 
       // Then: Should contain all set values
       expect(allSettings['todo-continuation']).toBe(true);
@@ -637,45 +670,45 @@ describe('Task-list Continuation Integration Tests', () => {
       const newConfig = new Config({
         sessionId: 'ephemeral-test',
         targetDir: tempDir,
-        settingsService: new SettingsService(),
+        initialSettings: {},
         debugMode: false,
         model: 'gemini-2.0-flash-exp',
         cwd: tempDir,
       });
-      await initializeTestConfig(newConfig);
+      const newSessionRoot = await initializeTestConfig(newConfig);
 
       // Then: New instance should have empty ephemeral settings
-      const newSettings = newConfig.getEphemeralSettings();
+      const newSettings = newSessionRoot.getEphemeralSettings();
       expect(Object.keys(newSettings)).toHaveLength(0);
     });
 
     it('@requirement REQ-004 should demonstrate configuration edge cases', async () => {
       // Test undefined values
-      config.setEphemeralSetting('undefined-test', undefined);
-      expect(config.getEphemeralSetting('undefined-test')).toBeUndefined();
+      sessionRoot.setEphemeralSetting('undefined-test', undefined);
+      expect(sessionRoot.getEphemeralSetting('undefined-test')).toBeUndefined();
 
       // Test null values
-      config.setEphemeralSetting('null-test', null);
-      expect(config.getEphemeralSetting('null-test')).toBeNull();
+      sessionRoot.setEphemeralSetting('null-test', null);
+      expect(sessionRoot.getEphemeralSetting('null-test')).toBeNull();
 
       // Test empty string
-      config.setEphemeralSetting('empty-string', '');
-      expect(config.getEphemeralSetting('empty-string')).toBe('');
+      sessionRoot.setEphemeralSetting('empty-string', '');
+      expect(sessionRoot.getEphemeralSetting('empty-string')).toBe('');
 
       // Test zero
-      config.setEphemeralSetting('zero', 0);
-      expect(config.getEphemeralSetting('zero')).toBe(0);
+      sessionRoot.setEphemeralSetting('zero', 0);
+      expect(sessionRoot.getEphemeralSetting('zero')).toBe(0);
 
       // Test false
-      config.setEphemeralSetting('false', false);
-      expect(config.getEphemeralSetting('false')).toBe(false);
+      sessionRoot.setEphemeralSetting('false', false);
+      expect(sessionRoot.getEphemeralSetting('false')).toBe(false);
 
       // Test overwriting values
-      config.setEphemeralSetting('overwrite-test', 'initial');
-      expect(config.getEphemeralSetting('overwrite-test')).toBe('initial');
+      sessionRoot.setEphemeralSetting('overwrite-test', 'initial');
+      expect(sessionRoot.getEphemeralSetting('overwrite-test')).toBe('initial');
 
-      config.setEphemeralSetting('overwrite-test', 'updated');
-      expect(config.getEphemeralSetting('overwrite-test')).toBe('updated');
+      sessionRoot.setEphemeralSetting('overwrite-test', 'updated');
+      expect(sessionRoot.getEphemeralSetting('overwrite-test')).toBe('updated');
     });
 
     it('@requirement REQ-001, REQ-002, REQ-003 should validate data and handle edge cases', async () => {
@@ -716,13 +749,13 @@ describe('Task-list Continuation Integration Tests', () => {
 
       // Test graceful handling of various configuration values
       expect(() => {
-        config.setEphemeralSetting('test-undefined', undefined);
-        config.setEphemeralSetting('test-null', null);
-        config.setEphemeralSetting('test-empty-string', '');
-        config.setEphemeralSetting('test-zero', 0);
-        config.setEphemeralSetting('test-false', false);
-        config.setEphemeralSetting('test-array', []);
-        config.setEphemeralSetting('test-object', {});
+        sessionRoot.setEphemeralSetting('test-undefined', undefined);
+        sessionRoot.setEphemeralSetting('test-null', null);
+        sessionRoot.setEphemeralSetting('test-empty-string', '');
+        sessionRoot.setEphemeralSetting('test-zero', 0);
+        sessionRoot.setEphemeralSetting('test-false', false);
+        sessionRoot.setEphemeralSetting('test-array', []);
+        sessionRoot.setEphemeralSetting('test-object', {});
       }).not.toThrow();
     });
   });

@@ -12,7 +12,7 @@ import type {
   RequestContext,
   ExecutionEventBus,
 } from '@a2a-js/sdk/server';
-import type { Agent, AgentEvent } from '@vybestack/llxprt-code-agents';
+import type { AgentEvent } from '@vybestack/llxprt-code-agents';
 import { REFUSAL_NOTICE_MESSAGE } from '@vybestack/llxprt-code-core';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -27,15 +27,16 @@ import {
   getPersistedState,
   setPersistedState,
 } from '../types.js';
-import {
-  createTaskAgent,
-  loadEnvironment,
-  setTargetDir,
-} from '../config/config.js';
-import { loadSettings } from '../config/settings.js';
-import { loadExtensions } from '../config/extension.js';
-import { Task } from './task.js';
-import { requestStorage } from '../http/requestStorage.js';
+import { acquireTaskSession } from './task-session-owner.js';
+import type { Task } from './task.js';
+import { readRequestAbortSignal } from '../http/request-cancellation.js';
+
+/** States after which a task can never run again. */
+const FINISHED_TASK_STATES: ReadonlySet<string> = new Set([
+  'canceled',
+  'failed',
+  'completed',
+]);
 
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) {
@@ -86,15 +87,6 @@ class TaskWrapper {
 /**
  * CoderAgentExecutor implements the agent's core logic for code generation.
  */
-export interface CoderAgentExecutorDependencies {
-  createTaskAgent?: typeof createTaskAgent;
-  loadEnvironment?: typeof loadEnvironment;
-  setTargetDir?: typeof setTargetDir;
-  loadSettings?: typeof loadSettings;
-  loadExtensions?: typeof loadExtensions;
-  createTask?: typeof Task.create;
-}
-
 export class CoderAgentExecutor implements AgentExecutor {
   private tasks: Map<string, TaskWrapper> = new Map();
   // Track tasks with an active execution loop.
@@ -102,35 +94,8 @@ export class CoderAgentExecutor implements AgentExecutor {
 
   constructor(
     private taskStore?: TaskStore,
-    private readonly dependencies: CoderAgentExecutorDependencies = {},
+    private readonly createTaskSession: typeof acquireTaskSession = acquireTaskSession,
   ) {}
-
-  /**
-   * Builds the public Agent for a task from declarative interface input
-   * (env, settings, extensions). No runtime assembly happens here — the
-   * Agent owns Config construction, wiring, and activation (#3221).
-   */
-  async #createTaskAgent(
-    agentSettings: AgentSettings,
-    taskId: string,
-  ): Promise<Agent> {
-    const workspaceRoot = (this.dependencies.setTargetDir ?? setTargetDir)(
-      agentSettings,
-    );
-    (this.dependencies.loadEnvironment ?? loadEnvironment)();
-    const settings = (this.dependencies.loadSettings ?? loadSettings)(
-      workspaceRoot,
-    );
-    const extensions = (this.dependencies.loadExtensions ?? loadExtensions)(
-      workspaceRoot,
-      { folderTrust: settings.folderTrust },
-    );
-    return (this.dependencies.createTaskAgent ?? createTaskAgent)(
-      settings,
-      extensions,
-      taskId,
-    );
-  }
 
   /**
    * Reconstructs TaskWrapper from SDKTask.
@@ -149,14 +114,12 @@ export class CoderAgentExecutor implements AgentExecutor {
     }
 
     const agentSettings = persistedState._agentSettings;
-    const agent = await this.#createTaskAgent(agentSettings, sdkTask.id);
     const contextId = (metadata['_contextId'] as string) || sdkTask.contextId;
-    const runtimeTask = await (this.dependencies.createTask ?? Task.create)(
+    const runtimeTask = await this.createTaskSession(
       sdkTask.id,
       contextId,
-      agent,
+      agentSettings,
       eventBus,
-      agentSettings.autoExecute,
     );
     runtimeTask.taskState = persistedState._taskState;
 
@@ -173,13 +136,11 @@ export class CoderAgentExecutor implements AgentExecutor {
     eventBus?: ExecutionEventBus,
   ): Promise<TaskWrapper> {
     const agentSettings = agentSettingsInput ?? ({} as AgentSettings);
-    const agent = await this.#createTaskAgent(agentSettings, taskId);
-    const runtimeTask = await (this.dependencies.createTask ?? Task.create)(
+    const runtimeTask = await this.createTaskSession(
       taskId,
       contextId,
-      agent,
+      agentSettings,
       eventBus,
-      agentSettings.autoExecute,
     );
 
     const wrapper = new TaskWrapper(runtimeTask, agentSettings);
@@ -328,45 +289,13 @@ export class CoderAgentExecutor implements AgentExecutor {
       );
       await this.taskStore?.save(wrapper.toSDKTask());
       logger.info(`[CoderAgentExecutor] Task ${taskId} state CANCELED saved.`);
+      await this.#releaseIfFinished(wrapper);
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
       this.#publishCancellationError(eventBus, taskId, task, errorMessage);
     }
   };
-
-  #setupSocketCloseHandler(
-    taskId: string,
-    abortController: AbortController,
-    abortSignal: AbortSignal,
-  ): void {
-    const store = requestStorage.getStore();
-    if (!store) {
-      logger.error(
-        '[CoderAgentExecutor] Could not get request from async local storage. Cancellation on socket close will not be handled for this request.',
-      );
-      return;
-    }
-
-    const socket = store.req.socket;
-    const onClientEnd = () => {
-      logger.info(
-        `[CoderAgentExecutor] Client socket closed for task ${taskId}. Cancelling execution.`,
-      );
-      if (!abortController.signal.aborted) {
-        abortController.abort();
-      }
-      socket.removeListener('end', onClientEnd);
-    };
-
-    socket.on('end', onClientEnd);
-    abortSignal.addEventListener('abort', () => {
-      socket.removeListener('end', onClientEnd);
-    });
-    logger.info(
-      `[CoderAgentExecutor] Socket close handler set up for task ${taskId}.`,
-    );
-  }
 
   #publishHydrationFailure(
     eventBus: ExecutionEventBus,
@@ -577,10 +506,19 @@ export class CoderAgentExecutor implements AgentExecutor {
           task.sendTextContent(`\n\n[safety notice] ${REFUSAL_NOTICE_MESSAGE}`);
         }
         return false;
+      case 'notice':
+        // Recovery progress (refusal and stream-timeout retries) is appended
+        // like the refusal safety notice; unsourced notices stay
+        // informational.
+        if (event.source !== undefined) {
+          sequencer.flushBuffered();
+          task.sendTextContent(`\n\n[recovery notice] ${event.message}`);
+        }
+        return false;
       default:
         // usage, compression, context-warning, citation, loop-detected,
-        // notice, hook-blocked, tool-result: informational in the legacy
-        // loop as well; log nothing further.
+        // hook-blocked, tool-result: informational in the legacy loop as
+        // well; log nothing further.
         return false;
     }
   }
@@ -780,18 +718,49 @@ export class CoderAgentExecutor implements AgentExecutor {
     }
   }
 
-  async #saveFinalTaskState(wrapper: TaskWrapper): Promise<void> {
+  /**
+   * Drops a finished task's live session. The executor outlives every request,
+   * so without this each task's wrapper (and its agent) is retained forever.
+   * The task store holds the persisted state, so the task can still be
+   * reconstructed by id. A task still inside an execution loop is released by
+   * that loop's own completion instead. A wrapper that is no longer the
+   * registered one for its id (a replacement was reconstructed while a save was
+   * in flight) is left alone so the replacement is not evicted or disposed.
+   */
+  async #releaseIfFinished(wrapper: TaskWrapper): Promise<void> {
+    if (
+      !FINISHED_TASK_STATES.has(wrapper.task.taskState) ||
+      this.executingTasks.has(wrapper.id) ||
+      this.tasks.get(wrapper.id) !== wrapper
+    ) {
+      return;
+    }
+    this.tasks.delete(wrapper.id);
+    try {
+      await wrapper.task.dispose();
+    } catch (disposeError) {
+      logger.error(
+        `[CoderAgentExecutor] Failed to dispose finished task ${wrapper.id}:`,
+        disposeError,
+      );
+    }
+  }
+
+  /** Returns false when the save failed, so the caller keeps the live task. */
+  async #saveFinalTaskState(wrapper: TaskWrapper): Promise<boolean> {
     logger.info(
       `[CoderAgentExecutor] Saving final state for task ${wrapper.id}.`,
     );
     try {
       await this.taskStore?.save(wrapper.toSDKTask());
       logger.info(`[CoderAgentExecutor] Task ${wrapper.id} state saved.`);
+      return true;
     } catch (saveError) {
       logger.error(
         `[CoderAgentExecutor] Failed to save task ${wrapper.id} state in finally block:`,
         saveError,
       );
+      return false;
     }
   }
 
@@ -819,9 +788,7 @@ export class CoderAgentExecutor implements AgentExecutor {
       logger.info('[EventBus event]: ', event),
     );
 
-    const abortController = new AbortController();
-    const abortSignal = abortController.signal;
-    this.#setupSocketCloseHandler(taskId, abortController, abortSignal);
+    const abortSignal = readRequestAbortSignal(requestContext);
 
     const wrapper = await this.#resolveTaskWrapper(
       taskId,
@@ -833,10 +800,11 @@ export class CoderAgentExecutor implements AgentExecutor {
 
     const currentTask = wrapper.task;
 
-    if (['canceled', 'failed', 'completed'].includes(currentTask.taskState)) {
+    if (FINISHED_TASK_STATES.has(currentTask.taskState)) {
       logger.warn(
         `[CoderAgentExecutor] Attempted to execute task ${taskId} which is already in state ${currentTask.taskState}. Ignoring.`,
       );
+      await this.#releaseIfFinished(wrapper);
       return;
     }
 
@@ -847,7 +815,7 @@ export class CoderAgentExecutor implements AgentExecutor {
 
       for await (const _event of currentTask.acceptUserMessage(
         requestContext,
-        abortController.signal,
+        abortSignal,
       )) {
         logger.info(
           `[CoderAgentExecutor] Processing user message ${userMessage.messageId} in secondary execution loop for task ${taskId}.`,
@@ -871,7 +839,9 @@ export class CoderAgentExecutor implements AgentExecutor {
       this.#handleExecutionError(currentTask, abortSignal, error);
     } finally {
       this.executingTasks.delete(taskId);
-      await this.#saveFinalTaskState(wrapper);
+      if (await this.#saveFinalTaskState(wrapper)) {
+        await this.#releaseIfFinished(wrapper);
+      }
     }
   }
 }

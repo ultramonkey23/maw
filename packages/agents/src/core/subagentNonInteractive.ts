@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { StreamTimeoutPolicy } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
 /**
  * @fileoverview Non-interactive subagent execution path.
  *
@@ -17,54 +18,48 @@
  * @see project-plans/issue1581/README.md
  */
 
+import {
+  SubagentTerminateMode,
+  type OutputConfig,
+  type OutputObject,
+  type RunConfig,
+} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { ToolDeclaration } from '@vybestack/llxprt-code-core/llm-types/index.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 import type {
+  ContentBlock,
   IContent,
   ToolCallBlock,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { ToolDeclaration } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import { createAbortError } from '@vybestack/llxprt-code-core/utils/delay.js';
+import { getToolCallBlocks } from '@vybestack/llxprt-code-core/utils/generateContentResponseUtilities.js';
 import {
   nextStreamEventWithIdleTimeout,
   resolveStreamIdleTimeoutMs,
 } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
 import {
   StreamEventType,
-  type StreamEvent,
   type ChatSession,
+  type StreamEvent,
 } from './chatSession.js';
 import { filterHookRestrictedBlocks } from './hookToolRestrictions.js';
-import { getToolCallBlocks } from '@vybestack/llxprt-code-core/utils/generateContentResponseUtilities.js';
-import type { ToolExecutionConfig } from './nonInteractiveToolExecutor.js';
-import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import {
-  SubagentTerminateMode,
-  type OutputObject,
-  type OutputConfig,
-  type RunConfig,
-} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
 import type { ExecutionLoopContext } from './subagentExecution.js';
 import {
+  GeneratedOutputCounter,
+  checkGoalCompletion,
   checkOutputBudget,
   checkTerminationConditions,
-  GeneratedOutputCounter,
-  processNonInteractiveTextResponse,
   handleExecutionError,
-  checkGoalCompletion,
+  processNonInteractiveTextResponse,
   recordTurnOutputTokens,
+  terminateOnRefusal,
 } from './subagentExecution.js';
+import { completeWithGoal, finalizeOutput } from './subagentToolProcessing.js';
+import { isRefusalFinishReason } from '../refusal/refusalDetection.js';
 import {
-  resolveToolName,
-  finalizeOutput,
-  processFunctionCalls,
-  buildTodoCompletionPrompt,
-  completeWithGoal,
-} from './subagentToolProcessing.js';
-import {
-  canonicalizeToolName,
   SCOPE_LOCAL_EMIT_TOOL_NAME,
+  canonicalizeToolName,
 } from './toolGovernance.js';
 
 // ---------------------------------------------------------------------------
@@ -79,13 +74,27 @@ export interface NonInteractiveRunContext {
   readonly output: OutputObject;
   readonly subagentId: string;
   readonly name: string;
-  readonly runtimeContext: AgentRuntimeContext;
+  readonly sessionId: string;
   readonly logger: DebugLogger;
-  readonly config: Config;
   readonly runConfig: RunConfig;
   readonly outputConfig?: OutputConfig;
-  readonly toolExecutorContext: ToolExecutionConfig;
-  readonly messageBus?: MessageBus;
+  readonly modelParameters?: AdmittedModelParameters;
+  readonly streamTimeoutPolicy: StreamTimeoutPolicy;
+  readonly imagePayloadBudgetBytes: number;
+  readonly streamModel: (
+    message: ContentBlock[],
+    tools: ToolDeclaration[],
+    signal: AbortSignal,
+    promptId: string,
+    modelParameters?: AdmittedModelParameters,
+  ) => ReturnType<ChatSession['sendMessageStream']>;
+  readonly executeToolCalls: (
+    calls: ToolCallBlock[],
+    signal: AbortController,
+    promptId: string,
+    allowedToolNames?: readonly string[],
+  ) => Promise<IContent[]>;
+  readonly readTodoCompletionPrompt: () => Promise<string | null>;
 }
 
 /** Result of a single non-interactive turn iteration. */
@@ -177,6 +186,8 @@ export interface NonInteractiveStreamResult {
   hookRestrictedAllowedTools: string[] | undefined;
   reportedOutputTokens: number | undefined;
   outputCharacterCount: number;
+  /** The attempt ended with a refusal (issue #4036). */
+  refused: boolean;
 }
 
 /** Empty stream result returned when the stream is aborted before reading. */
@@ -188,6 +199,7 @@ function emptyStreamResult(): NonInteractiveStreamResult {
     hookRestrictedAllowedTools: undefined,
     reportedOutputTokens: undefined,
     outputCharacterCount: 0,
+    refused: false,
   };
 }
 
@@ -199,7 +211,7 @@ export async function consumeNonInteractiveStream(
   responseStream: AsyncIterable<StreamEvent>,
   abortController: AbortController,
   currentTurn: number,
-  config: Config,
+  timeoutPolicy: StreamTimeoutPolicy,
   logger: DebugLogger,
   subagentId: string,
   output: OutputObject,
@@ -220,8 +232,9 @@ export async function consumeNonInteractiveStream(
   let hookRestrictedAllowedTools: string[] | undefined;
   let reportedOutputTokens: number | undefined;
   let outputCharacterCount = 0;
+  let refused = false;
   const iterator = responseStream[Symbol.asyncIterator]();
-  const effectiveTimeoutMs = resolveStreamIdleTimeoutMs(config);
+  const effectiveTimeoutMs = resolveStreamIdleTimeoutMs(timeoutPolicy);
 
   try {
     const readResult = await readStreamToCompletion(
@@ -240,6 +253,7 @@ export async function consumeNonInteractiveStream(
     parseableTextResponse = readResult.parseableTextResponse;
     reportedOutputTokens = readResult.reportedOutputTokens;
     outputCharacterCount = readResult.outputCharacterCount;
+    refused = readResult.refused;
     if (readResult.aborted) {
       return {
         functionCalls: [],
@@ -248,6 +262,7 @@ export async function consumeNonInteractiveStream(
         hookRestrictedAllowedTools,
         reportedOutputTokens,
         outputCharacterCount,
+        refused: false,
       };
     }
     hookRestrictedAllowedTools = readResult.hookRestrictedAllowedTools;
@@ -264,6 +279,33 @@ export async function consumeNonInteractiveStream(
     hookRestrictedAllowedTools,
     reportedOutputTokens,
     outputCharacterCount,
+    refused,
+  };
+}
+
+function abortedRead(
+  collected: {
+    textResponse: string;
+    hookRestrictedAllowedTools: string[] | undefined;
+  },
+  reportedOutputTokens: number | undefined,
+  outputCharacterCount: number,
+): {
+  textResponse: string;
+  parseableTextResponse: string;
+  hookRestrictedAllowedTools: string[] | undefined;
+  reportedOutputTokens: number | undefined;
+  outputCharacterCount: number;
+  aborted: true;
+  refused: false;
+} {
+  return {
+    ...collected,
+    parseableTextResponse: collected.textResponse,
+    reportedOutputTokens,
+    outputCharacterCount,
+    aborted: true,
+    refused: false,
   };
 }
 
@@ -289,32 +331,32 @@ async function readStreamToCompletion(
   reportedOutputTokens: number | undefined;
   outputCharacterCount: number;
   aborted: boolean;
+  refused: boolean;
 }> {
   let textResponse = '';
-  let parseableTextResponse = '';
   let hookRestrictedAllowedTools: string[] | undefined;
   let reportedOutputTokens: number | undefined;
-  const outputCounter = new GeneratedOutputCounter();
+  let refused = false;
+  let outputCounter = new GeneratedOutputCounter();
 
-  let result = await readNextNonInteractiveEvent(
-    iterator,
-    abortController,
-    timeoutController,
-    timeoutSignal,
-    effectiveTimeoutMs,
-    output,
-  );
+  const readNext = () =>
+    readNextNonInteractiveEvent(
+      iterator,
+      abortController,
+      timeoutController,
+      timeoutSignal,
+      effectiveTimeoutMs,
+      output,
+    );
+  let result = await readNext();
   while (result.done !== true) {
     const resp = result.value;
     if (abortController.signal.aborted) {
-      return {
-        textResponse,
-        parseableTextResponse,
-        hookRestrictedAllowedTools,
+      return abortedRead(
+        { textResponse, hookRestrictedAllowedTools },
         reportedOutputTokens,
-        outputCharacterCount: outputCounter.total,
-        aborted: true,
-      };
+        outputCounter.total,
+      );
     }
     if (resp.type === StreamEventType.CHUNK) {
       outputCounter.add(resp.value.content.blocks);
@@ -330,25 +372,30 @@ async function readStreamToCompletion(
       hookRestrictedAllowedTools =
         chunkResult.hookRestrictedAllowedTools ?? hookRestrictedAllowedTools;
       textResponse += chunkResult.text;
-      parseableTextResponse += chunkResult.text;
+      // The latest finish reason decides the attempt's outcome.
+      const reason = resp.value.finishReason;
+      if (reason !== undefined) refused = isRefusalFinishReason(reason);
+    } else if (resp.type === StreamEventType.RETRY) {
+      // The stream discarded the attempt read so far (a refusal resent
+      // unchanged, or a content retry): nothing it produced may be acted on.
+      functionCalls.length = 0;
+      textResponse = '';
+      hookRestrictedAllowedTools = undefined;
+      reportedOutputTokens = undefined;
+      outputCounter = new GeneratedOutputCounter();
+      refused = false;
     }
-    result = await readNextNonInteractiveEvent(
-      iterator,
-      abortController,
-      timeoutController,
-      timeoutSignal,
-      effectiveTimeoutMs,
-      output,
-    );
+    result = await readNext();
   }
 
   return {
     textResponse,
-    parseableTextResponse,
+    parseableTextResponse: textResponse,
     hookRestrictedAllowedTools,
     reportedOutputTokens,
     outputCharacterCount: outputCounter.total,
     aborted: false,
+    refused,
   };
 }
 
@@ -374,7 +421,7 @@ function hasEffectiveEmitter(
 
 function resolveNonInteractiveToolName(
   rawName: string | undefined,
-  toolsView: ExecutionLoopContext['toolsView'],
+  resolveToolName: ExecutionLoopContext['resolveToolName'],
   effectiveEmitterAvailable: boolean,
 ): string | null {
   if (
@@ -385,44 +432,44 @@ function resolveNonInteractiveToolName(
   ) {
     return SCOPE_LOCAL_EMIT_TOOL_NAME;
   }
-  return resolveToolName(rawName, toolsView);
+  return resolveToolName(rawName);
 }
 
-/**
- * Execute a single non-interactive turn: send the message, consume the
- * stream, and parse any textual tool calls.
- */
+/** A turn that yields nothing to act on (aborted, or refused by the model). */
+function emptyTurn(refused: boolean): {
+  functionCalls: ToolCallBlock[];
+  textResponse: string;
+  effectiveEmitterAvailable: boolean;
+  refused: boolean;
+} {
+  return {
+    functionCalls: [],
+    textResponse: '',
+    effectiveEmitterAvailable: false,
+    refused,
+  };
+}
+
 export async function runNonInteractiveTurn(
-  chat: ChatSession,
   currentMessages: IContent[],
   toolsList: ToolDeclaration[],
   abortController: AbortController,
   currentTurn: number,
-  sessionId: string,
-  subagentId: string,
   execCtx: ExecutionLoopContext,
-  config: Config,
-  logger: DebugLogger,
-  output: OutputObject,
+  ctx: NonInteractiveRunContext,
 ): Promise<{
   functionCalls: ToolCallBlock[];
   textResponse: string;
   effectiveEmitterAvailable: boolean;
+  refused: boolean;
 }> {
-  const blocks = currentMessages[0]?.blocks ?? [];
-  const messageParams = {
-    message: blocks,
-    config: {
-      abortSignal: abortController.signal,
-      tools: [{ functionDeclarations: toolsList }],
-    },
-  } as unknown as Parameters<typeof chat.sendMessageStream>[0];
-
-  const responseStream = await chat.sendMessageStream(
-    messageParams,
-    `${sessionId}#${subagentId}#${currentTurn}`,
+  const responseStream = await ctx.streamModel(
+    currentMessages[0]?.blocks ?? [],
+    toolsList,
+    abortController.signal,
+    `${ctx.sessionId}#${ctx.subagentId}#${currentTurn}`,
+    ctx.modelParameters,
   );
-
   const {
     functionCalls: rawCalls,
     textResponse,
@@ -430,24 +477,19 @@ export async function runNonInteractiveTurn(
     hookRestrictedAllowedTools,
     reportedOutputTokens,
     outputCharacterCount,
+    refused,
   } = await consumeNonInteractiveStream(
     responseStream,
     abortController,
     currentTurn,
-    config,
-    logger,
-    subagentId,
-    output,
+    ctx.streamTimeoutPolicy,
+    ctx.logger,
+    ctx.subagentId,
+    ctx.output,
   );
-  if (abortController.signal.aborted === true) {
-    return {
-      functionCalls: [],
-      textResponse: '',
-      effectiveEmitterAvailable: false,
-    };
-  }
+  if (abortController.signal.aborted === true) return emptyTurn(false);
   recordTurnOutputTokens(execCtx, reportedOutputTokens, outputCharacterCount);
-
+  if (refused) return emptyTurn(true);
   const effectiveEmitterAvailable = hasEffectiveEmitter(
     toolsList,
     hookRestrictedAllowedTools,
@@ -459,10 +501,10 @@ export async function runNonInteractiveTurn(
       parseableTextResponse,
       functionCalls,
       execCtx,
-      (rawName, toolsView) =>
+      (rawName) =>
         resolveNonInteractiveToolName(
           rawName,
-          toolsView,
+          execCtx.resolveToolName,
           effectiveEmitterAvailable,
         ),
       hookRestrictedAllowedTools,
@@ -474,6 +516,7 @@ export async function runNonInteractiveTurn(
     functionCalls,
     textResponse,
     effectiveEmitterAvailable,
+    refused: false,
   };
 }
 
@@ -508,21 +551,10 @@ export async function dispatchNonInteractiveTurnResult(
     return null;
   }
   if (functionCalls.length > 0) {
-    const nextMessages = await processFunctionCalls(
+    const nextMessages = await ctx.executeToolCalls(
       functionCalls,
       abortController,
       promptId,
-      {
-        output: ctx.output,
-        ...(ctx.outputConfig === undefined
-          ? {}
-          : { outputConfig: ctx.outputConfig }),
-        subagentId: ctx.subagentId,
-        logger: ctx.logger,
-        toolExecutorContext: ctx.toolExecutorContext,
-        config: ctx.config,
-        messageBus: ctx.messageBus,
-      },
     );
     const emittedKeysAfterToolCalls = Object.keys(ctx.output.emitted_vars);
     const completedDeclaredOutputs =
@@ -536,11 +568,7 @@ export async function dispatchNonInteractiveTurnResult(
     }
     return nextMessages;
   }
-  const todoReminder = await buildTodoCompletionPrompt(
-    ctx.runtimeContext,
-    ctx.subagentId,
-    ctx.logger,
-  );
+  const todoReminder = await ctx.readTodoCompletionPrompt();
   return checkGoalCompletion(execCtx, todoReminder, currentTurn);
 }
 
@@ -569,7 +597,6 @@ export function hasNonInteractiveMessages(
  * discriminated result so the caller loop has a single control branch.
  */
 async function runNonInteractiveLoopIteration(
-  chat: ChatSession,
   toolsList: ToolDeclaration[],
   abortController: AbortController,
   currentMessages: IContent[],
@@ -586,27 +613,25 @@ async function runNonInteractiveLoopIteration(
   if (check.shouldStop) return { action: 'stop' };
 
   const currentTurn = turnCounter.value++;
-  const sessionId = ctx.runtimeContext.state.sessionId;
-  const promptId = `${sessionId}#${ctx.subagentId}#${currentTurn}`;
+  const promptId = `${ctx.sessionId}#${ctx.subagentId}#${currentTurn}`;
   ctx.logger.debug(
     () => `Subagent ${ctx.subagentId} turn=${currentTurn} promptId=${promptId}`,
   );
 
-  const { functionCalls, effectiveEmitterAvailable } =
+  const { functionCalls, effectiveEmitterAvailable, refused } =
     await runNonInteractiveTurn(
-      chat,
       currentMessages,
       toolsList,
       abortController,
       currentTurn,
-      sessionId,
-      ctx.subagentId,
       execCtx,
-      ctx.config,
-      ctx.logger,
-      ctx.output,
+      ctx,
     );
   if (abortController.signal.aborted === true) return { action: 'abort' };
+  if (refused) {
+    terminateOnRefusal(execCtx);
+    return { action: 'stop' };
+  }
 
   // Only the output budget is re-checked here. Re-checking the turn and time
   // limits between receiving a response and dispatching its tool calls throws
@@ -645,7 +670,6 @@ async function runNonInteractiveLoopIteration(
  * iteration to {@link runNonInteractiveLoopIteration}.
  */
 export async function executeNonInteractiveRun(
-  chat: ChatSession,
   toolsList: ToolDeclaration[],
   abortController: AbortController,
   initialMessages: IContent[],
@@ -661,7 +685,6 @@ export async function executeNonInteractiveRun(
     let keepRunning = true;
     while (keepRunning) {
       const iteration = await runNonInteractiveLoopIteration(
-        chat,
         toolsList,
         abortController,
         currentMessages,

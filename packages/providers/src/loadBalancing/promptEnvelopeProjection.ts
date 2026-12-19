@@ -6,10 +6,9 @@
 
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import type { GenerateChatOptions } from '../IProvider.js';
+import type { GenerateChatOptions, IProvider } from '../IProvider.js';
 import type { ProviderManager } from '../ProviderManager.js';
 import type { CircuitBreakerManager } from './circuitBreakerManager.js';
-import type { FailoverState } from './failoverState.js';
 import type { TPMTracker } from './tpmTracker.js';
 import { resolveMemberAuthentication } from './memberAuthentication.js';
 import { optionsWithSelectedModelPrompt } from './selectedModelPrompt.js';
@@ -50,9 +49,9 @@ const projectionLogger = new DebugLogger(
  * project — capability unavailability is never an error at this seam.
  */
 export async function projectNextSubProfilePromptEnvelope(input: {
+  readonly bindDelegateProvider: (provider: IProvider) => IProvider;
   readonly config: LoadBalancingProviderConfig;
   readonly providerManager: ProviderManager;
-  readonly failoverState: FailoverState;
   readonly roundRobinIndex: number;
   /**
    * Failover-only eligibility predicate (PR #3715): a non-mutating
@@ -63,6 +62,7 @@ export async function projectNextSubProfilePromptEnvelope(input: {
   readonly buildDelegateResolvedOptions: (
     subProfile: ResolvedSubProfile | LoadBalancerSubProfile,
     options: GenerateChatOptions,
+    selectedSubProfile: ResolvedSubProfile | LoadBalancerSubProfile,
   ) => GenerateChatOptions;
   readonly options: GenerateChatOptions;
 }): Promise<PromptEnvelopeProjection | undefined> {
@@ -70,7 +70,7 @@ export async function projectNextSubProfilePromptEnvelope(input: {
     input.config.strategy === 'failover'
       ? selectEligibleFailoverMember(
           input.config.subProfiles,
-          input.failoverState.getIndex(),
+          0,
           input.isBackendEligible,
         )
       : input.config.subProfiles[input.roundRobinIndex];
@@ -88,17 +88,37 @@ export async function projectNextSubProfilePromptEnvelope(input: {
   const authenticatedSubProfile = await resolveMemberAuthentication(
     subProfile,
     projectionLogger,
+    input.providerManager.peekProviderKeyStorage(),
   );
   const resolvedOptions = input.buildDelegateResolvedOptions(
     authenticatedSubProfile,
     targetOptions,
+    subProfile,
   );
-  const delegateProjection =
-    await delegateProvider.projectPromptEnvelope(resolvedOptions);
+  const delegateProjection = await input
+    .bindDelegateProvider(delegateProvider)
+    .projectPromptEnvelope?.(resolvedOptions);
   if (delegateProjection === undefined) {
     return undefined;
   }
-  return toEstimateOnlyPromptEnvelopeProjection(delegateProjection);
+  const maxOutputTokens = resolveProjectedOutputLimit(resolvedOptions);
+  const { maxOutputTokens: _delegateLimit, ...projection } = delegateProjection;
+  return toEstimateOnlyPromptEnvelopeProjection({
+    ...projection,
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+  });
+}
+
+function resolveProjectedOutputLimit(
+  options: GenerateChatOptions,
+): number | undefined {
+  const value =
+    options.modelParameters === undefined
+      ? options.invocation?.ephemerals.maxOutputTokens
+      : options.modelParameters.genericMaxOutputTokens;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
 }
 
 /**
@@ -108,6 +128,7 @@ export async function projectNextSubProfilePromptEnvelope(input: {
  * skip traversal, which claims the start index and skips circuit-open or
  * TPM-ineligible backends. When no member is eligible, fall back to the
  * start-index member: the estimate-only seam never throws, and the send
+
  * path keeps sole authority over the all-unhealthy error. The failover
  * state is only read here (getIndex); no claim, advance, or owner change.
  */
@@ -148,6 +169,7 @@ export async function toEstimateOnlyPromptEnvelopeProjection(
     method,
     projectionRevision,
     unsupportedMedia,
+    maxOutputTokens,
     accounting,
     finalizedProjection,
     legacyEstimate,
@@ -159,6 +181,7 @@ export async function toEstimateOnlyPromptEnvelopeProjection(
     method,
     projectionRevision,
     unsupportedMedia,
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(accounting === undefined ? {} : { accounting }),
     finalizedProjection,
     legacyEstimate,
@@ -176,9 +199,9 @@ export async function toEstimateOnlyPromptEnvelopeProjection(
  * closes over that threshold instead of re-extracting it per member.
  */
 export async function projectLoadBalancerPromptEnvelope(input: {
+  readonly bindDelegateProvider: (provider: IProvider) => IProvider;
   readonly config: LoadBalancingProviderConfig;
   readonly providerManager: ProviderManager;
-  readonly failoverState: FailoverState;
   readonly roundRobinIndex: number;
   readonly circuitBreaker: Pick<CircuitBreakerManager, 'canAttemptBackend'>;
   readonly tpmTracker: Pick<TPMTracker, 'shouldSkipOnTPM'>;
@@ -186,13 +209,14 @@ export async function projectLoadBalancerPromptEnvelope(input: {
   readonly buildDelegateResolvedOptions: (
     subProfile: ResolvedSubProfile | LoadBalancerSubProfile,
     options: GenerateChatOptions,
+    selectedSubProfile: ResolvedSubProfile | LoadBalancerSubProfile,
   ) => GenerateChatOptions;
   readonly options: GenerateChatOptions;
 }): Promise<PromptEnvelopeProjection | undefined> {
   return projectNextSubProfilePromptEnvelope({
+    bindDelegateProvider: input.bindDelegateProvider,
     config: input.config,
     providerManager: input.providerManager,
-    failoverState: input.failoverState,
     roundRobinIndex: input.roundRobinIndex,
     isBackendEligible: (name) =>
       input.circuitBreaker.canAttemptBackend(name) &&

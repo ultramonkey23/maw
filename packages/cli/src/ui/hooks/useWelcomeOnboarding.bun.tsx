@@ -13,10 +13,8 @@ import { createMockSettings, renderHook } from '../../__tests__/render.js';
 import { createFakeAgent } from './agentStream/__tests__/helpers/createFakeAgent.js';
 
 interface RuntimeStub {
-  getCliProviderManager: () => {
-    listProviders: () => string[];
-    getActiveProviderName: () => string | null;
-  };
+  listProviders: () => string[];
+  providerStatus: () => { providerName: string | null };
   listAvailableModels: (provider?: string) => Promise<unknown[]>;
   setActiveModel: (modelId: string) => Promise<void>;
   listSavedProfiles: () => Promise<string[]>;
@@ -26,10 +24,8 @@ interface RuntimeStub {
 }
 
 const defaultRuntime: RuntimeStub = {
-  getCliProviderManager: () => ({
-    listProviders: () => [],
-    getActiveProviderName: () => null,
-  }),
+  listProviders: () => [],
+  providerStatus: () => ({ providerName: null }),
   listAvailableModels: async () => [],
   setActiveModel: async () => {},
   listSavedProfiles: async () => [],
@@ -43,8 +39,18 @@ const defaultRuntime: RuntimeStub = {
 // not capture the value at registration time — it reads through the `let` binding),
 // letting each test plug in a different fake runtime API.
 let currentRuntime: RuntimeStub = defaultRuntime;
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  useRuntimeApi: () => currentRuntime,
+const selectedRuntimeMock1 = (() =>
+  (() => {
+    const useSelectedTestRuntime = () => currentRuntime;
+    return { useRuntimeApi: useSelectedTestRuntime };
+  })())();
+void vi.mock('../contexts/RuntimeContext.js', () => selectedRuntimeMock1);
+void vi.mock(
+  '../../__tests__/runtime-context-fixture.js',
+  () => selectedRuntimeMock1,
+);
+void vi.mock('../contexts/OAuthControlContext.js', () => ({
+  useOAuthControl: () => ({ authenticate: async () => {} }),
 }));
 
 import { useWelcomeOnboarding } from './useWelcomeOnboarding.js';
@@ -54,6 +60,41 @@ import {
 } from '../../config/welcomeConfig.js';
 
 const agent = createFakeAgent([]);
+
+function isWelcomeModel(value: unknown): value is { id: string; name: string } {
+  if (typeof value !== 'object' || value === null) return false;
+  if (!('id' in value) || typeof value.id !== 'string') return false;
+  return 'name' in value && typeof value.name === 'string';
+}
+const welcomeBindings = new WeakMap<
+  RuntimeStub,
+  ReturnType<typeof bindWelcomeOperations>
+>();
+function bindWelcomeOperations(runtime: RuntimeStub) {
+  return {
+    listProviders: runtime.listProviders,
+    listAvailableModels: async (provider?: string) =>
+      (await runtime.listAvailableModels(provider)).filter(isWelcomeModel),
+    setActiveModel: runtime.setActiveModel,
+    readProviderStatus: runtime.providerStatus,
+    listSavedProfiles: runtime.listSavedProfiles,
+    saveProfileSnapshot: runtime.saveProfileSnapshot,
+    setDefaultProfileName: runtime.setDefaultProfileName,
+    loadProfileByName: runtime.loadProfileByName,
+    switchProviderAfterAuth: (provider: string) =>
+      agent.setProvider(provider, undefined, { autoOAuth: false }),
+    updateActiveProviderApiKey: async () => ({ message: '', providerName: '' }),
+    authenticate: async () => {},
+  };
+}
+function welcomeOperations(runtime: RuntimeStub) {
+  let operations = welcomeBindings.get(runtime);
+  if (!operations) {
+    operations = bindWelcomeOperations(runtime);
+    welcomeBindings.set(runtime, operations);
+  }
+  return operations;
+}
 
 interface PersistedWelcomeConfig {
   welcomeCompleted: boolean;
@@ -182,7 +223,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       expect(result.current.showWelcome).toBe(true);
@@ -194,7 +235,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
           suppressStartup: true,
         }),
       );
@@ -207,7 +248,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: false,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       expect(result.current.showWelcome).toBe(false);
@@ -221,7 +262,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       expect(result.current.showWelcome).toBe(false);
@@ -233,7 +274,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
           suppressStartup: true,
         }),
       );
@@ -249,7 +290,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
           suppressStartup: true,
         }),
       );
@@ -268,7 +309,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       act(() => {
@@ -298,7 +339,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       act(() => {
@@ -337,7 +378,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       await act(async () => {
@@ -356,7 +397,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       let caught: unknown;
@@ -386,7 +427,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       await act(async () => {
@@ -408,7 +449,7 @@ describe('useWelcomeOnboarding', () => {
         useWelcomeOnboarding({
           settings: createMockSettings({}),
           isFolderTrustComplete: true,
-          agent,
+          ...welcomeOperations(currentRuntime),
         }),
       );
       await act(async () => {

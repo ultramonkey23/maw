@@ -31,6 +31,9 @@ import {
   type StreamResponseOptions,
   type WebSocketTransport,
 } from './openAIResponsesWebSocketTransport.js';
+import { requirePhysicalTransportAttempt } from '../retryTransportOwnership.js';
+import { hasTransportAttemptRemaining } from '../transportAttemptBudget.js';
+import { routingSendObserver } from '../routingTrace.js';
 import type { ResponsesExecutorDeps } from './openAIResponsesExecutor.js';
 
 export async function* streamResponses(
@@ -63,7 +66,7 @@ async function* streamOverWebSocketWithRenewal(
   deps: ResponsesExecutorDeps,
   transport: WebSocketTransport,
 ): AsyncIterableIterator<IContent> {
-  const streamOptions = await buildWebSocketStreamOptions(params, deps);
+  const streamOptions = buildWebSocketStreamOptions(params);
   try {
     yield* streamOverWebSocketOrFallback(
       transport,
@@ -110,11 +113,10 @@ async function* streamOverWebSocketWithRenewal(
   }
 }
 
-async function buildWebSocketStreamOptions(
+function buildWebSocketStreamOptions(
   params: StreamResponsesParams,
-  deps: ResponsesExecutorDeps,
-): Promise<StreamResponseOptions> {
-  const headers = await buildWebSocketHandshakeHeaders(params, deps);
+): StreamResponseOptions {
+  const headers = buildWebSocketHandshakeHeaders(params);
   return {
     responsesURL: `${params.baseURL}/responses`,
     headers,
@@ -122,6 +124,11 @@ async function buildWebSocketStreamOptions(
     includeThinkingInResponse: params.includeThinkingInResponse,
     responsesStored: params.responsesStored,
     onStreamLiveness: params.normalizedOptions.onStreamLiveness,
+    canSendRequest: () =>
+      hasTransportAttemptRemaining(params.normalizedOptions),
+    beforeRequestSend: () =>
+      requirePhysicalTransportAttempt(params.normalizedOptions),
+    onRequestSent: routingSendObserver(params.normalizedOptions.metadata),
   };
 }
 

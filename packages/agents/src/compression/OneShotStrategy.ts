@@ -1,9 +1,13 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { bindCompressionProvider } from './utils.js';
 /**
  * @plan PLAN-20260211-HIGHDENSITY.P03
  * @plan PLAN-20260211-HIGHDENSITY.P05
@@ -19,13 +23,12 @@
  * above the preserved messages.
  */
 
-import { readFileSync } from 'node:fs';
 import type {
   IContent,
   UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type {
@@ -40,24 +43,27 @@ import type {
 import {
   CompressionExecutionError,
   EmptySummaryError,
-  PromptResolutionError,
   isTransientCompressionError,
 } from '@vybestack/llxprt-code-core/core/compression/types.js';
 import {
   adjustForToolCallBoundary,
   aggregateTextFromBlocks,
   buildTriggerInstruction,
-  COMPRESSION_SECURITY_PREAMBLE,
+  buildContextInjections,
+  buildSecurityPreamble,
   runVerificationPass,
   sanitizeHistoryForCompression,
 } from './utils.js';
-import { getCompressionPrompt } from '@vybestack/llxprt-code-core/core/prompts.js';
+import {
+  COMPRESSION_PROMPT_FILES,
+  loadCompressionPromptFile,
+} from '@vybestack/llxprt-code-core/core/compression/compressionPromptFiles.js';
+import { stripScratchpadSections } from '@vybestack/llxprt-code-core/services/history/compressionSummaryScratchpad.js';
 import { buildContinuationDirective } from '@vybestack/llxprt-code-core/core/compression/continuationDirective.js';
-import { buildTranscriptPathNotice } from '@vybestack/llxprt-code-core/core/compression/transcriptPathNotice.js';
 import { buildCompressionChatOptions } from './compressionSystemPrompt.js';
 function destructureProviderResult(result: CompressionProviderResult): {
   provider: IProvider;
-  resolvedRuntime: ProviderRuntimeContext;
+  resolvedRuntime: ProviderRequestCollaborators;
   resolvedConfig?: Config;
   resolvedOptions?: RuntimeGenerateChatOptions['resolved'];
   invocation?: RuntimeGenerateChatOptions['invocation'];
@@ -78,6 +84,13 @@ const MINIMUM_COMPRESS_MESSAGES = 4;
 // ---------------------------------------------------------------------------
 
 export class OneShotStrategy implements CompressionStrategy {
+  constructor(
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private readonly providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
+  ) {}
+
   readonly name = 'one-shot' as const;
   readonly requiresLLM = true;
   /** @plan PLAN-20260211-HIGHDENSITY.P03 @requirement REQ-HD-001.3 */
@@ -119,7 +132,7 @@ export class OneShotStrategy implements CompressionStrategy {
     );
 
     const {
-      text: summary,
+      text: rawSummary,
       usage: capturedUsage,
       diagnostics,
     } = await this.callProvider(
@@ -132,6 +145,7 @@ export class OneShotStrategy implements CompressionStrategy {
       invocation,
     );
 
+    const summary = stripScratchpadSections(rawSummary);
     if (!summary.trim()) {
       throw new EmptySummaryError('one-shot', diagnostics);
     }
@@ -153,6 +167,8 @@ export class OneShotStrategy implements CompressionStrategy {
       finalSummary,
       capturedUsage,
       context.activeTodos,
+      provider.name,
+      resolvedOptions?.model ?? null,
     );
   }
 
@@ -160,13 +176,16 @@ export class OneShotStrategy implements CompressionStrategy {
     context: CompressionContext,
     toCompress: IContent[],
   ): IContent[] {
-    const prompt = this.resolvePrompt(context);
-    const triggerInstruction = buildTriggerInstruction(toCompress);
+    const prompt = loadCompressionPromptFile(
+      context,
+      COMPRESSION_PROMPT_FILES.instructions,
+    );
+    const triggerInstruction = buildTriggerInstruction(context, toCompress);
     return [
-      COMPRESSION_SECURITY_PREAMBLE,
+      buildSecurityPreamble(context),
       { speaker: 'human', blocks: [{ type: 'text', text: prompt }] },
       ...sanitizeHistoryForCompression(toCompress),
-      ...this.buildContextInjections(context),
+      ...buildContextInjections(context),
       {
         speaker: 'human',
         blocks: [{ type: 'text', text: triggerInstruction }],
@@ -178,7 +197,7 @@ export class OneShotStrategy implements CompressionStrategy {
     context: CompressionContext,
     provider: IProvider,
     summary: string,
-    resolvedRuntime: ProviderRuntimeContext,
+    resolvedRuntime: ProviderRequestCollaborators,
     resolvedConfig: Config | undefined,
     resolvedOptions: RuntimeGenerateChatOptions['resolved'] | undefined,
     invocation: RuntimeGenerateChatOptions['invocation'] | undefined,
@@ -190,6 +209,10 @@ export class OneShotStrategy implements CompressionStrategy {
       provider,
       summary,
       context,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
       resolvedRuntime,
       resolvedConfig,
       resolvedOptions,
@@ -204,6 +227,8 @@ export class OneShotStrategy implements CompressionStrategy {
     finalSummary: string,
     capturedUsage: UsageStats | undefined,
     activeTodos: string | undefined,
+    summaryAuthorProvider: string,
+    summaryAuthorModel: string | null,
   ): StrategyCompressionResult {
     const summaryEntry: IContent = {
       speaker: 'human' as const,
@@ -242,6 +267,11 @@ export class OneShotStrategy implements CompressionStrategy {
       topPreserved: 0,
       bottomPreserved: toKeep.length,
       middleCompressed: toCompress.length,
+      auditProvenance: {
+        summaryAuthorModel,
+        summaryAuthorProvider,
+        compressionStrategy: 'one-shot',
+      },
       ...(capturedUsage ? { usage: capturedUsage } : {}),
     };
 
@@ -278,33 +308,25 @@ export class OneShotStrategy implements CompressionStrategy {
     };
   }
 
-  private resolvePrompt(context: CompressionContext): string {
-    const resolved = context.promptResolver.resolveFile(
-      context.promptBaseDir,
-      'compression.md',
-      context.promptContext,
+  private bindProvider(
+    provider: IProvider,
+    config: Config | undefined,
+  ): IProvider {
+    return bindCompressionProvider(
+      provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      config?.getTargetDir(),
     );
-
-    if (resolved.found && resolved.path) {
-      try {
-        return readFileSync(resolved.path, 'utf-8');
-      } catch {
-        // Fall through to hardcoded default
-      }
-    }
-
-    const fallback = getCompressionPrompt();
-    if (!fallback) {
-      throw new PromptResolutionError('compression.md');
-    }
-    return fallback;
   }
 
   private async callProvider(
     provider: IProvider,
     request: IContent[],
     context: CompressionContext,
-    resolvedRuntime: ProviderRuntimeContext,
+    resolvedRuntime: ProviderRequestCollaborators,
     resolvedConfig: Config | undefined,
     resolvedOptions: RuntimeGenerateChatOptions['resolved'] | undefined,
     invocation: RuntimeGenerateChatOptions['invocation'] | undefined,
@@ -317,7 +339,6 @@ export class OneShotStrategy implements CompressionStrategy {
       blockTypeCounts?: Record<string, number>;
     };
   }> {
-    const providerRuntime = resolvedRuntime;
     // Declared above the try block so partial diagnostics are available
     // to the catch handler when a mid-stream error interrupts the loop.
     let summary = '';
@@ -328,10 +349,13 @@ export class OneShotStrategy implements CompressionStrategy {
     const blockTypeCounts: Record<string, number> = {};
 
     try {
-      const stream = provider.generateChatCompletion(
+      const stream = this.bindProvider(
+        provider,
+        resolvedConfig,
+      ).generateChatCompletion(
         await buildCompressionChatOptions({
           contents: request,
-          providerRuntime,
+          providerRuntime: resolvedRuntime,
           resolvedConfig,
           fallbackConfig: context.config,
           resolvedOptions,
@@ -339,6 +363,7 @@ export class OneShotStrategy implements CompressionStrategy {
           fallbackModel: context.runtimeState.model,
           runtimeState: context.runtimeState,
           provider,
+          modelParameters: context.modelParameters,
           source: 'OneShotStrategy.callProvider',
         }),
       );
@@ -400,41 +425,5 @@ export class OneShotStrategy implements CompressionStrategy {
         middleCompressed: 0,
       },
     };
-  }
-
-  /**
-   * @plan PLAN-20260211-HIGHDENSITY.P23
-   * @requirement REQ-HD-011.3, REQ-HD-012.2
-   */
-  private buildContextInjections(context: CompressionContext): IContent[] {
-    const injections: IContent[] = [];
-
-    if (context.activeTodos && context.activeTodos.trim().length > 0) {
-      injections.push({
-        speaker: 'human',
-        blocks: [
-          {
-            type: 'text',
-            text: `The following are the current active todo/task items. When summarizing, preserve context about why each task exists and what has been tried:
-
-${context.activeTodos}`,
-          },
-        ],
-      });
-    }
-
-    if (context.transcriptPath) {
-      injections.push({
-        speaker: 'human',
-        blocks: [
-          {
-            type: 'text',
-            text: buildTranscriptPathNotice(context.transcriptPath),
-          },
-        ],
-      });
-    }
-
-    return injections;
   }
 }

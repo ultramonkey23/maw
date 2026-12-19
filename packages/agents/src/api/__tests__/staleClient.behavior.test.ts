@@ -1,8 +1,11 @@
+import { recordToolCompletions } from '../../session/record-tool-completions.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { createToolControlDeps } from './helpers/fakeToolControlDeps.js';
+import { MockTool } from '@vybestack/llxprt-code-test-utils/core/mock-tool.js';
 
 /**
  * Behavioral tests for the stale-client rebuild guard and public
@@ -17,22 +20,18 @@
  *     ?? config.getModel), proving live-client resolution.
  */
 
-import { describe, it, expect, vi } from 'bun:test';
+import { describe, it, expect } from 'bun:test';
 import {
   buildAgent,
   drain,
   countType,
-  internalConfig,
   type AgentEvent,
 } from './helpers/agentHarness.js';
 import { ToolControl } from '../control/toolControl.js';
-import type { ToolControlDeps } from '../control/toolControl.js';
-import { getToolKeyStorage } from '@vybestack/llxprt-code-core';
-import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 import type { CompletedToolCall } from '@vybestack/llxprt-code-core/scheduler/types.js';
 import type { AgentClientContract } from '@vybestack/llxprt-code-core/core/clientContract.js';
 
-/** Builds a ToolControl with a mock resolveClient returning a recording client. */
+/** Builds a ToolControl using the real session persistence operation. */
 function createToolControlWithRecordingClient(options: {
   sequenceModel: string | null;
   configModel: string;
@@ -65,21 +64,12 @@ function createToolControlWithRecordingClient(options: {
     options.sequenceModel,
   );
 
-  const config = {
-    getModel: () => options.configModel,
-  } as unknown as ToolControlDeps['config'];
-
-  const deps: ToolControlDeps = {
-    messageBus: new MessageBus(),
-    config,
-    editorCallbacksHolder: { editorCallbacks: {} },
-    displayCallbacksHolder: {},
-    resolveClient: () => currentClient,
-    keysDeps: { getStorage: () => getToolKeyStorage() },
-  };
+  const toolControl = createToolControlDeps([], (calls) =>
+    recordToolCompletions(currentClient, () => options.configModel, calls),
+  ).control;
 
   return {
-    toolControl: new ToolControl(deps),
+    toolControl,
     recordedCalls,
     setClient: (client: AgentClientContract) => {
       currentClient = client;
@@ -87,15 +77,20 @@ function createToolControlWithRecordingClient(options: {
   };
 }
 
+const completedTool = new MockTool('list_directory');
 const SAMPLE_COMPLETED: CompletedToolCall[] = [
   {
     request: {
       callId: 'caller-call-1',
+      prompt_id: 'caller-prompt-1',
       name: 'list_directory',
       args: { path: '/tmp' },
       isClientInitiated: true,
     },
     response: {
+      callId: 'caller-call-1',
+      resultDisplay: 'file1.txt',
+      errorType: undefined,
       responseParts: [
         {
           type: 'tool_response',
@@ -107,73 +102,81 @@ const SAMPLE_COMPLETED: CompletedToolCall[] = [
       error: undefined,
     },
     status: 'success',
-  } as CompletedToolCall,
+    tool: completedTool,
+    invocation: completedTool.build({ path: '/tmp' }),
+  },
 ];
 
 describe('stale-client rebuild guard + recordCompletedToolCalls (issue #2372 Phase A changes 4 + 5)', () => {
-  it('agent.stream() rebuilds the loop when the config agent client has changed (stale-client guard)', async () => {
+  it('persists tool completions through a public model replacement without exposing either client', async () => {
     const { agent, cleanup } = await buildAgent('plain-text.jsonl');
     try {
-      const config = internalConfig(agent);
+      await drain(agent.stream('initialize history'));
+      agent.tools.recordCompletedToolCalls(SAMPLE_COMPLETED);
+      expect(JSON.stringify(await agent.getHistory())).toContain(
+        'caller-call-1',
+      );
+      await agent.setModel('replacement-recording-model');
+      const next: CompletedToolCall[] = SAMPLE_COMPLETED.map((call) => ({
+        ...call,
+        request: { ...call.request, callId: 'replacement-call-2' },
+        response: {
+          ...call.response,
+          callId: 'replacement-call-2',
+          responseParts: call.response.responseParts.map((part) =>
+            part.type === 'tool_response'
+              ? { ...part, callId: 'replacement-call-2' }
+              : part,
+          ),
+        },
+      }));
+      agent.tools.recordCompletedToolCalls(next);
+      const history = JSON.stringify(await agent.getHistory());
+      expect(history).toContain('caller-call-1');
+      expect(history).toContain('replacement-call-2');
+      expect(agent.getModel()).toBe('replacement-recording-model');
+    } finally {
+      await cleanup();
+    }
+  });
 
+  it('agent.stream() rebuilds the loop when the config agent client has changed (stale-client guard)', async () => {
+    const { agent, cleanup } = await buildAgent('plain-text-two-turns.jsonl');
+    try {
       // Drive one turn so the loop is initialized and bound to the initial client.
       const first = await drain(agent.stream('first turn'));
       expect(countType(first, 'done')).toBe(1);
 
-      // Capture the clients BEFORE and AFTER refreshAuth, and spy on their
-      // sendMessageStream so we can prove the second turn hit the NEW client.
-      const originalClient = config.getAgentClient();
-      const originalSendSpy = vi.spyOn(
-        originalClient,
-        'sendMessageStream' as keyof typeof originalClient,
-      );
-
       // Simulate an external refreshAuth that replaces the client on the config.
-      await config.refreshAuth(undefined);
-      const newClient = config.getAgentClient();
-      expect(newClient).not.toBe(originalClient);
+      await agent.sessionClient.refreshAuth(undefined);
 
-      const newSendSpy = vi.spyOn(
-        newClient,
-        'sendMessageStream' as keyof typeof newClient,
-      );
-
-      // The next stream() call must detect the stale client and rebuild.
+      // The next stream() call must detect the stale client and rebuild. A turn
+      // run on the retired client could not write to the history the agent reads.
       const events: AgentEvent[] = await drain(agent.stream('second turn'));
       expect(countType(events, 'done')).toBe(1);
-
-      // The second turn MUST have hit the NEW client, not the original.
-      expect(newSendSpy).toHaveBeenCalled();
-      // The original client's sendMessageStream was spied AFTER the first turn
-      // completed, so it should have zero calls — the second turn did not use it.
-      expect(originalSendSpy).not.toHaveBeenCalled();
+      expect(countType(events, 'error')).toBe(0);
+      const history = JSON.stringify(await agent.getHistory());
+      expect(history).toContain('first turn');
+      expect(history).toContain('second turn');
     } finally {
       await cleanup();
     }
   });
 
   it('stale-client guard does not rebuild when the client is unchanged (no-op)', async () => {
-    const { agent, cleanup } = await buildAgent('plain-text.jsonl');
+    const { agent, cleanup } = await buildAgent('plain-text-two-turns.jsonl');
     try {
-      const config = internalConfig(agent);
       const first = await drain(agent.stream('first'));
       expect(countType(first, 'done')).toBe(1);
 
-      // Spy on the current client's sendMessageStream before the second turn.
-      // Since the client is unchanged, the stale-client guard is a no-op and
-      // the SAME client must be reused.
-      const currentClient = config.getAgentClient();
-      const sendSpy = vi.spyOn(
-        currentClient,
-        'sendMessageStream' as keyof typeof currentClient,
-      );
-
-      // No client change — the second turn should still drive successfully.
+      // No client change — the second turn should still drive successfully on
+      // the same client.
       const events = await drain(agent.stream('second'));
       expect(countType(events, 'done')).toBe(1);
-
-      // The same client WAS called (not rebuilt to a different client).
-      expect(sendSpy).toHaveBeenCalled();
+      expect(countType(events, 'error')).toBe(0);
+      const history = JSON.stringify(await agent.getHistory());
+      expect(history).toContain('first');
+      expect(history).toContain('second');
     } finally {
       await cleanup();
     }
@@ -249,25 +252,12 @@ describe('stale-client rebuild guard + recordCompletedToolCalls (issue #2372 Pha
     expect(newRecordedCalls[0].batch).toStrictEqual(SAMPLE_COMPLETED);
   });
 
-  it('recordCompletedToolCalls is best-effort: does not throw when resolveClient throws', () => {
-    // Construct a ToolControl directly with a resolveClient that throws,
+  it('recordCompletedToolCalls is best-effort: does not throw when session history is unavailable', () => {
+    // Construct a ToolControl directly with a history operation that throws,
     // proving the catch path does not propagate the error.
-    const config = {
-      getModel: () => 'fallback-model',
-    } as unknown as ToolControlDeps['config'];
-
-    const deps: ToolControlDeps = {
-      messageBus: new MessageBus(),
-      config,
-      editorCallbacksHolder: { editorCallbacks: {} },
-      displayCallbacksHolder: {},
-      resolveClient: () => {
-        throw new Error('chat unavailable');
-      },
-      keysDeps: { getStorage: () => getToolKeyStorage() },
-    };
-
-    const toolControl = new ToolControl(deps);
+    const toolControl = createToolControlDeps([], () => {
+      throw new Error('chat unavailable');
+    }).control;
 
     // Must not throw even though resolveClient throws.
     expect(() => {

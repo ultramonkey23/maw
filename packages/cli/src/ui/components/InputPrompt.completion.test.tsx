@@ -3,6 +3,10 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
 
 import {
   automock,
@@ -19,7 +23,7 @@ import type { TextBuffer } from './shared/text-buffer.js';
 import type { Config } from '@vybestack/llxprt-code-core';
 import { ApprovalMode } from '@vybestack/llxprt-code-core';
 import * as path from 'node:path';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import type { SlashCommand } from '../commands/types.js';
 import { CommandKind } from '../commands/types.js';
 import {
   describe,
@@ -137,7 +141,7 @@ describe('InputPrompt', () => {
   let mockInputHistory: UseInputHistoryReturn;
   let mockReverseSearchCompletion: UseReverseSearchCompletionReturn;
   let mockBuffer: TextBuffer;
-  let mockCommandContext: CommandContext;
+  let mockCommandContext: CommandOwnerFixture;
   // The buffer's setText spy, held under its Mock type so tests can inspect
   const mockedUseShellHistory = useShellHistory as Mock<typeof useShellHistory>;
   const mockedUseCommandCompletion = useCommandCompletion as Mock<
@@ -211,6 +215,7 @@ describe('InputPrompt', () => {
     mockedUseShellHistory.mockReturnValue(mockShellHistory);
 
     mockCommandCompletion = {
+      activeHint: '',
       suggestions: [],
       activeSuggestionIndex: -1,
       isLoadingSuggestions: false,
@@ -260,20 +265,20 @@ describe('InputPrompt', () => {
     );
 
     props = {
+      enableFuzzyFiltering: true,
       buffer: mockBuffer,
       onSubmit: vi.fn(),
       userMessages: [],
       onClearScreen: vi.fn(),
-      config: {
+      config: composeFixtureRuntime({
+        getMcpServers: () => undefined,
         getProjectRoot: () => path.join('test', 'project'),
         getTargetDir: () => path.join('test', 'project', 'src'),
         getVimMode: () => false,
-        getWorkspaceContext: () => ({
-          getDirectories: () => ['/test/project/src'],
-        }),
-      } as unknown as Config,
+      } as unknown as Config),
       slashCommands: mockSlashCommands,
       commandContext: mockCommandContext,
+      generatePromptContent: null,
       shellModeActive: false,
       setShellModeActive: vi.fn(),
       approvalMode: ApprovalMode.DEFAULT,
@@ -299,7 +304,7 @@ describe('InputPrompt', () => {
 
         const { stdin, unmount } = renderWithProviders(
           <InputPrompt {...props} />,
-          { kittyProtocolEnabled: false },
+          {},
         );
 
         await (keyName === 'Tab'
@@ -322,7 +327,7 @@ describe('InputPrompt', () => {
 
       const { stdin, unmount } = renderWithProviders(
         <InputPrompt {...props} />,
-        { kittyProtocolEnabled: false },
+        {},
       );
 
       await act(async () => stdin.write('\x1B'));
@@ -449,9 +454,9 @@ describe('InputPrompt', () => {
           mockBuffer.lines = text.split('\n');
           mockBuffer.viewportVisualLines = text.split('\n');
           mockBuffer.visualCursor = visualCursor as [number, number];
-          mockBuffer.visualToLogicalMap = visualToLogicalMap as Array<
-            [number, number]
-          >;
+          mockBuffer.visualToLogicalMap = visualToLogicalMap.map(
+            ([row, col]): [number, number] => [row, col],
+          );
 
           const { stdout, unmount } = renderWithProviders(
             <InputPrompt {...props} />,
@@ -529,42 +534,6 @@ describe('InputPrompt', () => {
   });
 
   describe('multiline paste', () => {
-    it.each([
-      {
-        description: 'with \n newlines',
-        pastedText: 'This \n is \n a \n multiline \n paste.',
-      },
-      {
-        description: 'with extra slashes before \n newlines',
-        pastedText: 'This \\\n is \\\n a \\\n multiline \\\n paste.',
-      },
-      {
-        description: 'with \r\n newlines',
-        pastedText: 'This\r\nis\r\na\r\nmultiline\r\npaste.',
-      },
-    ])('should handle multiline paste $description', async ({ pastedText }) => {
-      const { stdin, unmount } = renderWithProviders(
-        <InputPrompt {...props} />,
-      );
-
-      // Simulate a bracketed paste event from the terminal
-      await act(async () => {
-        stdin.write(`\x1b[200~${pastedText}\x1b[201~`);
-      });
-      // Each of these pastes is five lines, which is at or above
-      // LARGE_PASTE_LINE_THRESHOLD, so the prompt collapses it to a placeholder
-      // instead of inserting the raw text.
-      await waitFor(() => {
-        expect(props.buffer.setText).toHaveBeenCalledTimes(1);
-      });
-      expect(props.buffer.setText).toHaveBeenCalledWith(
-        expect.stringContaining('lines pasted'),
-      );
-      expect(props.buffer.handleInput).not.toHaveBeenCalled();
-
-      unmount();
-    });
-
     it('inserts a paste below the large-paste threshold as a single input with normalised newlines', async () => {
       const { stdin, unmount } = renderWithProviders(
         <InputPrompt {...props} />,
@@ -674,7 +643,7 @@ describe('InputPrompt', () => {
 
         const { stdin, unmount } = renderWithProviders(
           <InputPrompt {...props} />,
-          { kittyProtocolEnabled: true },
+          {},
         );
         await act(async () => {
           await runAllTimersAsync();

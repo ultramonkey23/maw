@@ -5,14 +5,15 @@
  */
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'bun:test';
-import { diagnosticsCommand } from './diagnosticsCommand.js';
+import { registerDiagnosticsCommand } from '../../__tests__/diagnostics-command-test-owner.js';
 import type { MessageActionReturn } from './types.js';
-import { MCPOAuthTokenStorage } from '@vybestack/llxprt-code-core';
+import { KeychainTokenStorage } from '@vybestack/llxprt-code-mcp';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import {
   createTestToken,
   createMockTokenStore,
   setupDiagnosticsTest,
+  createDiagnosticsOAuthControl,
   teardownDiagnosticsTest,
   type DiagnosticsTestSetup,
 } from './__tests__/diagnosticsCommand-test-helpers.js';
@@ -22,17 +23,19 @@ const runtimeMocks = {
   getRuntimeApiMock: vi.fn(),
 };
 
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: runtimeMocks.getRuntimeApiMock,
-}));
-
 describe('diagnosticsCommand OAuth token display (edges)', () => {
   let setup: DiagnosticsTestSetup;
   let mockContext: ReturnType<typeof setupDiagnosticsTest>['mockContext'];
 
   beforeEach(() => {
     setup = setupDiagnosticsTest();
+    Object.defineProperty(setup.mockContext, 'runtimeApi', {
+      get: () => runtimeMocks.getRuntimeApiMock(),
+    });
     mockContext = setup.mockContext;
+    mockContext.oauthControl = createDiagnosticsOAuthControl(() =>
+      runtimeMocks.getRuntimeApiMock().oauthFixture(),
+    );
   });
 
   afterEach(() => {
@@ -61,16 +64,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -99,16 +105,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -137,16 +146,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -175,16 +187,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -203,16 +218,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => null),
+        oauthFixture: vi.fn(() => null),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -238,16 +256,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -278,7 +299,10 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
         },
       };
 
-      MCPOAuthTokenStorage.setTokenStore(errorStorage);
+      vi.spyOn(
+        KeychainTokenStorage.prototype,
+        'getAllCredentials',
+      ).mockImplementation(errorStorage.getAllCredentials);
 
       const mockOAuthManager = {
         getSupportedProviders: vi.fn(() => []),
@@ -295,16 +319,19 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => mockOAuthManager),
+        oauthFixture: vi.fn(() => mockOAuthManager),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -321,18 +348,21 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings: {},
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => {
+        oauthFixture: vi.fn(() => {
           throw new Error('OAuth manager error');
         }),
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
 
       expect(result?.type).toBe('message');
       const messageResult = result as MessageActionReturn;
@@ -357,13 +387,13 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
           modelParams: {},
           ephemeralSettings,
         })),
-        getActiveProviderStatus: vi.fn(() => ({
+        providerStatus: vi.fn(() => ({
           providerName: 'test-provider',
         })),
-        getCliProviderManager: vi.fn(() => ({
+        providerManager: vi.fn(() => ({
           getProviderByName: vi.fn(() => null),
         })),
-        maybeGetCliOAuthManager: vi.fn(() => null),
+        oauthFixture: vi.fn(() => null),
       });
     }
 
@@ -372,7 +402,10 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
         'auth-key-name': 'my-production-key',
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
       const content = (result as MessageActionReturn).content;
 
       expect(content).toContain('auth-key-name: my-production-key');
@@ -384,7 +417,10 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
         'auth-key': 'sk-abcdefghijklmnop',
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
       const content = (result as MessageActionReturn).content;
 
       expect(content).toContain('auth-key:');
@@ -397,7 +433,10 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
         'auth-keyfile': '/home/user/.secrets/api-key.txt',
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
       const content = (result as MessageActionReturn).content;
 
       expect(content).toContain(
@@ -411,7 +450,10 @@ describe('diagnosticsCommand OAuth token display (edges)', () => {
         'auth-key-name': 'work-anthropic',
       });
 
-      const result = await diagnosticsCommand.action?.(mockContext, '');
+      const result = await registerDiagnosticsCommand(mockContext).action!(
+        mockContext,
+        '',
+      );
       const content = (result as MessageActionReturn).content;
 
       expect(content).toContain('auth-key-name: work-anthropic');

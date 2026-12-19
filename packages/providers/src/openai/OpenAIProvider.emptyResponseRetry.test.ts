@@ -1,3 +1,4 @@
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { assertDefined } from '@vybestack/llxprt-code-test-utils';
 import { describe, it, expect, beforeEach, vi } from 'bun:test';
 import { OpenAIProvider } from './OpenAIProvider.js';
@@ -8,6 +9,10 @@ import { createProviderCallOptions } from '@vybestack/llxprt-code-test-utils/cor
 import type { SettingsService } from '@vybestack/llxprt-code-settings';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = (input, init) =>
+  globalThis.fetch(input, init);
 
 // Mock fetch globally
 const fetchMock = vi.fn<typeof fetch>();
@@ -226,22 +231,18 @@ describe('OpenAIProvider empty response retry (issue #584)', () => {
 
     const tools: ITool[] = [
       {
-        functionDeclarations: [
-          {
-            name: 'FindFiles',
-            description: 'Find files matching a pattern',
-            parametersJsonSchema: {
-              type: 'object',
-              properties: {
-                pattern: {
-                  type: 'string',
-                  description: 'The glob pattern to match',
-                },
-              },
-              required: ['pattern'],
+        name: 'FindFiles',
+        description: 'Find files matching a pattern',
+        parametersJsonSchema: {
+          type: 'object',
+          properties: {
+            pattern: {
+              type: 'string',
+              description: 'The glob pattern to match',
             },
           },
-        ],
+          required: ['pattern'],
+        },
       },
     ];
 
@@ -466,22 +467,18 @@ describe('OpenAIProvider empty response retry (issue #584)', () => {
 
     const tools: ITool[] = [
       {
-        functionDeclarations: [
-          {
-            name: 'FindFiles',
-            description: 'Find files matching a pattern',
-            parametersJsonSchema: {
-              type: 'object',
-              properties: {
-                pattern: {
-                  type: 'string',
-                  description: 'The glob pattern to match',
-                },
-              },
-              required: ['pattern'],
+        name: 'FindFiles',
+        description: 'Find files matching a pattern',
+        parametersJsonSchema: {
+          type: 'object',
+          properties: {
+            pattern: {
+              type: 'string',
+              description: 'The glob pattern to match',
             },
           },
-        ],
+          required: ['pattern'],
+        },
       },
     ];
 
@@ -619,21 +616,17 @@ describe('OpenAIProvider empty response retry (issue #584)', () => {
 
     const tools: ITool[] = [
       {
-        functionDeclarations: [
-          {
-            name: 'FindFiles',
-            description: 'Find files',
-            parametersJsonSchema: {
-              type: 'object',
-              properties: {
-                pattern: {
-                  type: 'string',
-                },
-              },
-              required: ['pattern'],
+        name: 'FindFiles',
+        description: 'Find files',
+        parametersJsonSchema: {
+          type: 'object',
+          properties: {
+            pattern: {
+              type: 'string',
             },
           },
-        ],
+          required: ['pattern'],
+        },
       },
     ];
 
@@ -720,9 +713,12 @@ describe('OpenAIProvider empty response retry (issue #584)', () => {
     const options = {
       settings: settingsService,
       config: undefined,
-      invocation: {
-        modelParams: {},
-      },
+      invocation: createRuntimeInvocationContext({
+        fetch: requestFetch,
+        runtimeId: 'empty-retry',
+        providerName: 'openai',
+        ephemeralsSnapshot: settingsService.getAllGlobalSettings(),
+      }),
       metadata: {},
       resolved: {
         model: 'MiniMaxAI/MiniMax-M2.1-TEE',

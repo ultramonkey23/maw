@@ -42,6 +42,12 @@ export type FinishedValue = Readonly<{
   // @issue:2329 — the raw provider stop reason (e.g. 'refusal') so consumers
   // can surface a refusal-specific notice distinct from a normal completion.
   stopReason?: string;
+  stopDetails?: {
+    readonly type: string;
+    readonly category: string | null;
+    readonly explanation: string | null;
+    readonly recommendedModel?: string;
+  };
 }>;
 
 export type AgentStopInfo = Readonly<{
@@ -130,9 +136,16 @@ export type AgentModelInfoEvent = Readonly<{
   info: ModelInfo;
 }>;
 
+/**
+ * A user-facing status message. `source` is present when the message belongs
+ * to a subsystem whose notices every host should show (`refusal-recovery`,
+ * `stream-timeout-retry`); notices without a source are informational and hosts
+ * may ignore them.
+ */
 export type AgentNoticeEvent = Readonly<{
   type: 'notice';
   message: string;
+  source?: 'refusal-recovery' | 'stream-timeout-retry';
 }>;
 
 export type AgentCompressionEvent = Readonly<{
@@ -148,6 +161,17 @@ export type AgentContextWarningEvent = Readonly<{
 
 export type AgentRetryEvent = Readonly<{
   type: 'retry';
+}>;
+
+/**
+ * Marks where a later continuation attempt's visible output begins, after an
+ * earlier attempt of the same prompt already produced visible output (issue
+ * #3840). Presentation signal: consumers that join `text` events into one
+ * message should insert a paragraph break here. It is never part of the
+ * conversation history or the session recording.
+ */
+export type AgentAttemptBoundaryEvent = Readonly<{
+  type: 'attempt-boundary';
 }>;
 
 export type AgentCitationEvent = Readonly<{
@@ -176,6 +200,7 @@ export type AgentHookBlockedEvent = Readonly<{
 export type AgentErrorEvent = Readonly<{
   type: 'error';
   error: StructuredError;
+  cause?: unknown;
 }>;
 
 export type AgentDoneEvent = Readonly<{
@@ -198,6 +223,7 @@ export type AgentEvent =
   | AgentCompressionEvent
   | AgentContextWarningEvent
   | AgentRetryEvent
+  | AgentAttemptBoundaryEvent
   | AgentCitationEvent
   | AgentLoopDetectedEvent
   | AgentIdleTimeoutEvent

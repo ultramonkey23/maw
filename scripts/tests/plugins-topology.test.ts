@@ -60,6 +60,8 @@ const EXPECTED_RUNTIME_DEPENDENCIES: Readonly<
 > = {
   '@vybestack/llxprt-plugin-google-gemini': {
     '@ai-sdk/google': '4.0.56',
+    '@ai-sdk/google-vertex': '5.0.68',
+    'google-auth-library': '10.6.2',
   },
   '@vybestack/llxprt-plugin-google-mcp-auth': {
     'google-auth-library': '^9.11.0',
@@ -273,8 +275,9 @@ describe('each plugin context is a self-contained release unit', () => {
       ) as { engines?: { bun?: unknown } };
       // bun 1.3.x rejects the plugin lockfile (unresolved root peers) on
       // every install after the first and hangs re-resolving; 1.4.2 fixed
-      // it. The engines floor keeps plugin-local installs honest.
-      expect(manifest.engines?.bun).toBe('>=1.4.2');
+      // it. The floor is the repository Bun pin (1.4.4 carries the eMudhra
+      // CA removal, issue #3930), which keeps plugin-local installs honest.
+      expect(manifest.engines?.bun).toBe('>=1.4.4');
     }
   });
 
@@ -404,11 +407,11 @@ describe('release automation rewrites plugin host peer ranges', () => {
     join(repoRoot, '.github', 'workflows', 'release.yml'),
     'utf8',
   );
-  const releaseSteps = jobSteps(
-    workflowJobOptional(parseWorkflowYaml(releaseYml), 'release'),
+  const preparationSteps = jobSteps(
+    workflowJobOptional(parseWorkflowYaml(releaseYml), 'prepare_artifact'),
   );
-  const versionStep = releaseSteps.find(
-    (step) => step.name === 'Version runtime plugin packages',
+  const versionStep = preparationSteps.find(
+    (step) => step.name === 'Version and bind release packages',
   );
 
   const TARGET_VERSION = '0.13.0';
@@ -458,7 +461,7 @@ describe('release automation rewrites plugin host peer ranges', () => {
 
   it('binds host peer ranges in the versioning step, after the npm version loop', () => {
     if (versionStep === undefined) {
-      throw new Error("missing step: 'Version runtime plugin packages'");
+      throw new Error("missing step: 'Version and bind release packages'");
     }
     const run = asString(versionStep.run);
     const versionLoopEnd = run.indexOf('done');
@@ -470,7 +473,7 @@ describe('release automation rewrites plugin host peer ranges', () => {
     // The bind consumes the same release version output the loop stamps
     // the plugin manifests with, so peers can never trail the version.
     expect(asRecord(versionStep.env)?.RELEASE_VERSION).toBe(
-      '${{ steps.version.outputs.RELEASE_VERSION }}',
+      '${{ steps.metadata.outputs.release_version }}',
     );
   });
 

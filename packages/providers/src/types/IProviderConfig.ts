@@ -123,9 +123,29 @@ export interface IProviderConfig {
    */
   allowBrowserEnvironment?: boolean;
 
-  /**
-   * Get ephemeral settings (session-only settings).
-   * @returns The ephemeral settings object
-   */
-  getEphemeralSettings?: () => Record<string, unknown>;
+  readConnectionPolicy?: () => ProviderConnectionPolicy;
+  googleAuthDefaults?: Readonly<{
+    GOOGLE_CLOUD_PROJECT?: string;
+    GOOGLE_CLOUD_LOCATION?: string;
+    GOOGLE_GENAI_USE_VERTEXAI?: string;
+    GOOGLE_APPLICATION_CREDENTIALS?: string;
+    GOOGLE_API_KEY?: string;
+    HOME?: string;
+    APPDATA?: string;
+    GCE_METADATA_IP?: string;
+    GCE_METADATA_HOST?: string;
+    METADATA_SERVER_DETECTION?: string;
+    GOOGLE_CLOUD_QUOTA_PROJECT?: string;
+  }>;
+}
+
+export interface ProviderConnectionPolicy {
+  readonly 'auth-key'?: unknown;
+  readonly 'base-url'?: unknown;
+  readonly 'custom-headers'?: unknown;
+  readonly 'user-agent'?: unknown;
+  readonly 'socket-timeout'?: unknown;
+  readonly 'socket-keepalive'?: unknown;
+  readonly 'socket-nodelay'?: unknown;
+  readonly openaiResponsesEnabled?: unknown;
 }

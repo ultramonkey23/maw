@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
+const composeFixtureRuntime = installWorkspaceRuntimeFixture();
+
 import { describe, expect, it, vi } from 'bun:test';
 import { StrictMode } from 'react';
 import { Config } from '@vybestack/llxprt-code-core';
@@ -12,18 +15,33 @@ import { createTurnStore } from '../stores/turn/turnStore.js';
 
 // Provider identity is unrelated to history delivery.
 const runtime = {
-  getActiveProviderStatus: () => ({
+  providerStatus: () => ({
     providerName: 'test',
     modelName: 'model',
     isPaidMode: false,
   }),
   getActiveProfileName: () => undefined,
-  getCliProviderManager: () => undefined,
+  providerManager: () => undefined,
 };
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  useRuntimeApi: () => runtime,
-  getRuntimeApi: () => runtime,
-}));
+const selectedRuntimeMock1 = (() =>
+  (() => {
+    const useSelectedTestRuntime = () => runtime;
+    return {
+      useGetLoadBalancerStats: () => () => undefined,
+      useProviderStatus: () => useSelectedTestRuntime().providerStatus,
+
+      useGetActiveProfileName: () =>
+        useSelectedTestRuntime().getActiveProfileName,
+
+      useRuntimeApi: useSelectedTestRuntime,
+      getRuntimeApi: () => runtime,
+    };
+  })())();
+void vi.mock('../contexts/RuntimeContext.js', () => selectedRuntimeMock1);
+void vi.mock(
+  '../../__tests__/runtime-context-fixture.js',
+  () => selectedRuntimeMock1,
+);
 const { SessionController } = await import('./SessionController.js');
 
 describe('session add request delivery', () => {
@@ -39,7 +57,10 @@ describe('session add request delivery', () => {
     turn.commands.requestAddItem({ type: 'info', text: 'deliver once' }, 100);
     const tree = (
       <StrictMode>
-        <SessionController config={config} turnStore={turn}>
+        <SessionController
+          config={composeFixtureRuntime(config)}
+          turnStore={turn}
+        >
           {null}
         </SessionController>
       </StrictMode>

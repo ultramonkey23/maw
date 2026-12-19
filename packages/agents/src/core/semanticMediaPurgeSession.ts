@@ -13,6 +13,7 @@ import type {
 import {
   SemanticMediaPurgeCoordinator,
   type SemanticMediaPurgeFrontier,
+  type SemanticMediaPurgeOutcome,
   type SemanticMediaPurgeTransaction,
 } from '@vybestack/llxprt-code-core/services/history/semantic-media-purge.js';
 import { sanitizeProviderHistoryForSerialization } from '@vybestack/llxprt-code-core/services/history/historyCloneUtils.js';
@@ -108,8 +109,10 @@ export class SemanticMediaPurgeAttempt {
   readonly requestHistory: readonly IContent[];
   readonly preparedBoundary: PreparedSemanticMediaPurgeBoundary | undefined;
   private completed = false;
+  private committing = false;
   private committed = false;
   private retryHandoff = false;
+  private retired = false;
 
   private released = false;
 
@@ -139,32 +142,59 @@ export class SemanticMediaPurgeAttempt {
       throw new Error('Semantic media purge attempt is already complete');
     }
     this.completed = true;
+    this.committing = true;
     try {
-      if (evidence.retryHandoff || this.retryHandoff) {
-        this.committed = await this.coordinator.commit(this.transaction, {
-          status: 'retry-handoff',
-          cachePrefixWritten: false,
-        });
-        return this.committed;
-      }
-      const cachePrefixWritten = this.requiresExplicitCacheWrite
-        ? matchesRequiredCacheWrite(this.preparedBoundary, evidence)
-        : true;
-      this.committed = await this.coordinator.commit(this.transaction, {
-        status:
-          this.requiresExplicitCacheWrite && !cachePrefixWritten
-            ? 'error'
-            : evidence.status,
-        cachePrefixWritten,
-      });
+      this.committed = await this.coordinator.commit(
+        this.transaction,
+        this.outcomeFor(evidence),
+      );
+      // Retired while the commit was in flight: the attempt was abandoned, so
+      // its purge must not stay published.
+      if (this.committed && this.retired) await this.rollbackCommitted();
       return this.committed;
     } finally {
+      this.committing = false;
       if (!this.committed) this.release();
     }
   }
 
+  private outcomeFor(
+    evidence: SemanticMediaPurgeCompletion,
+  ): SemanticMediaPurgeOutcome {
+    if (evidence.retryHandoff || this.retryHandoff) {
+      return { status: 'retry-handoff', cachePrefixWritten: false };
+    }
+    const cachePrefixWritten = this.requiresExplicitCacheWrite
+      ? matchesRequiredCacheWrite(this.preparedBoundary, evidence)
+      : true;
+    return {
+      status:
+        this.requiresExplicitCacheWrite && !cachePrefixWritten
+          ? 'error'
+          : evidence.status,
+      cachePrefixWritten,
+    };
+  }
+
   finalize(): void {
     this.release();
+  }
+
+  /**
+   * Gives the purge up without committing it, for a send whose history was
+   * rewritten after this attempt froze its request (a refusal rewrite). The
+   * commit would find the history changed, and the next request must be built
+   * from the rewritten history rather than from this attempt's copy.
+   */
+  retire(): void {
+    this.completed = true;
+    this.retired = true;
+    // A commit already in flight releases the lease itself once it settles. A
+    // purge that is already committed stays published until the attempt that
+    // committed it finalizes or rolls it back; giving the lease up earlier
+    // would let a replacement begin on top of it, and the rollback could then
+    // no longer find the history it published.
+    if (!this.committing && !this.committed) this.release();
   }
 
   async rollbackCommitted(): Promise<void> {
@@ -214,6 +244,7 @@ export class SemanticMediaPurgeSession {
   async begin(
     requiresExplicitCacheWrite = this.options.requiresExplicitCacheWrite?.() ??
       false,
+    persist?: SemanticMediaPurgeSessionOptions['persist'],
   ): Promise<SemanticMediaPurgeAttempt | undefined> {
     if (this.options.mode() === 'off') return undefined;
     const releaseAttempt = await this.acquireAttempt();
@@ -223,7 +254,14 @@ export class SemanticMediaPurgeSession {
         releaseAttempt();
         return undefined;
       }
-      const transaction = this.coordinator.begin({ mode });
+      const coordinator = persist
+        ? new SemanticMediaPurgeCoordinator(this.options.history, {
+            enabled: true,
+            explicitCacheWriteRequired: false,
+            persist,
+          })
+        : this.coordinator;
+      const transaction = coordinator.begin({ mode });
       if (
         transaction === undefined ||
         (requiresExplicitCacheWrite &&
@@ -233,7 +271,7 @@ export class SemanticMediaPurgeSession {
         return undefined;
       }
       return new SemanticMediaPurgeAttempt(
-        this.coordinator,
+        coordinator,
         transaction,
         requiresExplicitCacheWrite,
         releaseAttempt,

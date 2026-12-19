@@ -1,3 +1,6 @@
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -7,29 +10,44 @@
  * createChatObject) preserves `interactionMode: 'subagent'` and the persona
  * across turns (issue #3136, Step 1).
  */
+import { instructionFixture } from './__tests__/instruction-fixture.js';
 
-import { describe, it, expect, vi, beforeEach } from 'bun:test';
-import { createChatObject } from './subagentRuntimeSetup.js';
-import type { ChatSession } from './chatSession.js';
-import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
+import { installModelToolFixture } from './__tests__/model-tool-fixture.js';
+const modelTools = installModelToolFixture();
+
+import { configureProviderTokenizer } from '@vybestack/llxprt-code-providers/composition.js';
+import { installTestWorkspacePaths } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const fixturePaths = installTestWorkspacePaths({
+  targetDir: process.cwd(),
+  isTrusted: () => true,
+});
+
 import { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
 import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
-import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
-import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
-import {
-  createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
-  createToolRegistryViewFromRegistry,
-} from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
 import {
   AfterModelHookOutput,
   BeforeModelHookOutput,
 } from '@vybestack/llxprt-code-core/hooks/types.js';
+import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { RuntimeGenerateChatOptions as GenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
+import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
+import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import {
+  createProviderAdapterFromManager,
+  createTelemetryAdapter,
+  createToolRegistryViewFromRegistry,
+} from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { beforeEach, describe, expect, it, vi } from 'bun:test';
+import { TestRuntimeProviderManager } from '../test-utils/runtimeProviderManager.js';
 import { createConfigParams } from './chatSession-runtime-helpers.js';
+import type { ChatSession } from './chatSession.js';
+import { createChatObject } from './subagentRuntimeSetup.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 // Capture getCoreSystemPromptAsync calls so we can assert interactionMode,
 // provider, and model on both the creation-time call and the per-turn call.
@@ -57,11 +75,11 @@ const mockGetCorePrompt = vi.fn(async (args: Record<string, unknown>) => {
 
 void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
   getCoreSystemPromptAsync: mockGetCorePrompt,
-  getCompressionPrompt: vi.fn(() => 'COMPRESS'),
 }));
 
 describe('Subagent per-turn assembler (issue #3136)', () => {
   let settingsService: SettingsService;
+  let settingsOwner: SessionSettingsOwner;
   let config: Config;
   let capturedCalls: GenerateChatOptions[];
 
@@ -69,12 +87,6 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
     vi.clearAllMocks();
     settingsService = new SettingsService();
     config = new Config(createConfigParams(settingsService));
-    // Per-turn assembly resolves the model via config.getModel() (issue
-    // #3138); drive it so a settings change simulates a real `/model`.
-    Object.defineProperty(config, 'getModel', {
-      value: () => settingsService.get('model') as string,
-      configurable: true,
-    });
     settingsService.set('providers.stub.base-url', 'https://stub.example.com');
     settingsService.set('providers.stub.auth-key', 'stub-api-key');
     settingsService.set('model', 'sub-model-v1');
@@ -102,13 +114,14 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
     workingDir?: string;
   }): Promise<ChatSession> {
     const providerRuntime = createProviderRuntimeContext({
-      settingsService,
-      config,
       runtimeId: opts.runtimeId,
       metadata: { source: 'subagent-assembler.test' },
     });
 
     const providerName = opts.provider ?? 'stub';
+    ({ settingsOwner } = createSessionSettingsFixture(config, settingsService));
+    settingsService.set('activeProvider', providerName);
+    settingsOwner.chooseModel('sub-model-v1');
     const provider: IProvider = {
       name: providerName,
       isDefault: true,
@@ -127,32 +140,13 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
 
     const manager = new TestRuntimeProviderManager(providerRuntime);
     manager.setConfig(config);
-    config.setProviderManager(manager);
+    configureProviderTokenizer(manager);
     manager.registerProvider(provider);
 
     const memoryOverrides: PropertyDescriptorMap = {};
-    if (opts.userMemory !== undefined) {
-      memoryOverrides['getUserMemory'] = { value: () => opts.userMemory };
-    }
-    if (opts.coreMemory !== undefined) {
-      memoryOverrides['getCoreMemory'] = { value: () => opts.coreMemory };
-    }
     if (opts.jitContextEnabled !== undefined) {
       memoryOverrides['isJitContextEnabled'] = {
         value: () => opts.jitContextEnabled,
-      };
-    }
-    if (opts.globalMemory !== undefined) {
-      memoryOverrides['getGlobalMemory'] = { value: () => opts.globalMemory };
-    }
-    if (opts.jitMemory !== undefined) {
-      memoryOverrides['getJitMemoryForPath'] = {
-        value: async () => opts.jitMemory,
-      };
-    }
-    if (opts.mcpInstructions !== undefined) {
-      memoryOverrides['getMcpInstructions'] = {
-        value: () => opts.mcpInstructions,
       };
     }
     if (opts.workingDir !== undefined) {
@@ -180,7 +174,15 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
       sessionId: config.getSessionId(),
     });
     const view = createAgentRuntimeContext({
-      state: runtimeState,
+      state: {
+        ...runtimeState,
+        get model() {
+          const model = settingsOwner.readSelectedModel();
+          if (model === undefined)
+            throw new Error('Fixture requires selected model');
+          return model;
+        },
+      },
       history: new (
         await import(
           '@vybestack/llxprt-code-core/services/history/HistoryService.js'
@@ -193,23 +195,52 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
         telemetry: { enabled: false, target: null },
         'reasoning.includeInContext': true,
       },
-      provider: createProviderAdapterFromManager(config.getProviderManager()),
-      telemetry: createTelemetryAdapterFromConfig(config),
-      tools: createToolRegistryViewFromRegistry(config.getToolRegistry()),
+      provider: createProviderAdapterFromManager(manager),
+      telemetry: createTelemetryAdapter(
+        config,
+        createSessionSettingsFixture(config).settingsOwner.telemetry,
+      ),
+      tools: createToolRegistryViewFromRegistry(modelTools()),
       providerRuntime,
+      prepareProviderInvocation: (name, parameters, signal) =>
+        captureProviderInvocation(
+          {
+            fetch: requestFetch,
+            runtimeId: providerRuntime.runtimeId,
+            metadata: providerRuntime.metadata,
+            globalSettings: settingsService.getAllGlobalSettings(),
+            providerSettings: settingsService.getProviderSettings(name),
+          },
+          name,
+          parameters,
+          signal,
+        ),
     });
 
-    const chat = await createChatObject({
-      promptConfig: { systemPrompt: opts.persona },
-      modelConfig: { model: 'sub-model-v1', temp: 0, top_p: 1 },
-      outputConfig: undefined,
-      toolConfig: undefined,
-      runtimeContext: view,
-      contentGenerator: {} as unknown as ContentGenerator,
-      environmentContextLoader: async () => [],
-      foregroundConfig: config,
-      context: { get: () => undefined, get_keys: () => [], set: () => {} },
-    });
+    const chat = await createChatObject(
+      {
+        instructions: instructionFixture(
+          opts.userMemory ?? '',
+          opts.coreMemory ?? '',
+          opts.globalMemory ?? '',
+          opts.jitMemory ?? '',
+        ),
+        workspaceDirectories: () => fixturePaths().directories(),
+        readMcpInstructions: () => opts.mcpInstructions,
+        promptConfig: { systemPrompt: opts.persona },
+        modelConfig: { model: 'sub-model-v1', temp: 0, top_p: 1 },
+        outputConfig: undefined,
+        toolConfig: undefined,
+        runtimeContext: view,
+        contentGenerator: {} as unknown as ContentGenerator,
+        environmentContextLoader: async () => [],
+        foregroundConfig: config,
+        context: { get: () => undefined, get_keys: () => [], set: () => {} },
+      },
+      undefined,
+      undefined,
+      undefined,
+    );
 
     expect(chat).not.toBeNull();
     return chat as ChatSession;
@@ -230,7 +261,7 @@ describe('Subagent per-turn assembler (issue #3136)', () => {
     });
 
     // --- Simulate /model change ---
-    settingsService.set('model', 'sub-model-v2');
+    settingsOwner.chooseModel('sub-model-v2');
 
     await chat.sendMessage({ message: 'do the task' }, 'p1');
 
@@ -426,7 +457,7 @@ ${JIT}`);
       });
 
       settingsService.set('activeProvider', 'unrelated-provider-switch');
-      settingsService.set('model', 'sub-model-v2');
+      settingsOwner.chooseModel('sub-model-v2');
       await chat.sendMessage({ message: 'go' }, 'p1');
 
       const sentPrompt = capturedCalls[0].systemInstruction as string;

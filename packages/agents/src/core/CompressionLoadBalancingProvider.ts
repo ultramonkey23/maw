@@ -1,16 +1,22 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 /**
  * @license
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { bindProviderMediaAndFiles } from '@vybestack/llxprt-code-core/runtime/bindProviderMediaAndFiles.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
 import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import {
   buildCompressionSystemInstruction,
   COMPRESSION_LOAD_BALANCER_WRAPPER,
+  scopeCompressionModelParameters,
   type CompressionInteractionMode,
 } from '../compression/compressionSystemPrompt.js';
 
@@ -20,8 +26,8 @@ import {
 export interface CompressionLoadBalancerCandidate {
   profileName: string;
   provider: IProvider;
-  runtime: ProviderRuntimeContext;
-  config: NonNullable<ProviderRuntimeContext['config']> | undefined;
+  runtime: ProviderRequestCollaborators;
+  config: Config | undefined;
   resolved: RuntimeGenerateChatOptions['resolved'];
   invocation: NonNullable<RuntimeGenerateChatOptions['invocation']>;
 }
@@ -61,6 +67,10 @@ export class CompressionLoadBalancingProvider implements IProvider {
     private readonly candidates: readonly CompressionLoadBalancerCandidate[],
     initialIndex: number,
     private readonly interactionMode: CompressionInteractionMode,
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
   ) {
     if (candidates.length === 0) {
       throw new Error('Load-balanced compression profile requires subprofiles');
@@ -143,15 +153,15 @@ export class CompressionLoadBalancingProvider implements IProvider {
 
     const candidateOptions: RuntimeGenerateChatOptions = {
       ...options,
-      runtime: candidate.runtime,
-      settings: candidate.runtime
-        .settingsService as RuntimeGenerateChatOptions['settings'],
-      config: candidate.config,
       resolved: {
         ...options.resolved,
         ...candidate.resolved,
       },
       invocation: candidate.invocation,
+      modelParameters: scopeCompressionModelParameters(
+        options.modelParameters,
+        candidate.runtime.metadata,
+      ),
       systemInstruction,
       metadata: {
         ...options.metadata,
@@ -159,6 +169,13 @@ export class CompressionLoadBalancingProvider implements IProvider {
         selectedCompressionProfile: candidate.profileName,
       },
     };
-    yield* candidate.provider.generateChatCompletion(candidateOptions);
+    yield* bindProviderMediaAndFiles(
+      candidate.provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      candidate.config?.getTargetDir(),
+    ).generateChatCompletion(candidateOptions);
   }
 }

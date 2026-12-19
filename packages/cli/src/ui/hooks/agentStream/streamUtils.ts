@@ -18,6 +18,7 @@
 import {
   type CanonicalFinishReason,
   UnauthorizedError,
+  LocalTokenizationError,
   getErrorMessage,
   parseAndFormatApiError,
   type ToolCallRequestInfo,
@@ -46,8 +47,7 @@ import {
   getErrorFallbackModel,
   type ApiErrorRuntimeInfo,
 } from '../../../utils/apiErrorFormatting.js';
-import { REFUSAL_NOTICE_MESSAGE } from '../../../utils/refusalNotice.js';
-import type { StreamRuntime } from '../../cliUiRuntime.js';
+import { formatRefusalNotice } from '../../../utils/refusalNotice.js';
 
 // ─── Re-exported constant ────────────────────────────────────────────────────
 
@@ -250,7 +250,7 @@ export function buildFinishReasonMessage(
     case 'safety':
       return resolveSafetyMessage(rawStopReason);
     case 'refusal':
-      return REFUSAL_NOTICE_MESSAGE;
+      return formatRefusalNotice();
     case 'error':
       return resolveErrorMessage(rawStopReason);
     case 'stop':
@@ -315,11 +315,12 @@ function resolveOtherMessage(
  */
 export function buildRefusalNoticeMessage(
   stopReason: string | undefined,
+  details?: {
+    readonly category: string | null;
+    readonly explanation: string | null;
+  },
 ): string | undefined {
-  if (stopReason === 'refusal') {
-    return REFUSAL_NOTICE_MESSAGE;
-  }
-  return undefined;
+  return stopReason === 'refusal' ? formatRefusalNotice(details) : undefined;
 }
 
 /**
@@ -472,7 +473,9 @@ export async function processSlashCommandResult(
 export function handleSubmissionError(
   error: unknown,
   addItem: UseHistoryManagerReturn['addItem'],
-  runtime: StreamRuntime,
+  getProvider: () => string | undefined,
+  readSelectedProvider: () => string | undefined,
+  getModel: () => string,
   onAuthError: () => void,
   timestamp: number,
 ): boolean {
@@ -498,14 +501,20 @@ export function handleSubmissionError(
   }
   const isAbortError = error instanceof Error && error.name === 'AbortError';
   if (!isAbortError) {
-    const apiErrorInfo = buildApiErrorInfo(runtime);
+    const apiErrorInfo = buildApiErrorInfo(
+      getProvider,
+      readSelectedProvider,
+      getModel,
+    );
     const providerName = getActiveProviderNameForApiError(apiErrorInfo);
     const fallbackModel = getErrorFallbackModel(apiErrorInfo, providerName);
     addItem(
       {
         type: MessageType.ERROR,
         text: parseAndFormatApiError(
-          getErrorMessage(error) || 'Unknown error',
+          error instanceof LocalTokenizationError
+            ? error
+            : getErrorMessage(error) || 'Unknown error',
           fallbackModel,
           providerName,
         ),
@@ -521,15 +530,18 @@ export function handleSubmissionError(
 
 /**
  * Builds a narrow adapter satisfying {@link ApiErrorRuntimeInfo} from the
- * nested StreamRuntime, so API-error helpers receive focused capability
+ * nested runtime, so API-error helpers receive focused capability
  * objects rather than a flat aggregate.
  */
-export function buildApiErrorInfo(runtime: StreamRuntime): ApiErrorRuntimeInfo {
+export function buildApiErrorInfo(
+  getProvider: () => string | undefined,
+  readSelectedProvider: () => string | undefined,
+  getModel: () => string,
+): ApiErrorRuntimeInfo {
   return {
-    getProviderManager: () => runtime.model.getProviderManager(),
-    getProvider: () => runtime.model.getProvider(),
-    getSettingsService: () => runtime.settings.getSettingsService(),
-    getModel: () => runtime.model.getModel(),
+    getProvider,
+    readSelectedProvider,
+    getModel,
   };
 }
 
@@ -542,12 +554,10 @@ export function buildApiErrorInfo(runtime: StreamRuntime): ApiErrorRuntimeInfo {
  */
 export function showCitations(
   settings: LoadedSettings,
-  runtime: StreamRuntime,
+  readCitations: () => unknown,
 ): boolean {
   try {
-    const enabled = runtime.settings
-      .getSettingsService()
-      .get('ui.showCitations');
+    const enabled = readCitations();
     if (enabled !== undefined) {
       return enabled as boolean;
     }
@@ -564,11 +574,11 @@ export function showCitations(
  * Reads the live value rather than relying on React state, ensuring
  * profile changes via slash commands are immediately reflected.
  */
-export function getCurrentProfileName(runtime: StreamRuntime): string | null {
+export function getCurrentProfileName(
+  readProfileName: () => string | null,
+): string | null {
   try {
-    return (
-      runtime.settings.getSettingsService().getCurrentProfileName() ?? null
-    );
+    return readProfileName() ?? null;
   } catch {
     // Fall through if settings service unavailable
   }

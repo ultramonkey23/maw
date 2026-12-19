@@ -8,10 +8,13 @@ import type React from 'react';
 import { Box, Text } from 'ink';
 import { SemanticColors } from '../colors.js';
 import { getMawPalette } from './mawPalette.js';
-import type { MemoryState } from '../cliUiRuntime.js';
+/** Memory read the tips need: whether context files exist yet. */
+export interface TipsMemory {
+  getLlxprtMdFileCount(): number;
+}
 
 interface TipsProps {
-  memory: MemoryState;
+  memory: TipsMemory;
 }
 
 /**

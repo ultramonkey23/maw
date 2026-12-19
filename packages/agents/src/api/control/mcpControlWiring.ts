@@ -4,108 +4,75 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * @plan:PLAN-20260622-COREAPIGAP.P14
- * @requirement:REQ-006
- */
-
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { AgentClientContract } from '@vybestack/llxprt-code-core/core/clientContract.js';
-import {
-  MCPOAuthProvider,
-  getMcpServerOAuthStatus,
-  mcpServerRequiresOAuth,
-} from '@vybestack/llxprt-code-core';
-import type { McpControlDeps } from './mcpControl.js';
+import type { ToolSelection } from '@vybestack/llxprt-code-tools';
+import { getMcpServerOAuthStatus } from '@vybestack/llxprt-code-mcp';
+import { McpControl } from './mcpControl.js';
+import type { McpControlReadPort } from '../mcpRuntimePorts.js';
 import {
   projectRegistryTool,
   readOptionalStringProp,
 } from '../agentBootstrap.js';
 
-/**
- * Inputs AgentImpl supplies so the MCP wiring can resolve the live
- * Config-backed discovery surface, the per-agent mcpAuth predicate, and the
- * active client (for tool re-publish after restart/authenticate).
- */
-export interface McpControlWiringArgs {
-  readonly config: Config;
-  readonly isMcpAuthenticated: (server: string) => boolean;
-  readonly markAuthenticated: (server: string) => void;
-  readonly resolveClient: () => AgentClientContract;
-}
-
-/**
- * Builds the McpControlDeps closure bundle wired to the live Config + client.
- * Binding MCPOAuthProvider HERE (never in mcpControl.ts) keeps the control
- * delegate-only and free of any direct dependency on the OAuth provider
- * implementation. The handshake token is awaited-and-discarded so it is never
- * surfaced through the public surface.
- *
- * @plan:PLAN-20260622-COREAPIGAP.P14
- * @requirement:REQ-006
- * @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-003,REQ-004 @pseudocode agents-projection.md lines 80-93
- */
-export function buildMcpControlDeps(
-  args: McpControlWiringArgs,
-): McpControlDeps {
-  const { config, isMcpAuthenticated, markAuthenticated, resolveClient } = args;
-  // @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-003,REQ-004 @pseudocode agents-projection.md lines 86-92 — one per-server requires-OAuth predicate feeding BOTH getRequiresAuth and the getOAuthStatus hint so a server that requires auth can never resolve to 'not-required'.
-  const requiresOAuth = (server: string): boolean =>
-    config.getMcpServers()?.[server]?.oauth?.enabled === true ||
-    mcpServerRequiresOAuth.has(server);
-  return {
+export function buildOwnedMcpControl(
+  readServerSettings: McpControlReadPort['readServerSettings'],
+  selection: ToolSelection,
+  listPrompts: McpControlReadPort['listPrompts'],
+  listResources: McpControlReadPort['listResources'],
+  readOAuthCredentials: McpControlReadPort['readOAuthCredentials'],
+  performOAuth: McpControlReadPort['performOAuth'],
+  status: McpControlReadPort['status'],
+  refresh: McpControlReadPort['refresh'],
+  reload: McpControlReadPort['reload'],
+  isMcpAuthenticated: (server: string) => boolean,
+  markAuthenticated: (server: string) => void,
+  refreshClientTools: () => Promise<void>,
+  subscribeStatus?: McpControlReadPort['subscribeStatus'],
+  findResource?: McpControlReadPort['findResource'],
+  readResource?: McpControlReadPort['readResource'],
+): McpControl {
+  const requiresOAuth = (server: string): boolean => {
+    const current = status();
+    return (
+      current?.servers[server]?.oauth?.enabled === true ||
+      (current?.serverStates.get(server)?.requiresOAuth ?? false)
+    );
+  };
+  return new McpControl({
     isMcpAuthenticated,
     markAuthenticated,
-    getMcpRuntimeStatus: () => config.getMcpRuntimeStatus(),
-    refreshMcpServers: (server?: string) => config.refreshMcpServers(server),
-    // @plan:ISSUE-2376 — project the real registry tools (AnyDeclarativeTool)
-    // into the McpToolRegistryView element shape by reusing
-    // projectRegistryTool (the same helper toolControl.ts list() uses), so
-    // displayName/parametersSchema/serverToolName flow through consistently
-    // without duplicating the projection or relying on unsafe field casts.
-    getToolRegistry: () => {
-      const registry = config.getToolRegistry();
-      return {
-        getAllTools: () =>
-          registry.getAllTools().map((t) =>
-            projectRegistryTool({
-              name: t.name,
-              displayName: t.displayName,
-              description: t.description,
-              schema: t.schema,
-              serverName: readOptionalStringProp(t, 'serverName'),
-              serverToolName: readOptionalStringProp(t, 'serverToolName'),
-            }),
-          ),
-        getEnabledTools: () =>
-          registry.getEnabledTools().map((t) => ({ name: t.name })),
-      };
-    },
-    getServerConfigs: () => config.getMcpServers(),
-    getBlockedServers: () => config.getBlockedMcpServers() ?? [],
-    getPromptRegistry: () => ({
-      getPromptsByServer: (s: string) =>
-        config.getPromptRegistry().getPromptsByServer(s),
+    getMcpRuntimeStatus: status,
+    refreshMcpServers: refresh,
+    getToolRegistry: () => ({
+      getAllTools: () =>
+        selection.getAllTools().map((tool) =>
+          projectRegistryTool({
+            name: tool.name,
+            displayName: tool.displayName,
+            description: tool.description,
+            schema: tool.schema,
+            serverName: readOptionalStringProp(tool, 'serverName'),
+            serverToolName: readOptionalStringProp(tool, 'serverToolName'),
+          }),
+        ),
+      getEnabledTools: () =>
+        selection.getEnabledTools().map((tool) => ({ name: tool.name })),
     }),
-    getResourceRegistry: () => ({
-      getAllResources: () => config.getResourceRegistry().getAllResources(),
-    }),
-    refreshClientTools: () => resolveClient().setTools(),
-    reloadMcpServers: () => config.reloadMcpServers(),
-    performOAuth: async (server, oauthConfig, mcpServerUrl) => {
-      await MCPOAuthProvider.authenticate(
+    getServerConfigs: () => readServerSettings().mcpServers,
+    getBlockedServers: () => readServerSettings().blockedMcpServers,
+    listPrompts,
+    listResources,
+    refreshClientTools,
+    reloadMcpServers: reload,
+    performOAuth,
+    getRequiresAuth: requiresOAuth,
+    getOAuthStatus: (server) =>
+      getMcpServerOAuthStatus(
         server,
-        oauthConfig,
-        mcpServerUrl,
-        undefined,
-      );
-    },
-    // @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-003 @pseudocode agents-projection.md lines 86-88
-    getRequiresAuth: (server: string) => requiresOAuth(server),
-    // @plan:PLAN-20260622-MCPOAUTHTRUTH.P06 @requirement:REQ-004 @pseudocode agents-projection.md lines 89-92
-    getOAuthStatus: (server: string) =>
-      getMcpServerOAuthStatus(server, {
-        requiresOAuth: requiresOAuth(server),
-      }),
-  };
+        { requiresOAuth: requiresOAuth(server) },
+        readOAuthCredentials,
+      ),
+    subscribeStatus,
+    findResource,
+    readResource,
+  });
 }

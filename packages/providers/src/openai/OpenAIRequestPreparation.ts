@@ -15,15 +15,23 @@
  */
 
 import type OpenAI from 'openai';
+import type { ToolFormat } from '@vybestack/llxprt-code-tools/IToolFormatter.js';
 import { type NormalizedGenerateChatOptions } from '../BaseProvider.js';
 import { type DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import { convertToolsToOpenAI, type OpenAITool } from './schemaConverter.js';
-import { resolveToolFormat } from '../utils/toolFormatDetection.js';
+import {
+  getToolFormatOverride,
+  resolveToolFormat,
+} from '../utils/toolFormatDetection.js';
 import { buildMessagesWithReasoning } from './OpenAIRequestBuilder.js';
 import { extractModelParamsFromOptions } from './OpenAIClientFactory.js';
 import { sanitizePromptCacheKey } from '../openai-responses/sanitizePromptCacheKey.js';
 import { applyOpenAIChatReasoning } from './openai-chat-reasoning.js';
-import { type Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { DroppedReasoningNotice } from '../reasoning/droppedReasoningNotice.js';
+import {
+  parseOutputLimits,
+  type OutputLimitConfig,
+} from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
 import { applyKimiCacheAffinity } from './kimiCacheAffinity.js';
 import { applyOpenRouterSessionAffinity } from './openRouterSessionAffinity.js';
 import {
@@ -33,11 +41,14 @@ import {
 
 export interface RequestContext {
   model: string;
-  detectedFormat: string;
+  detectedFormat: ToolFormat;
+  explicitOpenAIToolFormat: boolean;
   formattedTools: OpenAITool[] | undefined;
   streamingEnabled: boolean;
   requestBody: OpenAI.Chat.ChatCompletionCreateParams;
   messagesWithSystem: OpenAI.Chat.ChatCompletionMessageParam[];
+  /** Configured reasoning settings left out of requestBody (issue #4136). */
+  droppedReasoningNotices: readonly DroppedReasoningNotice[];
 }
 
 /**
@@ -74,7 +85,7 @@ function convertAndGuardTools(
       inputHadTools: !!tools,
       inputToolsLength: tools?.length,
       inputFirstGroup: tools?.[0],
-      inputFunctionDeclarationsLength: tools?.[0]?.functionDeclarations?.length,
+      inputFunctionDeclarationsLength: tools?.length,
       outputHasTools: formattedTools.length > 0,
       outputToolsLength: formattedTools.length,
       outputToolNames: formattedTools.map((t) => t.function.name),
@@ -106,26 +117,27 @@ function resolveReasoningConfig(
   model: string,
   providerName: string,
   logger: DebugLogger,
-): void {
+): readonly DroppedReasoningNotice[] {
   const baseUrl =
     options.resolved.baseURL ??
     (typeof ephemeralSettings['base-url'] === 'string'
       ? ephemeralSettings['base-url']
       : undefined);
 
-  applyOpenAIChatReasoning({
+  return applyOpenAIChatReasoning({
     body: requestBody,
     modelBehavior: readInvocationRecord(options.invocation.modelBehavior),
     baseUrl,
     model,
     providerName,
     logger,
+    sessionKey: options.invocation.sessionId ?? options.invocation.runtimeId,
   });
 }
 
 /**
  * Apply model-param overrides, reasoning config, and stream-options to the
- * request body.
+ * request body. Returns the reasoning settings that were left out.
  */
 function applyRequestBodyOverrides(
   requestBody: OpenAIChatRequestBody,
@@ -135,7 +147,7 @@ function applyRequestBodyOverrides(
   streamingEnabled: boolean,
   providerName: string,
   logger: DebugLogger,
-): void {
+): readonly DroppedReasoningNotice[] {
   // Apply request overrides, sanitizing prompt_cache_key at the transport
   // boundary so an overlong value (e.g. a subagent runtimeId) never reaches
   // the API (issue #2853). Non-string or empty cache keys are dropped.
@@ -156,7 +168,7 @@ function applyRequestBodyOverrides(
     }
   }
 
-  resolveReasoningConfig(
+  const droppedReasoningNotices = resolveReasoningConfig(
     requestBody,
     options,
     ephemeralSettings,
@@ -173,6 +185,7 @@ function applyRequestBodyOverrides(
   if (streamingEnabled) {
     Object.assign(requestBody, { stream_options: streamOptions });
   }
+  return droppedReasoningNotices;
 }
 
 /**
@@ -205,7 +218,8 @@ function sanitizeOverridesCacheKey(
 }
 
 interface OpenAIMessagePayload {
-  readonly detectedFormat: string;
+  readonly detectedFormat: ToolFormat;
+  readonly explicitOpenAIToolFormat: boolean;
   readonly formattedTools: OpenAITool[] | undefined;
   readonly messagesWithSystem: OpenAI.Chat.ChatCompletionMessageParam[];
 }
@@ -213,16 +227,26 @@ interface OpenAIMessagePayload {
 function prepareMessagePayload(
   options: NormalizedGenerateChatOptions,
   model: string,
-  config: Config | undefined,
+  config: OutputLimitConfig | undefined,
   logger: DebugLogger,
   providerName: string,
 ): OpenAIMessagePayload {
+  const toolFormatOverride =
+    options.invocation.getProviderOverrides<Record<string, unknown>>(
+      providerName,
+    )?.toolFormat;
+  const normalizedToolFormatOverride = getToolFormatOverride(
+    providerName,
+    toolFormatOverride,
+    logger,
+  );
   const detectedFormat = resolveToolFormat(
     model,
     providerName,
-    options.settings,
+    normalizedToolFormatOverride,
     logger,
   );
+  const explicitOpenAIToolFormat = normalizedToolFormatOverride === 'openai';
   logger.debug(
     () =>
       `[OpenAIProvider] Using tool format '${detectedFormat}' for model '${model}'`,
@@ -236,6 +260,7 @@ function prepareMessagePayload(
   );
   return {
     detectedFormat,
+    explicitOpenAIToolFormat,
     formattedTools: convertAndGuardTools(
       options.tools,
       model,
@@ -256,7 +281,7 @@ function prepareMessagePayload(
 export async function prepareRequest(
   options: NormalizedGenerateChatOptions,
   defaultModel: string,
-  config: Config | undefined,
+  _config: OutputLimitConfig | undefined,
   logger: DebugLogger,
   providerName?: string,
   mediaTransportCapabilities: ProviderMediaTransportCapabilities = conservativeMediaTransportCapabilities(),
@@ -264,8 +289,18 @@ export async function prepareRequest(
   const model = options.resolved.model || defaultModel;
   const ephemeralSettings = readInvocationRecord(options.invocation.ephemerals);
   const resolvedProviderName = providerName ?? 'openai';
-  const { detectedFormat, formattedTools, messagesWithSystem } =
-    prepareMessagePayload(options, model, config, logger, resolvedProviderName);
+  const {
+    detectedFormat,
+    explicitOpenAIToolFormat,
+    formattedTools,
+    messagesWithSystem,
+  } = prepareMessagePayload(
+    options,
+    model,
+    parseOutputLimits(options.invocation.ephemerals),
+    logger,
+    resolvedProviderName,
+  );
   const streamingEnabled = ephemeralSettings['streaming'] !== 'disabled';
 
   // Build request
@@ -281,7 +316,7 @@ export async function prepareRequest(
   }
 
   // Apply model params, reasoning, and stream-options overrides
-  applyRequestBodyOverrides(
+  const droppedReasoningNotices = applyRequestBodyOverrides(
     requestBody,
     options,
     ephemeralSettings,
@@ -303,9 +338,11 @@ export async function prepareRequest(
   return {
     model,
     detectedFormat,
+    explicitOpenAIToolFormat,
     formattedTools,
     streamingEnabled,
     requestBody,
     messagesWithSystem,
+    droppedReasoningNotices,
   };
 }

@@ -5,8 +5,8 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=24",
-    "bun": ">=1.4.2"
+    "node": ">=24.22.1",
+    "bun": ">=1.4.4"
   },
   "repository": {
     "type": "git",
@@ -39,7 +39,9 @@
     "pack:smoke": "npm pack --dry-run"
   },
   "dependencies": {
-    "@ai-sdk/google": "4.0.56"
+    "@ai-sdk/google": "4.0.56",
+    "@ai-sdk/google-vertex": "5.0.68",
+    "google-auth-library": "10.6.2"
   },
   "peerDependencies": {
     "@vybestack/llxprt-code-core": "^0.12.0",

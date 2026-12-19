@@ -18,14 +18,32 @@
 export type {
   RuntimeCompressionGuardInfo,
   RuntimeProvider,
-  RuntimeToolDeclaration,
-  RuntimeToolset,
 } from './RuntimeProvider.js';
 export type {
   RuntimeProviderManager,
   RuntimeProviderMetrics,
   RuntimeSessionTokenUsage,
 } from './RuntimeProviderManager.js';
+export {
+  ROUTING_ATTEMPT_LIMIT,
+  ROUTING_FAILURES,
+  ROUTING_OUTCOMES,
+  ROUTING_PHASES,
+  ROUTING_POLICIES,
+  ROUTING_REQUEST_HISTORY_LIMIT,
+  ROUTING_RESULTS,
+  ROUTING_START_REASONS,
+} from './RoutingRequestDiagnostics.js';
+export type {
+  RoutingAttemptSnapshot,
+  RoutingFailure,
+  RoutingOutcome,
+  RoutingPhase,
+  RoutingPolicy,
+  RoutingRequestSnapshot,
+  RoutingResult,
+  RoutingStartReason,
+} from './RoutingRequestDiagnostics.js';
 export type { RuntimeModel } from './RuntimeModel.js';
 export type { RuntimeTokenizer } from './RuntimeTokenizer.js';
 export type {
@@ -56,3 +74,12 @@ export type {
   PromptEnvelopeEstimate,
 } from './PromptEstimation.js';
 export { estimatePromptEnvelope } from './PromptEstimation.js';
+
+export type {
+  ProviderSwitcher,
+  ProviderSwitchOptions,
+  ProviderSwitchResult,
+  ApiKeyUpdateResult,
+  BaseUrlUpdateResult,
+  ModelChangeResult,
+} from './ProviderSelection.js';

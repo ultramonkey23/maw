@@ -1,8 +1,26 @@
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core';
+import { ApprovalMode } from '@vybestack/llxprt-code-core/config/configTypes.js';
+import { defaultEnvironmentContextLoader } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
+import type { ReadonlySettingsSnapshot } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
+import type { InstructionReadOperations } from '@vybestack/llxprt-code-core/services/workspace-memory-owner.js';
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import type {
+  SubAgentOperationPorts,
+  SubAgentRuntimeInput,
+} from '../subagent.js';
+import { createSessionPolicyFixture } from './session-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import { emptyInstructionReads } from '@vybestack/llxprt-code-test-utils/core/instructions.js';
+
+import type { WorkspacePathOperations } from '@vybestack/llxprt-code-core/services/workspace-filesystem-owner.js';
 
 /**
  * Shared helpers for subagent test files. Extracted from the original
@@ -14,45 +32,60 @@
  * be imported.
  */
 
-import type { Mock } from 'bun:test';
-import { afterEach, vi } from 'bun:test';
-import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import { toModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { ConfigParameters } from '@vybestack/llxprt-code-core/config/config.js';
-import { StreamEventType } from '../chatSession.js';
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { type ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
-import { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type {
+  ModelConfig,
+  RunConfig,
+} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { toModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import type {
   AgentRuntimeContext,
   AgentRuntimeProviderAdapter,
   AgentRuntimeTelemetryAdapter,
   ToolRegistryView,
 } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { AgentRuntimeLoaderResult } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeLoader.js';
+import type { ToolSelectedRuntimeLoaderResult } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeLoader.js';
 import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import { initializeTestConfig } from '@vybestack/llxprt-code-test-utils/core/config.js';
-import type { ToolRegistry } from '@vybestack/llxprt-code-tools';
-import type { ToolErrorType } from '@vybestack/llxprt-code-tools';
+import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { createTestOAuthBinding } from '@vybestack/llxprt-code-test-utils/core/config.js';
 import type {
-  ModelConfig,
-  RunConfig,
-  SubAgentRuntimeOverrides,
-} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+  ToolErrorType,
+  ToolSelection,
+} from '@vybestack/llxprt-code-tools';
+import type { Mock } from 'bun:test';
+import { afterEach, vi } from 'bun:test';
+import type { McpRuntimeOwner } from '../../api/mcpRuntimeAssembly.js';
+import { createTestMcpRuntime } from '../../api/__tests__/helpers/create-mcp-runtime.js';
+import { StreamEventType } from '../chatSession.js';
 
-const mockConfigs = new Set<Config>();
+type RetainSubagentCleanup = (close: () => void | Promise<void>) => () => void;
 
-afterEach(async () => {
-  const configs = Array.from(mockConfigs);
-  mockConfigs.clear();
-  await Promise.all(configs.map((config) => config.dispose()));
-});
-
-export async function disposeMockConfig(config: Config): Promise<void> {
-  mockConfigs.delete(config);
-  await config.dispose();
+export function installSubagentCleanup(): RetainSubagentCleanup {
+  const releases: Array<() => void | Promise<void>> = [];
+  afterEach(async () => {
+    const failures: unknown[] = [];
+    for (const release of releases.splice(0).reverse()) {
+      try {
+        await release();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0)
+      throw new AggregateError(failures, 'Subagent fixture cleanup failed');
+  });
+  return (close) => {
+    releases.push(close);
+    return () => {
+      const index = releases.indexOf(close);
+      if (index >= 0) releases.splice(index, 1);
+    };
+  };
 }
 
 export function createCompletedToolCallResponse(params: {
@@ -84,43 +117,114 @@ export function createCompletedToolCallResponse(params: {
   };
 }
 
-type ToolRegistryMethodOverrides = Partial<
-  Pick<ToolRegistry, 'getTool' | 'getFunctionDeclarationsFiltered'>
+type ToolSelectionMethodOverrides = Partial<
+  Pick<
+    ToolSelection,
+    | 'getTool'
+    | 'getFunctionDeclarationsFiltered'
+    | 'getEnabledTools'
+    | 'getAllTools'
+  >
 >;
 
-export async function createMockConfig(
-  toolRegistryMethods: ToolRegistryMethodOverrides = {},
-): Promise<{ config: Config; toolRegistry: ToolRegistry }> {
-  // The settings service flows explicitly through ConfigParameters (issue
-  // #2616: no ambient runtime context install).
-  const settingsService = new SettingsService();
-  const configParams: ConfigParameters = {
+export function seedSubagentSettings(
+  initial: Readonly<Record<string, unknown>> = {},
+): SettingsService {
+  const settings = new SettingsService();
+  for (const [key, value] of Object.entries(initial)) settings.set(key, value);
+  return settings;
+}
+
+export function createSubagentConfig(
+  settings: SettingsService,
+  retain: RetainSubagentCleanup,
+  declarations: Partial<
+    Pick<ConfigParameters, 'mcpServers' | 'targetDir' | 'cwd' | 'trustedFolder'>
+  > = {},
+): Config {
+  const config = new Config({
+    initialSettings: settings.getAllGlobalSettings(),
     sessionId: 'test-session',
     model: 'gemini-2.5-pro',
     targetDir: '.',
     debugMode: false,
     cwd: process.cwd(),
-    settingsService,
-  };
-  const config = new Config(configParams);
-  await initializeTestConfig(config);
-  mockConfigs.add(config);
-
-  await config.refreshAuth();
-
+    ...declarations,
+  });
+  retain(() => config.dispose());
   vi.spyOn(config, 'getContentGeneratorConfig').mockReturnValue({
     model: 'gemini-2.5-pro',
   });
+  return config;
+}
 
-  const toolRegistry = config.getToolRegistry();
-  vi.spyOn(toolRegistry, 'getTool').mockImplementation(
-    toolRegistryMethods.getTool ?? (() => undefined),
-  );
-  vi.spyOn(toolRegistry, 'getFunctionDeclarationsFiltered').mockImplementation(
-    toolRegistryMethods.getFunctionDeclarationsFiltered ?? (() => []),
-  );
+export async function acquireSubagentSettings(
+  config: Config,
+  settings: SettingsService,
+  retain: RetainSubagentCleanup,
+): Promise<SessionSettingsOwner> {
+  const owner = new SessionSettingsOwner(settings);
+  try {
+    owner.bindTelemetry(config);
+    owner.initializeProviderSelection(config.getProvider(), config.getModel());
+  } catch (primary) {
+    const cleanup = await Promise.allSettled([owner.dispose()]);
+    const failures = cleanup.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length > 0)
+      throw new AggregateError(
+        [primary, ...failures],
+        'Subagent settings acquisition cleanup failed',
+      );
+    throw primary;
+  }
+  retain(() => owner.dispose());
+  return owner;
+}
 
-  return { config, toolRegistry };
+export async function acquireSubagentWorkspace(
+  config: Config,
+  retain: RetainSubagentCleanup,
+  toolRegistryMethods: ToolSelectionMethodOverrides = {},
+): Promise<McpRuntimeOwner> {
+  const owner = await createTestMcpRuntime(
+    { oauth: createTestOAuthBinding(), config },
+    {},
+  );
+  const close = (): Promise<void> => owner.dispose();
+  const remove = retain(close);
+  try {
+    await owner.initialize();
+    const tools = owner.toolSelection;
+    vi.spyOn(tools, 'getTool').mockImplementation(
+      toolRegistryMethods.getTool ?? (() => undefined),
+    );
+    vi.spyOn(tools, 'getFunctionDeclarationsFiltered').mockImplementation(
+      toolRegistryMethods.getFunctionDeclarationsFiltered ?? (() => []),
+    );
+    if (toolRegistryMethods.getEnabledTools)
+      vi.spyOn(tools, 'getEnabledTools').mockImplementation(
+        toolRegistryMethods.getEnabledTools,
+      );
+    if (toolRegistryMethods.getAllTools)
+      vi.spyOn(tools, 'getAllTools').mockImplementation(
+        toolRegistryMethods.getAllTools,
+      );
+    return owner;
+  } catch (primary) {
+    remove();
+    const cleanup = await Promise.allSettled([close()]);
+    const failures = cleanup.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length > 0)
+      throw new AggregateError(
+        [primary, ...failures],
+        'Subagent workspace acquisition cleanup failed',
+      );
+    throw primary;
+  }
 }
 
 export function createMockStream(
@@ -178,22 +282,24 @@ export function createStatelessRuntimeBundle(
     providerAdapter?: AgentRuntimeProviderAdapter;
     telemetryAdapter?: AgentRuntimeTelemetryAdapter;
     contentGenerator?: ContentGenerator;
-    toolRegistry?: ToolRegistry;
+    toolRegistry?: ToolSelection;
     history?: HistoryService;
+    settings?: SettingsService;
   } = {},
-): AgentRuntimeLoaderResult {
+): ToolSelectedRuntimeLoaderResult {
   const toolsView = options.toolsView ?? createDefaultToolsView();
   const providerAdapter =
     options.providerAdapter ?? createDefaultProviderAdapter();
   const telemetryAdapter =
     options.telemetryAdapter ?? createDefaultTelemetryAdapter();
   const history = options.history ?? createDefaultHistory();
-  const toolRegistry = options.toolRegistry ?? createDefaultToolRegistry();
+  const toolRegistry = options.toolRegistry ?? createDefaultToolSelection();
   const runtimeContext = createRuntimeContext(
     history,
     telemetryAdapter,
     providerAdapter,
     toolsView,
+    options.settings,
   );
   const contentGenerator =
     options.contentGenerator ?? createDefaultContentGenerator();
@@ -203,9 +309,16 @@ export function createStatelessRuntimeBundle(
     history,
     providerAdapter,
     telemetryAdapter,
+    telemetryRoot: RootTelemetry.prepare({
+      enabled: false,
+      sessionId: 'subagent-fixture',
+      maxBytes: 1024,
+      maxFiles: 1,
+    }),
     toolsView,
     contentGenerator,
     toolRegistry,
+    settingsSnapshot: {},
   };
 }
 
@@ -229,7 +342,10 @@ function createDefaultProviderAdapter(): AgentRuntimeProviderAdapter {
         }) as unknown as IProvider,
     ),
     setActiveProvider: vi.fn(),
-  } as AgentRuntimeProviderAdapter;
+    getProviderKeys: () => {
+      throw new Error('Test provider adapter has no key storage');
+    },
+  };
 }
 
 function createDefaultTelemetryAdapter(): AgentRuntimeTelemetryAdapter {
@@ -241,22 +357,22 @@ function createDefaultTelemetryAdapter(): AgentRuntimeTelemetryAdapter {
 }
 
 function createDefaultHistory(): HistoryService {
-  return {
-    clear: vi.fn(),
-    add: vi.fn(),
-    getCuratedForProvider: vi.fn(() => []),
-    getIdGeneratorCallback: vi.fn(() => vi.fn()),
-    findUnmatchedToolCalls: vi.fn(() => []),
-    generateTurnKey: vi.fn(() => `turn-${Date.now()}`),
-  } as unknown as HistoryService;
+  const history = new HistoryService();
+  vi.spyOn(history, 'clear');
+  vi.spyOn(history, 'add');
+  vi.spyOn(history, 'getCuratedForProvider');
+  vi.spyOn(history, 'getIdGeneratorCallback');
+  vi.spyOn(history, 'findUnmatchedToolCalls');
+  vi.spyOn(history, 'generateTurnKey');
+  return history;
 }
 
-function createDefaultToolRegistry(): ToolRegistry {
+function createDefaultToolSelection(): ToolSelection {
   return {
     getTool: vi.fn(),
     getFunctionDeclarationsFiltered: vi.fn(() => []),
     getAllTools: vi.fn(() => []),
-  } as unknown as ToolRegistry;
+  } as unknown as ToolSelection;
 }
 
 function createRuntimeContext(
@@ -264,8 +380,24 @@ function createRuntimeContext(
   telemetryAdapter: AgentRuntimeTelemetryAdapter,
   providerAdapter: AgentRuntimeProviderAdapter,
   toolsView: ToolRegistryView,
+  settings?: SettingsService,
 ): AgentRuntimeContext {
+  const policies = createSessionPolicyFixture(settings);
   return {
+    ...policies,
+    readPromptPolicy: () =>
+      policies.owner.readRuntimePolicy().promptPolicy ?? {},
+    readCompletionBudgetSetting: () =>
+      policies.owner.readRuntimePolicy().maxOutputTokens,
+    readPromptCachingPolicy: () =>
+      policies.owner.readRuntimePolicy().promptCaching,
+    showCitations: () =>
+      policies.owner.readRuntimePolicy().showCitations === true,
+    readTokenUsageLogLevel: () =>
+      policies.owner.readRuntimePolicy().tokenUsageLogLevel ?? 'summary',
+    readToolExecutionPolicy: policies.readExecutionPolicy,
+    readStreamTimeoutPolicy: () =>
+      policies.owner.readRuntimePolicy().streamTimeoutPolicy,
     state: {
       runtimeId: 'runtime-123',
       provider: 'gemini',
@@ -285,6 +417,13 @@ function createRuntimeContext(
       contextLimit: () => 60_000,
       preserveThreshold: () => 0.2,
       toolFormatOverride: () => undefined,
+      refusal: {
+        retries: () => 2,
+        backoffMs: () => 15_000,
+        rewrite: () => true,
+        reviewProfile: () => undefined,
+        maxRewrites: () => 1,
+      },
       reasoning: {
         enabled: () => false,
         includeInContext: () => false,
@@ -302,10 +441,6 @@ function createRuntimeContext(
     providerRuntime: {
       runtimeId: 'runtime-123',
       metadata: {},
-      settingsService: {
-        get: vi.fn(),
-        set: vi.fn(),
-      },
     } as unknown as ProviderRuntimeContext,
   } as unknown as AgentRuntimeContext;
 }
@@ -329,26 +464,32 @@ export function defaultEnvironmentLoader(): EnvironmentLoader {
 }
 
 export function createRuntimeOverrides(
+  workspacePaths: WorkspacePathOperations,
   options: {
-    runtimeBundle?: AgentRuntimeLoaderResult;
+    runtimeBundle?: ToolSelectedRuntimeLoaderResult;
     environmentLoader?: EnvironmentLoader;
-    toolRegistry?: ToolRegistry;
+    toolRegistry?: ToolSelection;
+    settings?: SettingsService;
   } = {},
 ): {
-  overrides: SubAgentRuntimeOverrides;
-  runtimeBundle: AgentRuntimeLoaderResult;
+  overrides: SubagentTestInputs;
+  runtimeBundle: ToolSelectedRuntimeLoaderResult;
   environmentLoader: EnvironmentLoader;
 } {
   const runtimeBundle =
     options.runtimeBundle ??
     createStatelessRuntimeBundle({
       toolRegistry: options.toolRegistry,
+      settings: options.settings,
     });
 
   const environmentLoader =
     options.environmentLoader ?? defaultEnvironmentLoader();
 
-  const overrides: SubAgentRuntimeOverrides = {
+  const overrides: SubagentTestInputs = {
+    instructions: emptyInstructionReads,
+    workspacePaths,
+    readMcpInstructions: () => undefined,
     runtimeBundle,
     environmentContextLoader: environmentLoader,
   };
@@ -361,3 +502,61 @@ export function createRuntimeOverrides(
 }
 
 export type { ContentGenerator, Mock, ToolRegistryView };
+
+export interface SubagentTestInputs {
+  readonly readApprovalMode?: () => ApprovalMode;
+  readonly hookOwner?: HookExecutionOwner;
+  instructions: InstructionReadOperations;
+  workspacePaths: WorkspacePathOperations;
+  readMcpInstructions: () => string | undefined;
+  admitModelParameters?: () => AdmittedModelParameters;
+  settingsSnapshot?: ReadonlySettingsSnapshot;
+  toolRegistry?: ToolSelection;
+  environmentContextLoader?: (
+    runtime: AgentRuntimeContext,
+  ) => Promise<Array<{ text?: string }>>;
+  runtimeBundle?: ToolSelectedRuntimeLoaderResult;
+  messageBus?: MessageBus;
+}
+
+export function scopeInputs(
+  foregroundConfig: Config,
+  inputs: SubagentTestInputs,
+): [SubAgentRuntimeInput, SubAgentOperationPorts] {
+  const runtime = inputs.runtimeBundle;
+  if (runtime === undefined)
+    throw new Error('scopeInputs requires a runtimeBundle.');
+  const toolRegistry = inputs.toolRegistry ?? runtime.toolRegistry;
+  const { state, tools } = runtime.runtimeContext;
+  return [
+    {
+      foregroundConfig,
+      admittedRuntime: runtime.runtimeContext,
+      contentGenerator: runtime.contentGenerator,
+      telemetry: runtime.telemetryRoot,
+      toolRegistry,
+      toolsView: tools,
+      settingsSnapshot: inputs.settingsSnapshot ?? runtime.settingsSnapshot,
+    },
+    {
+      instructions: inputs.instructions,
+      workspacePaths: inputs.workspacePaths,
+      readMcpInstructions: inputs.readMcpInstructions,
+      messageBus: inputs.messageBus ?? new MessageBus(),
+      loadEnvironmentContext:
+        inputs.environmentContextLoader ?? defaultEnvironmentContextLoader,
+      readApprovalMode: inputs.readApprovalMode ?? (() => ApprovalMode.DEFAULT),
+      admitModelParameters:
+        inputs.admitModelParameters ??
+        (() => ({ providerName: state.provider, modelParams: {} })),
+      providerFiles: undefined,
+      hooks: inputs.hookOwner ?? {
+        sessionId: () => state.sessionId,
+        transcriptPath: () => undefined,
+      },
+      tryBucketFailover: undefined,
+      readCurrentBucket: undefined,
+      dependencies: {},
+    },
+  ];
+}

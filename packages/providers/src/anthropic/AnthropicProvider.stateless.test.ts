@@ -15,6 +15,10 @@ import {
   type ProviderCallOptionsInit,
 } from '@vybestack/llxprt-code-test-utils/core/providerCallOptions.js';
 import { createAnthropicRawPostTestAdapter } from '../__tests__/rawPostTestAdapters.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 function isOptionalObject(value: unknown): boolean {
   return value === undefined || typeof value === 'object';
@@ -134,9 +138,7 @@ const FakeAnthropicClass = Anthropic as unknown as {
   reset(): void;
 };
 
-const ANTHROPIC_CONSTRUCTOR_OPTS = {
-  getEphemeralSettings: () => ({ streaming: 'disabled' }),
-};
+const ANTHROPIC_CONSTRUCTOR_OPTS = {};
 
 class TestAnthropicProvider extends AnthropicProvider {
   private nextAuthToken = 'token-A';
@@ -175,6 +177,7 @@ class TestAnthropicProviderOAuth extends AnthropicProvider {
 const createSettings = (runtimeId: string): SettingsService => {
   const svc = new SettingsService();
   svc.set('call-id', runtimeId);
+  svc.set('streaming', 'disabled');
   return svc;
 };
 
@@ -236,13 +239,9 @@ describe('Anthropic provider stateless contract tests', () => {
     const configB = createRuntimeConfigStub(settingsB);
     const runtimeA = createProviderRuntimeContext({
       runtimeId: 'runtime-A',
-      settingsService: settingsA,
-      config: configA,
     });
     const runtimeB = createProviderRuntimeContext({
       runtimeId: 'runtime-B',
-      settingsService: settingsB,
-      config: configB,
     });
 
     provider.setAuthToken('token-A');
@@ -305,12 +304,12 @@ describe('Anthropic provider stateless contract tests', () => {
     });
     const runtime = createProviderRuntimeContext({
       runtimeId: 'runtime-invocation',
-      settingsService: settings,
-      config,
     });
     const invocation = createRuntimeInvocationContext({
-      runtime,
-      settings,
+      fetch: requestFetch,
+      runtimeId: runtime.runtimeId,
+      runtimeMetadata: runtime.metadata,
+
       providerName: 'anthropic',
       ephemeralsSnapshot: {
         streaming: 'enabled',
@@ -380,8 +379,6 @@ describe('Anthropic provider stateless contract tests', () => {
     const config = createRuntimeConfigStub(settings);
     const runtime = createProviderRuntimeContext({
       runtimeId: 'runtime-oauth',
-      settingsService: settings,
-      config,
     });
 
     await provider

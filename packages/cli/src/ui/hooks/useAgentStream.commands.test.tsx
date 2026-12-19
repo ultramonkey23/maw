@@ -14,10 +14,10 @@ import {
   createFakeAgentFromMockClient,
 } from './__tests__/useAgentStream-test-helpers.js';
 import { describe, it, expect, vi, beforeEach } from 'bun:test';
-import React, { act } from 'react';
+import { act } from 'react';
 import { renderHook } from '../../__tests__/render.js';
 import { waitFor } from '../../__tests__/async.js';
-import { useAgentStream } from './agentStream/index.js';
+import { useTestAgentStream as useAgentStream } from './__tests__/use-stream-owner-inputs.js';
 import { createStreamRuntimeForTest } from './agentStream/__tests__/streamRuntimeTestHelper.js';
 import * as atCommandProcessor from './atCommandProcessor.js';
 import type {
@@ -27,7 +27,7 @@ import type {
 import { useReactToolScheduler } from './useReactToolScheduler.js';
 import type {
   Config,
-  ContractPartListUnion,
+  AgentRequestInput,
   EditorType,
   ToolRegistry,
 } from '@vybestack/llxprt-code-core';
@@ -44,13 +44,11 @@ const realAtCommandProcessorModule = {
 const actualSchedulerModule = {
   ...(await import('./useReactToolScheduler.js')),
 };
+const mockUseReactToolScheduler = vi.fn<typeof useReactToolScheduler>();
 void vi.mock('./useReactToolScheduler.js', () => ({
   ...actualSchedulerModule,
-  useReactToolScheduler: vi.fn(),
+  useReactToolScheduler: mockUseReactToolScheduler,
 }));
-const mockUseReactToolScheduler = useReactToolScheduler as Mock<
-  (...args: never[]) => unknown
->;
 
 void vi.mock('./useKeypress.js', () => ({
   useKeypress: vi.fn(),
@@ -68,31 +66,6 @@ void vi.mock('./atCommandProcessor.js', () =>
 
 void vi.mock('../utils/markdownUtilities.js', () => ({
   findLastSafeSplitPoint: vi.fn((s: string) => s.length),
-}));
-
-void vi.mock('./useStateAndRef.js', () => ({
-  useStateAndRef: <T,>(
-    initial: T,
-  ): [
-    T,
-    React.MutableRefObject<T>,
-    React.Dispatch<React.SetStateAction<T>>,
-  ] => {
-    const [state, setState] = React.useState(initial);
-    const ref = React.useRef(initial);
-    const setStateInternal = React.useCallback(
-      (valueOrUpdater: React.SetStateAction<T>) => {
-        const nextValue =
-          typeof valueOrUpdater === 'function'
-            ? valueOrUpdater(ref.current)
-            : valueOrUpdater;
-        ref.current = nextValue;
-        setState(nextValue);
-      },
-      [],
-    );
-    return [state, ref, setStateInternal];
-  },
 }));
 
 void vi.mock('./useLogger.js', () => ({
@@ -119,25 +92,25 @@ void vi.mock('./slashCommandProcessor.js', () => ({
 
 // --- Tests for useAgentStream Hook ---
 describe('useAgentStream', () => {
-  let mockAddItem: Mock<(...args: never[]) => unknown>;
+  let mockAddItem: Mock<Parameters<typeof useAgentStream>[2]['addItem']>;
   let mockConfig: Config;
-  let mockOnDebugMessage: Mock<(...args: never[]) => unknown>;
-  let mockHandleSlashCommand: Mock<(...args: never[]) => unknown>;
-  let mockScheduleToolCalls: Mock<(...args: never[]) => unknown>;
-  let mockCancelAllToolCalls: Mock<(...args: never[]) => unknown>;
-  let mockMarkToolsAsDisplayCleared: Mock<(...args: never[]) => unknown>;
+  let mockOnDebugMessage: Mock<(message: string) => void>;
+  let mockHandleSlashCommand: Mock<
+    Parameters<typeof useAgentStream>[2]['handleSlashCommand']
+  >;
+  let mockScheduleToolCalls: Mock<ReturnType<typeof useReactToolScheduler>[1]>;
+  let mockCancelAllToolCalls: Mock<ReturnType<typeof useReactToolScheduler>[3]>;
+  let mockMarkToolsAsDisplayCleared: Mock<
+    ReturnType<typeof useReactToolScheduler>[2]
+  >;
 
   beforeEach(() => {
     vi.clearAllMocks(); // Clear mocks before each test
 
-    mockAddItem = vi.fn();
+    mockAddItem = vi.fn<Parameters<typeof useAgentStream>[2]['addItem']>(
+      () => 0,
+    );
     // Define the mock for getAgentClient
-    const _mockGetAgentClient = vi.fn().mockImplementation(() => {
-      // MockedAgentClientClass is defined in the module scope by the previous change.
-      // It will use the mockStartChat and mockSendMessageStream that are managed within beforeEach.
-      const clientInstance = new MockedAgentClientClass(mockConfig);
-      return clientInstance;
-    });
 
     const contentGeneratorConfig = {
       model: 'test-model',
@@ -197,12 +170,14 @@ describe('useAgentStream', () => {
 
     // Default mock for useReactToolScheduler to prevent toolCalls being undefined initially
     mockUseReactToolScheduler.mockReturnValue([
-      [], // Default to empty array for toolCalls
+      [],
       mockScheduleToolCalls,
       mockMarkToolsAsDisplayCleared,
       mockCancelAllToolCalls,
       0,
       true,
+      vi.fn(),
+      vi.fn(),
     ]);
 
     // Reset mocks for AgentClient instance methods (startChat and sendMessageStream)
@@ -225,11 +200,11 @@ describe('useAgentStream', () => {
     setValue: vi.fn(),
   } as unknown as LoadedSettings;
 
-  const renderTestHook = (
+  const renderTestHook = async (
     initialToolCalls: TrackedToolCall[] = [],
-    agentClient?: unknown,
+    agentClient?: Parameters<typeof createFakeAgentFromMockClient>[0],
   ) => {
-    const client = createFakeAgentFromMockClient(
+    const client = await createFakeAgentFromMockClient(
       agentClient ?? new MockedAgentClientClass(mockConfig),
     );
 
@@ -240,7 +215,7 @@ describe('useAgentStream', () => {
       runtime: createStreamRuntimeForTest(mockConfig),
       onDebugMessage: mockOnDebugMessage,
       handleSlashCommand: mockHandleSlashCommand as unknown as (
-        cmd: ContractPartListUnion,
+        cmd: AgentRequestInput,
       ) => Promise<SlashCommandProcessorResult | false>,
       shellModeActive: false,
       loadedSettings: mockLoadedSettings,
@@ -250,9 +225,9 @@ describe('useAgentStream', () => {
     const { result, rerender } = renderHook(
       (props: typeof initialProps) => {
         // Create a stateful mock for cancellation that updates the toolCalls state.
-        const statefulCancelAllToolCalls = vi.fn((...args) => {
+        const statefulCancelAllToolCalls = vi.fn(() => {
           // Call the original spy so `toHaveBeenCalled` checks still work.
-          mockCancelAllToolCalls(...args);
+          mockCancelAllToolCalls();
 
           const newToolCalls = props.toolCalls.map((tc) => {
             // Only cancel tools that are in a cancellable state.
@@ -284,29 +259,35 @@ describe('useAgentStream', () => {
           props.toolCalls,
           mockScheduleToolCalls,
           mockMarkToolsAsDisplayCleared,
-          statefulCancelAllToolCalls, // Use the stateful mock
+          statefulCancelAllToolCalls,
           0,
           true,
+          vi.fn(),
+          vi.fn(),
         ]);
 
         return useAgentStream(
           props.client,
-          props.history,
-          props.addItem,
           props.runtime,
-          props.loadedSettings,
-          props.onDebugMessage,
-          props.handleSlashCommand,
-          props.shellModeActive,
-          () => 'vscode' as EditorType,
-          () => {},
-          () => Promise.resolve(),
-          false,
-          () => {},
-          () => {},
-          () => {},
-          80,
-          24,
+          {
+            history: props.history,
+            addItem: props.addItem,
+            settings: props.loadedSettings,
+            onDebugMessage: props.onDebugMessage,
+            handleSlashCommand: props.handleSlashCommand,
+            shellModeActive: props.shellModeActive,
+            getPreferredEditor: () => 'vscode' as EditorType,
+            onAuthError: () => {},
+            performMemoryRefresh: () => Promise.resolve(),
+            onEditorClose: () => {},
+            onCancelSubmit: () => {},
+            setShellInputFocused: () => {},
+            terminalWidth: 80,
+            terminalHeight: 24,
+          },
+          undefined,
+          undefined,
+          undefined,
         );
       },
       {
@@ -335,7 +316,7 @@ describe('useAgentStream', () => {
       };
       mockHandleSlashCommand.mockResolvedValue(clientToolRequest);
 
-      const { result } = renderTestHook();
+      const { result } = await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('/memory add "test fact"');
@@ -362,7 +343,7 @@ describe('useAgentStream', () => {
       };
       mockHandleSlashCommand.mockResolvedValue(uiOnlyCommandResult);
 
-      const { result } = renderTestHook();
+      const { result } = await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('/help');
@@ -383,7 +364,7 @@ describe('useAgentStream', () => {
       mockHandleSlashCommand.mockResolvedValue(customCommandResult);
 
       const { result, mockSendMessageStream: localMockSendMessageStream } =
-        renderTestHook();
+        await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('/my-custom-command');
@@ -418,7 +399,7 @@ describe('useAgentStream', () => {
       mockHandleSlashCommand.mockResolvedValue(emptyPromptResult);
 
       const { result, mockSendMessageStream: localMockSendMessageStream } =
-        renderTestHook();
+        await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('/emptycmd');
@@ -436,7 +417,7 @@ describe('useAgentStream', () => {
 
     it('should not call handleSlashCommand for line comments', async () => {
       const { result, mockSendMessageStream: localMockSendMessageStream } =
-        renderTestHook();
+        await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('// This is a line comment');
@@ -454,7 +435,7 @@ describe('useAgentStream', () => {
 
     it('should not call handleSlashCommand for block comments', async () => {
       const { result, mockSendMessageStream: localMockSendMessageStream } =
-        renderTestHook();
+        await renderTestHook();
 
       await act(async () => {
         await result.current.submitQuery('/* This is a block comment */');
@@ -471,25 +452,32 @@ describe('useAgentStream', () => {
     });
 
     it('should not call handleSlashCommand is shell mode is active', async () => {
+      const agentForHook1 = await createFakeAgentFromMockClient(
+        new MockedAgentClientClass(mockConfig),
+      );
       const { result } = renderHook(() =>
         useAgentStream(
-          new MockedAgentClientClass(mockConfig),
-          [],
-          mockAddItem,
+          agentForHook1,
           createStreamRuntimeForTest(mockConfig),
-          mockLoadedSettings,
-          () => {},
-          mockHandleSlashCommand,
-          true,
-          () => 'vscode' as EditorType,
-          () => {},
-          () => Promise.resolve(),
-          false,
-          () => {},
-          () => {},
-          () => {},
-          80,
-          24,
+          {
+            history: [],
+            addItem: mockAddItem,
+            settings: mockLoadedSettings,
+            onDebugMessage: () => {},
+            handleSlashCommand: mockHandleSlashCommand,
+            shellModeActive: true,
+            getPreferredEditor: () => 'vscode' as EditorType,
+            onAuthError: () => {},
+            performMemoryRefresh: () => Promise.resolve(),
+            onEditorClose: () => {},
+            onCancelSubmit: () => {},
+            setShellInputFocused: () => {},
+            terminalWidth: 80,
+            terminalHeight: 24,
+          },
+          undefined,
+          undefined,
+          undefined,
         ),
       );
 
@@ -519,24 +507,32 @@ describe('useAgentStream', () => {
         getModel: vi.fn(() => 'gemini-2.5-pro'),
       } as unknown as Config;
 
+      const agentForHook2 = await createFakeAgentFromMockClient(
+        new MockedAgentClientClass(testConfig),
+      );
       const { result } = renderHook(() =>
         useAgentStream(
-          createFakeAgentFromMockClient(new MockedAgentClientClass(testConfig)),
-          [],
-          mockAddItem,
+          agentForHook2,
           createStreamRuntimeForTest(testConfig),
-          mockLoadedSettings,
-          mockOnDebugMessage,
-          mockHandleSlashCommand,
-          false,
-          () => 'vscode' as EditorType,
-          () => {},
-          () => Promise.resolve(),
-          () => {},
-          () => {},
-          () => {},
-          80,
-          24,
+          {
+            history: [],
+            addItem: mockAddItem,
+            settings: mockLoadedSettings,
+            onDebugMessage: mockOnDebugMessage,
+            handleSlashCommand: mockHandleSlashCommand,
+            shellModeActive: false,
+            getPreferredEditor: () => 'vscode' as EditorType,
+            onAuthError: () => {},
+            performMemoryRefresh: () => Promise.resolve(),
+            onEditorClose: () => {},
+            onCancelSubmit: () => {},
+            setShellInputFocused: () => {},
+            terminalWidth: 80,
+            terminalHeight: 24,
+          },
+          undefined,
+          undefined,
+          undefined,
         ),
       );
 

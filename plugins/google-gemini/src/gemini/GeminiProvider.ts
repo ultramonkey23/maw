@@ -6,7 +6,7 @@
 
 import { type IModel } from '@vybestack/llxprt-code-providers/IModel.js';
 import { type IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { IProviderConfig } from '@vybestack/llxprt-code-providers/types/IProviderConfig.js';
 import {
   BaseProvider,
   type BaseProviderConfig,
@@ -14,21 +14,24 @@ import {
 } from '@vybestack/llxprt-code-providers/BaseProvider.js';
 import { declaredMediaTransportCapabilities } from '@vybestack/llxprt-code-providers/providerMediaTransportCapabilities.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import type { SettingsService } from '@vybestack/llxprt-code-settings';
+import { readInvocationPolicyRecord } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import type {
   GenerateContentParameters,
   GenerateContentResponse,
 } from './geminiWireTypes.js';
-import type { GeminiApiClientOptions } from './geminiWireTypes.js';
+import type {
+  GeminiApiClientOptions,
+  GoogleCredentialEnvironment,
+} from './geminiWireTypes.js';
+import { join } from 'node:path';
 import { createGeminiApiClient } from './geminiApiClientFactory.js';
 
 /** The factory shape {@link GeminiProvider} depends on. */
 export type CreateGeminiApiClient = typeof createGeminiApiClient;
 import {
-  getSettingOrEnv,
+  getNonEmptySetting,
   getVertexAIAuthConfig,
   hasVertexAICredentials,
-  setupVertexAIAuth,
   type GeminiAuthMode,
   type VertexAIAuthConfig,
 } from './geminiAuth.js';
@@ -47,11 +50,12 @@ import {
 } from './geminiGenerationExecution.js';
 import { requireAssembledSystemInstruction } from '@vybestack/llxprt-code-providers/utils/systemPromptPlacement.js';
 import { buildGeminiDumpContents } from './geminiDumpConversion.js';
-import type { ToolOutputSettingsProvider } from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
+import type { OutputLimitConfig } from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
 import {
   finishMediaRequest,
   type MediaRequestOutcome,
   resolveRequestMedia,
+  captureRequestMediaInput,
 } from '@vybestack/llxprt-code-providers/utils/request-media-resolution.js';
 
 /**
@@ -66,6 +70,41 @@ import {
 function hasHeaderName(headers: Record<string, string>, name: string): boolean {
   const target = name.toLowerCase();
   return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value === undefined || value === '' ? undefined : value;
+}
+
+/**
+ * Captures the environment facts the Google credential source depends on, the
+ * same variables the Google auth library reads for its own discovery.
+ */
+export function buildGoogleCredentialEnvironment(
+  credentialsFile: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): GoogleCredentialEnvironment {
+  const configRoot =
+    platform === 'win32'
+      ? nonEmpty(env['APPDATA'])
+      : nonEmpty(env['HOME']) && join(env['HOME'] as string, '.config');
+  const wellKnownFile = configRoot
+    ? join(configRoot, 'gcloud', 'application_default_credentials.json')
+    : undefined;
+  const entries: Array<
+    [keyof GoogleCredentialEnvironment, string | undefined]
+  > = [
+    ['credentialsFile', credentialsFile],
+    ['wellKnownFile', wellKnownFile],
+    [
+      'metadataHost',
+      nonEmpty(env['GCE_METADATA_IP']) ?? nonEmpty(env['GCE_METADATA_HOST']),
+    ],
+    ['metadataDetection', nonEmpty(env['METADATA_SERVER_DETECTION'])],
+    ['quotaProject', nonEmpty(env['GOOGLE_CLOUD_QUOTA_PROJECT'])],
+  ];
+  return Object.fromEntries(entries.filter(([, value]) => value !== undefined));
 }
 
 export class GeminiProvider extends BaseProvider {
@@ -83,7 +122,7 @@ export class GeminiProvider extends BaseProvider {
   constructor(
     apiKey?: string,
     baseURL?: string,
-    config?: Config,
+    config?: IProviderConfig,
     createClient: CreateGeminiApiClient = createGeminiApiClient,
   ) {
     const baseConfig: BaseProviderConfig = {
@@ -98,16 +137,25 @@ export class GeminiProvider extends BaseProvider {
     this.createClient = createClient;
   }
 
+  private captureGoogleAuthPolicy(): Readonly<Record<string, unknown>> {
+    return {
+      ...this.providerConfig?.googleAuthDefaults,
+      ...Object.fromEntries(
+        Object.entries(this.captureOwnerPolicy()).filter(
+          ([, value]) => value !== undefined,
+        ),
+      ),
+    };
+  }
+
   private getLogger(): DebugLogger {
     return new DebugLogger('llxprt:gemini:provider');
   }
 
   private getStreamingPreference(
-    _options: NormalizedGenerateChatOptions,
+    options: NormalizedGenerateChatOptions,
   ): boolean {
-    const ephemeralSettings = this.providerConfig?.getEphemeralSettings?.();
-    const streamingSetting = ephemeralSettings?.['streaming'];
-    return streamingSetting !== 'disabled';
+    return options.invocation.ephemerals['streaming'] !== 'disabled';
   }
 
   clearClientCache(_runtimeKey?: string): void {
@@ -125,7 +173,7 @@ export class GeminiProvider extends BaseProvider {
   buildContextDumpBody(
     history: IContent[],
     model?: string,
-    config?: ToolOutputSettingsProvider,
+    config?: OutputLimitConfig,
   ): Record<string, unknown> {
     const contents = buildGeminiDumpContents(history, model, config);
     return model ? { model, contents } : { contents };
@@ -139,17 +187,15 @@ export class GeminiProvider extends BaseProvider {
     authMode: GeminiAuthMode;
     token: string;
   }> {
-    const standardAuth = await this.authResolver.resolveAuthentication({
-      settingsService: this.resolveSettingsService(),
-      includeOAuth: false,
-    });
+    // Gemini has no OAuth path, so the owner-bound non-OAuth read is the
+    // whole standard chain (keyfile, key name, environment).
+    const standardAuth = await this.getAuthToken();
 
-    if (standardAuth) {
+    if (standardAuth !== '') {
       return { authMode: 'gemini-api-key', token: standardAuth };
     }
 
-    if (hasVertexAICredentials(this.resolveSettingsServiceIfAvailable())) {
-      setupVertexAIAuth();
+    if (hasVertexAICredentials(this.captureGoogleAuthPolicy())) {
       return { authMode: 'vertex-ai', token: 'USE_VERTEX_AI' };
     }
 
@@ -170,16 +216,13 @@ export class GeminiProvider extends BaseProvider {
     };
   }
 
-  override setConfig(config: Config): void {
-    super.setConfig?.(config);
-  }
-
   async getModels(): Promise<IModel[]> {
     const defaultModels = resolveModelList(
       this.name,
       'none',
       () => Promise.resolve(''),
       () => this.getBaseURL(),
+      this.requestFetch,
     );
     let authMode: GeminiAuthMode;
     try {
@@ -193,6 +236,7 @@ export class GeminiProvider extends BaseProvider {
       authMode,
       () => this.getAuthToken(),
       () => this.getBaseURL(),
+      this.requestFetch,
     );
   }
 
@@ -203,8 +247,9 @@ export class GeminiProvider extends BaseProvider {
 
   override getCurrentModel(): string {
     try {
-      const settingsService = this.resolveSettingsService();
-      const providerSettings = settingsService.getProviderSettings(this.name);
+      const providerSettings = readInvocationPolicyRecord(
+        this.captureOwnerPolicy()[this.name],
+      );
       if (
         providerSettings.model !== undefined &&
         providerSettings.model !== null &&
@@ -226,8 +271,9 @@ export class GeminiProvider extends BaseProvider {
 
   override getModelParams(): Record<string, unknown> | undefined {
     try {
-      const settingsService = this.resolveSettingsService();
-      const providerSettings = settingsService.getProviderSettings(this.name);
+      const providerSettings = readInvocationPolicyRecord(
+        this.captureOwnerPolicy()[this.name],
+      );
 
       const reservedKeys = new Set([
         'enabled',
@@ -265,26 +311,12 @@ export class GeminiProvider extends BaseProvider {
   }
 
   override isPaidMode(): boolean {
-    const settingsService = this.resolveSettingsServiceIfAvailable();
+    const settingsService = this.captureGoogleAuthPolicy();
     return (
-      !!process.env.GEMINI_API_KEY ||
-      !!getSettingOrEnv(settingsService, 'GOOGLE_API_KEY') ||
+      !!getNonEmptySetting(settingsService, 'GEMINI_API_KEY') ||
+      !!getNonEmptySetting(settingsService, 'GOOGLE_API_KEY') ||
       hasVertexAICredentials(settingsService)
     );
-  }
-
-  private resolveSettingsServiceIfAvailable(): SettingsService | undefined {
-    try {
-      return this.resolveSettingsService();
-    } catch (error) {
-      this.getLogger().debug(
-        () =>
-          `SettingsService is unavailable for Gemini auth probing: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-      );
-      return undefined;
-    }
   }
 
   override clearState(): void {
@@ -293,7 +325,6 @@ export class GeminiProvider extends BaseProvider {
 
   override clearAuth(): void {
     super.clearAuth?.();
-    delete process.env.GEMINI_API_KEY;
   }
 
   override clearAuthCache(): void {
@@ -302,10 +333,10 @@ export class GeminiProvider extends BaseProvider {
   }
 
   private hasDirectVertexCredentials(
-    settingsService: SettingsService | undefined,
+    settingsService: Readonly<Record<string, unknown>> | undefined,
   ): boolean {
     return Boolean(
-      getSettingOrEnv(settingsService, 'GOOGLE_APPLICATION_CREDENTIALS'),
+      getNonEmptySetting(settingsService, 'GOOGLE_APPLICATION_CREDENTIALS'),
     );
   }
 
@@ -333,9 +364,9 @@ export class GeminiProvider extends BaseProvider {
     authMode: GeminiAuthMode,
     httpOptions: ReturnType<typeof this.createHttpOptions>,
     baseURL?: string,
-  ): GeminiApiClientOptions {
+  ): Omit<GeminiApiClientOptions, 'fetch'> {
     const isVertex = authMode === 'vertex-ai';
-    const settingsService = this.resolveSettingsServiceIfAvailable();
+    const settingsService = this.captureGoogleAuthPolicy();
     const vertexConfig = getVertexAIAuthConfig(settingsService);
     if (
       isVertex &&
@@ -349,8 +380,37 @@ export class GeminiProvider extends BaseProvider {
     return {
       apiKey: authToken,
       vertexai: isVertex,
+      ...(isVertex
+        ? {
+            credentialEnvironment: buildGoogleCredentialEnvironment(
+              getNonEmptySetting(
+                settingsService,
+                'GOOGLE_APPLICATION_CREDENTIALS',
+              ),
+              Object.fromEntries(
+                [
+                  'HOME',
+                  'APPDATA',
+                  'GCE_METADATA_IP',
+                  'GCE_METADATA_HOST',
+                  'METADATA_SERVER_DETECTION',
+                  'GOOGLE_CLOUD_QUOTA_PROJECT',
+                ].flatMap((key) => {
+                  const value = settingsService[key];
+                  return typeof value === 'string' ? [[key, value]] : [];
+                }),
+              ),
+            ),
+          }
+        : {}),
       ...this.buildVertexAIOptions(isVertex, vertexConfig),
-      httpOptions: baseURL ? { ...httpOptions, baseUrl: baseURL } : httpOptions,
+      httpOptions:
+        baseURL &&
+        (!isVertex ||
+          new URL(baseURL).origin !==
+            'https://generativelanguage.googleapis.com')
+          ? { ...httpOptions, baseUrl: baseURL }
+          : httpOptions,
     };
   }
 
@@ -363,7 +423,12 @@ export class GeminiProvider extends BaseProvider {
     requireAssembledSystemInstruction(options.systemInstruction);
 
     const mediaRequest = await resolveRequestMedia(
-      options.runtime,
+      captureRequestMediaInput(
+        options.metadata?.['logicalRequestId'],
+        options.invocation.runtimeId,
+        this.requestMediaBudgetBytes,
+        this.requestMediaResolver,
+      ),
       options.contents,
       options.invocation.signal,
     );
@@ -376,7 +441,6 @@ export class GeminiProvider extends BaseProvider {
       const streamingEnabled = this.getStreamingPreference(effectiveOptions);
       const setup = await buildGenerationSetup(
         effectiveOptions,
-        this.globalConfig,
         () => this.determineBestAuth(),
         () => this.createHttpOptions(),
         () => this.getBaseURL(),
@@ -437,7 +501,6 @@ export class GeminiProvider extends BaseProvider {
     );
     return executeNonOAuthGeneration(
       options,
-      this.globalConfig,
       setup.contentsWithSignatures,
       setup.requestConfig,
       setup.currentModel,
@@ -461,14 +524,15 @@ export class GeminiProvider extends BaseProvider {
       params: GenerateContentParameters,
     ) => Promise<AsyncIterable<GenerateContentResponse>>;
   }> {
-    const client = await this.createClient(
-      this.buildGoogleGenAIOptions(
+    const client = await this.createClient({
+      ...this.buildGoogleGenAIOptions(
         setup.authToken,
         setup.authMode,
         setup.httpOptions,
         setup.baseURL,
       ),
-    );
+      fetch: setup.fetch,
+    });
     return client.models;
   }
 

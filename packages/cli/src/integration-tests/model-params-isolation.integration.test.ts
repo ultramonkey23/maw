@@ -11,127 +11,89 @@
  */
 
 import { beforeEach, afterEach, describe, expect, it } from 'bun:test';
-import { Config, MessageBus } from '@vybestack/llxprt-code-core';
-import type { Profile, SettingsService } from '@vybestack/llxprt-code-settings';
-import { ProviderManager } from '@vybestack/llxprt-code-providers';
-import type { IProvider } from '@vybestack/llxprt-code-providers';
-import type { OAuthManager } from '@vybestack/llxprt-code-providers/auth.js';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import type { ProviderSwitcher } from '@vybestack/llxprt-code-core';
+import type { Agent } from '@vybestack/llxprt-code-agents';
+import { Profile, SettingsService } from '@vybestack/llxprt-code-settings';
+import { assembleModelSelection } from '../../../agents/src/api/model-selection.js';
+import { buildRuntimeProfileSnapshot } from '../../../agents/src/api/profileSnapshot.js';
 import {
-  setCliRuntimeContext,
-  registerCliProviderInfrastructure,
-  resetCliProviderInfrastructure,
   setActiveModelParam,
   clearActiveModelParam,
-  getActiveModelParams,
-  switchActiveProvider,
-  buildRuntimeProfileSnapshot,
-  applyProfileSnapshot,
-  setActiveModel,
-} from '@vybestack/llxprt-code-providers/runtime.js';
+} from '../../../agents/src/api/model-parameters.js';
+import { setActiveModel } from '../../../agents/src/api/providerMutations.js';
+import { useOwnedCredentials } from '../../../agents/src/api/__tests__/helpers/owned-credential-fixture.js';
+import type { RouteBPreflight } from '../../../agents/src/api/__tests__/helpers/route-b-preflight.js';
 import {
-  createTempDirectory,
-  cleanupTempDirectory,
-  initializeTestConfig,
-} from './test-utils.js';
-
-function createStubProvider(name: string): IProvider & { clearState(): void } {
-  return {
-    name,
-    async getModels() {
-      return [
-        {
-          id: `${name}-model`,
-          name: `${name}-model`,
-          provider: name,
-          supportedToolFormats: [],
-        },
-      ];
-    },
-    getDefaultModel() {
-      return `${name}-model`;
-    },
-    async *generateChatCompletion() {
-      yield {
-        speaker: 'ai' as const,
-        blocks: [{ type: 'text' as const, text: `response-from-${name}` }],
-      };
-    },
-    clearState() {
-      // Intentionally blank; runtime helpers now manage state in SettingsService.
-    },
-  };
-}
+  createModelParamsStubProvider,
+  openModelParamsRoot,
+  type ModelParamsRoot,
+} from './__tests__/model-params-route.js';
 
 describe('Runtime model parameter isolation', () => {
-  let tempDir: string;
-  let config: Config;
-  let providerManager: ProviderManager;
+  const credentials = useOwnedCredentials();
+  let root: ModelParamsRoot;
+  let settingsOwner: SessionSettingsOwner;
+  let sessionRoot: Agent;
   let settingsService: SettingsService;
+  let preflight: RouteBPreflight['preflight'];
+  let switchProvider: ProviderSwitcher;
 
   beforeEach(async () => {
-    tempDir = await createTempDirectory();
-    config = new Config({
-      sessionId: 'model-params-isolation',
-      targetDir: tempDir,
-      debugMode: false,
-      cwd: tempDir,
-      model: 'alpha-model',
-    });
-    await initializeTestConfig(config);
-
-    settingsService = config.getSettingsService();
-    providerManager = new ProviderManager({ settingsService, config });
-
-    // Register stub providers used by the tests.
-    providerManager.registerProvider(createStubProvider('alpha'));
-    providerManager.registerProvider(createStubProvider('beta'));
-    providerManager.registerProvider(createStubProvider('gamma'));
-
-    const runtimeMessageBus = new MessageBus(
-      config.getPolicyEngine(),
-      config.getDebugMode(),
+    const alpha = createModelParamsStubProvider('alpha');
+    root = await openModelParamsRoot(
+      credentials().authority,
+      'model-params-isolation',
+      'model-params-isolation-test',
+      [
+        alpha,
+        createModelParamsStubProvider('beta'),
+        createModelParamsStubProvider('gamma'),
+      ],
     );
-    registerCliProviderInfrastructure(
-      providerManager,
-      {
-        runtimeMessageBus,
-        // applyProfileSnapshot schedules proactive OAuth renewals, so the stub
-        // has to expose the hook it calls.
-        configureProactiveRenewalsForProfile: async () => {},
-      } as unknown as OAuthManager,
-      {
-        messageBus: runtimeMessageBus,
-        runtimeId: 'model-params-isolation-test',
-      },
-    );
-    setCliRuntimeContext(settingsService, config, {
-      runtimeId: 'model-params-isolation-test',
-      metadata: { source: 'model-params-isolation.integration.test.ts' },
-    });
+    settingsOwner = root.settingsOwner;
+    settingsService = root.route.settings;
+    preflight = root.route.preflight;
+    switchProvider = root.switchProvider;
+    sessionRoot = root.agent;
 
-    providerManager.setActiveProvider('alpha');
-    await setActiveModel('alpha-model');
+    await preflight.setActiveProvider('alpha');
+    await setActiveModel(
+      'alpha-model',
+      assembleModelSelection(settingsOwner),
+      settingsService,
+      alpha,
+    );
   });
 
   afterEach(async () => {
-    resetCliProviderInfrastructure();
-    await cleanupTempDirectory(tempDir);
+    await root.close();
   });
 
   it('keeps model parameters scoped to the active provider', async () => {
-    expect(getActiveModelParams()).toStrictEqual({});
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({});
 
-    setActiveModelParam('temperature', 0.8);
-    setActiveModelParam('max_tokens', 2048);
+    setActiveModelParam(
+      'temperature',
+      0.8,
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
+    setActiveModelParam(
+      'max_tokens',
+      2048,
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
 
-    expect(getActiveModelParams()).toStrictEqual({
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({
       temperature: 0.8,
       max_tokens: 2048,
     });
     expect(settingsService.getProviderSettings('alpha').temperature).toBe(0.8);
 
-    await switchActiveProvider('beta');
-    expect(getActiveModelParams()).toStrictEqual({});
+    await switchProvider('beta', {});
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({});
     // Switching providers clears the previous provider's settings by design
     // (clearPreviousProviderSettings, PLAN-20260603-ISSUE1584.P14), so alpha no
     // longer retains its temperature.
@@ -139,11 +101,18 @@ describe('Runtime model parameter isolation', () => {
       settingsService.getProviderSettings('alpha').temperature,
     ).toBeUndefined();
 
-    setActiveModelParam('temperature', 0.35);
-    expect(getActiveModelParams()).toStrictEqual({ temperature: 0.35 });
+    setActiveModelParam(
+      'temperature',
+      0.35,
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({
+      temperature: 0.35,
+    });
 
-    await switchActiveProvider('alpha');
-    expect(getActiveModelParams()).toStrictEqual({});
+    await switchProvider('alpha', {});
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({});
     expect(
       settingsService.getProviderSettings('alpha').temperature,
     ).toBeUndefined();
@@ -154,10 +123,27 @@ describe('Runtime model parameter isolation', () => {
   });
 
   it('builds runtime profile snapshots with provider-scoped params', () => {
-    setActiveModelParam('top_p', 0.91);
-    setActiveModelParam('response_format', { type: 'json_object' });
+    setActiveModelParam(
+      'top_p',
+      0.91,
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
+    setActiveModelParam(
+      'response_format',
+      { type: 'json_object' },
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
 
-    const snapshot = buildRuntimeProfileSnapshot();
+    const snapshot = buildRuntimeProfileSnapshot({
+      providerName: preflight.getActiveProviderName() ?? '',
+      modelName: sessionRoot.getModel(),
+      providerSettings: settingsService.getProviderSettings(
+        preflight.getActiveProviderName() ?? '',
+      ),
+      ephemeralSettings: sessionRoot.getEphemeralSettings(),
+    });
     expect(snapshot.provider).toBe('alpha');
     expect(snapshot.model).toBe('alpha-model');
     expect(snapshot.modelParams).toStrictEqual({
@@ -180,20 +166,33 @@ describe('Runtime model parameter isolation', () => {
       },
     };
 
-    await applyProfileSnapshot(profile, { profileName: 'beta-profile' });
+    await sessionRoot.profiles.applySnapshot(profile, {
+      profileName: 'beta-profile',
+    });
 
     expect(settingsService.get('activeProvider')).toBe('beta');
-    expect(config.getModel()).toBe('beta-model');
+    expect(settingsOwner.readSelectedModel()).toBe('beta-model');
     expect(settingsService.getProviderSettings('beta').temperature).toBe(0.55);
     expect(settingsService.getProviderSettings('beta').top_p).toBe(0.88);
-    expect(config.getEphemeralSetting('context-limit')).toBe(64000);
+    expect(sessionRoot.getEphemeralSetting('context-limit')).toBe(64000);
   });
 
   it('clears individual model params via helper', () => {
-    setActiveModelParam('temperature', 0.42);
-    expect(getActiveModelParams()).toStrictEqual({ temperature: 0.42 });
+    setActiveModelParam(
+      'temperature',
+      0.42,
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({
+      temperature: 0.42,
+    });
 
-    clearActiveModelParam('temperature');
-    expect(getActiveModelParams()).toStrictEqual({});
+    clearActiveModelParam(
+      'temperature',
+      settingsService,
+      preflight.getActiveProviderName(),
+    );
+    expect(sessionRoot.providerReads.getActiveModelParams()).toStrictEqual({});
   });
 });

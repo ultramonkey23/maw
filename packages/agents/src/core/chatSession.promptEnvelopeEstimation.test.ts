@@ -1,3 +1,5 @@
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import { createSessionPolicyFixture } from './__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -22,38 +24,39 @@
  *   (HistoryService total is synced to the real value).
  */
 
-import { advanceTimersByTimeAsync } from '@vybestack/llxprt-code-test-utils';
-import {
-  describe,
-  it,
-  expect,
-  vi,
-  beforeEach,
-  afterEach,
-  onTestFinished,
-} from 'bun:test';
-import { ChatSession } from './chatSession.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import {
   createAgentRuntimeState,
   type AgentRuntimeState,
 } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
+import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
+import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
 import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type {
   GenerateChatOptions,
   IProvider,
 } from '@vybestack/llxprt-code-providers/IProvider.js';
-import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import { advanceTimersByTimeAsync } from '@vybestack/llxprt-code-test-utils';
+import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'bun:test';
 import { waitForCondition } from '../test-utils/eventLoop.js';
+import { ChatSession } from './chatSession.js';
+import { chatSessionPorts } from './chatSessionPorts.js';
 
 /**
  * A fake provider that implements projectPromptEnvelope by serializing the
@@ -134,6 +137,10 @@ function createEstimatingProvider(
 }
 
 interface TestFixture {
+  runtimeSetup: ReturnType<typeof createChatSessionRuntime>;
+  providerManager: ReturnType<
+    typeof createChatSessionRuntime
+  >['providerManager'];
   mockConfig: Config;
   runtimeState: AgentRuntimeState;
   providerRuntimeSnapshot: ProviderRuntimeContext;
@@ -161,14 +168,12 @@ function createTestFixture(provider: IProvider): TestFixture {
       setQuotaErrorOccurred: vi.fn(),
       getEphemeralSettings: vi.fn().mockReturnValue({}),
       getEphemeralSetting: vi.fn().mockReturnValue(undefined),
-      getProviderManager: vi.fn().mockReturnValue(providerManager),
     },
   });
 
   const mockConfig = runtimeSetup.config;
   const providerRuntimeSnapshot: ProviderRuntimeContext = {
     ...runtimeSetup.runtime,
-    config: mockConfig,
   };
 
   if (
@@ -198,6 +203,8 @@ function createTestFixture(provider: IProvider): TestFixture {
   const historyService = new HistoryService();
 
   return {
+    runtimeSetup,
+    providerManager: runtimeSetup.providerManager,
     mockConfig,
     runtimeState,
     providerRuntimeSnapshot,
@@ -208,6 +215,10 @@ function createTestFixture(provider: IProvider): TestFixture {
 
 function buildChatSession(fixture: TestFixture): ChatSession {
   const view = createAgentRuntimeContext({
+    ...createSessionPolicyFixture(
+      fixture.runtimeSetup.settingsService,
+      fixture.providerRuntimeSnapshot.runtimeId,
+    ),
     state: fixture.runtimeState,
     history: fixture.historyService,
     settings: {
@@ -216,15 +227,43 @@ function buildChatSession(fixture: TestFixture): ChatSession {
       preserveThreshold: 0.2,
       telemetry: { enabled: false, target: null },
     },
-    provider: createProviderAdapterFromManager(
-      fixture.mockConfig.getProviderManager(),
+    provider: createProviderAdapterFromManager(fixture.providerManager),
+    telemetry: createTelemetryAdapter(
+      fixture.mockConfig,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'prompt-envelope-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
     ),
-    telemetry: createTelemetryAdapterFromConfig(fixture.mockConfig),
     tools: createToolRegistryViewFromRegistry(),
     providerRuntime: fixture.providerRuntimeSnapshot,
+    promptEstimator: {
+      estimatePrompt: async (request) => ({
+        count: await request.legacyEstimate(),
+        method: 'calibrated',
+        family: 'legacy-unregistered',
+        estimatorVersion: 'core-estimate-tokens-v1',
+        assetRevision: 'none',
+        projectionRevision: request.projectionRevision,
+      }),
+    },
   });
 
-  return new ChatSession(view, fixture.mockContentGenerator, {}, []);
+  return new ChatSession(
+    chatSessionPorts(view),
+    fixture.mockConfig,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fixture.mockContentGenerator,
+    {},
+    [],
+  );
 }
 
 describe('ChatSession prompt-envelope estimation (issue #2817)', () => {
@@ -402,20 +441,16 @@ describe('ChatSession prompt-envelope estimation (issue #2817)', () => {
     await chat.sendMessage({ message: [{ text: 'Hello' }] }, 'prompt-1');
     const withoutToolsEstimate = chat.getPromptEnvelopeEstimate()!;
 
-    const largeToolSet = [
-      {
-        functionDeclarations: Array.from({ length: 8 }, (_, i) => ({
-          name: `tool_${i}`,
-          description: `Tool number ${i} with a lengthy description that adds prompt material so the projected envelope grows. This tool performs an action relevant to the conversation and its schema is non-trivial.`,
-          parametersJsonSchema: {
-            type: 'object',
-            properties: {
-              arg: { type: 'string', description: `argument for tool ${i}` },
-            },
-          },
-        })),
+    const largeToolSet = Array.from({ length: 8 }, (_, i) => ({
+      name: `tool_${i}`,
+      description: `Tool number ${i} with a lengthy description that adds prompt material so the projected envelope grows. This tool performs an action relevant to the conversation and its schema is non-trivial.`,
+      parametersJsonSchema: {
+        type: 'object',
+        properties: {
+          arg: { type: 'string', description: `argument for tool ${i}` },
+        },
       },
-    ];
+    }));
 
     await chat.sendMessage(
       { message: [{ text: 'Hello' }], config: { tools: largeToolSet } },

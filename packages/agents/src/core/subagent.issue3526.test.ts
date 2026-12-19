@@ -1,9 +1,14 @@
+import { createSubagentScope } from './__tests__/helpers/create-subagent-scope.js';
+import { scopeInputs } from './__tests__/subagent-test-helpers.js';
+import type { ToolDeclaration } from '@vybestack/llxprt-code-core/llm-types/toolDeclaration.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
+import { BeforeToolSelectionHookOutput } from '@vybestack/llxprt-code-core/hooks/types.js';
 import { automock } from '@vybestack/llxprt-code-test-utils';
 import { beforeEach, describe, expect, it, vi, type Mock } from 'bun:test';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
@@ -11,10 +16,7 @@ import type {
   ContentBlock,
   IContent,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type {
-  RuntimeProvider as IProvider,
-  RuntimeToolDeclaration,
-} from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
 import type {
   RuntimeGenerateChatOptions as GenerateChatOptions,
   RuntimeProviderToolset,
@@ -32,11 +34,15 @@ import {
 } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
 import { MockTool } from '@vybestack/llxprt-code-test-utils/core/mock-tool.js';
 import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
-import { SubAgentScope } from './subagent.js';
+import type { ChildAgentScope } from './subagentOrchestrator.js';
 import { executeToolCall } from './nonInteractiveToolExecutor.js';
 import {
   createCompletedToolCallResponse,
-  createMockConfig,
+  installSubagentCleanup,
+  seedSubagentSettings,
+  createSubagentConfig,
+  acquireSubagentSettings,
+  acquireSubagentWorkspace,
   createRuntimeOverrides,
   createStatelessRuntimeBundle,
   defaultModelConfig,
@@ -94,7 +100,7 @@ type HookMode =
 
 interface RuntimeHarness {
   readonly requests: GenerateChatOptions[];
-  readonly scope: SubAgentScope;
+  readonly scope: ChildAgentScope;
 }
 
 type CompletedToolCallFixture = Omit<
@@ -219,13 +225,11 @@ function stopped(text = 'Done.'): IContent {
   return { speaker: 'ai', blocks: [{ type: 'text', text }] };
 }
 
-function declarationsFrom(
-  options: GenerateChatOptions,
-): RuntimeToolDeclaration[] {
+function declarationsFrom(options: GenerateChatOptions): ToolDeclaration[] {
   if (options.tools === undefined) {
     throw new Error('Expected provider request tool declarations.');
   }
-  return options.tools.flatMap((group) => group.functionDeclarations);
+  return options.tools;
 }
 
 function requestText(options: GenerateChatOptions): string {
@@ -251,43 +255,46 @@ function findMissingOutputNudge(
   return request;
 }
 
-function createHookConfig(config: Config, mode: HookMode): Config {
-  const hookConfig = Object.create(config) as Config;
-  Object.defineProperties(hookConfig, {
-    getEnableHooks: { value: () => mode.enabled },
-    getHookSystem: {
-      value: () => {
-        if (!mode.enabled) return undefined;
-        return {
-          initialize: async () => undefined,
-          isInitialized: () => true,
-          fireBeforeToolSelectionEvent: async () => ({
-            applyToolChoiceModifications: () =>
-              mode.allowedFunctionNames === undefined
-                ? { toolChoice: { mode: 'auto' } }
-                : {
-                    toolChoice: {
-                      mode: 'auto',
-                      allowedToolNames: [...mode.allowedFunctionNames],
-                    },
-                  },
-          }),
-          fireBeforeModelEvent: async () => undefined,
-          fireAfterModelEvent: async () => undefined,
-        };
-      },
-    },
-  });
-  return hookConfig;
+function createHookExecution(
+  config: Config,
+  mode: HookMode,
+): HookExecutionOwner {
+  return {
+    sessionId: () => config.getSessionId(),
+    transcriptPath: () => undefined,
+    beforeToolSelection: async () =>
+      mode.enabled
+        ? new BeforeToolSelectionHookOutput({
+            hookSpecificOutput: {
+              toolChoice: {
+                mode: 'auto',
+                ...(mode.allowedFunctionNames === undefined
+                  ? {}
+                  : { allowedToolNames: [...mode.allowedFunctionNames] }),
+              },
+            },
+          })
+        : undefined,
+  };
 }
 
-async function createHarness(params: {
-  readonly responses: readonly IContent[];
-  readonly hookMode?: HookMode;
-  readonly toolConfig?: { readonly tools: readonly string[] };
-  readonly outputConfig?: OutputConfig | null;
-}): Promise<RuntimeHarness> {
-  const { config, toolRegistry } = await createMockConfig();
+async function createHarness(
+  retainSubagentCleanup: (close: () => void | Promise<void>) => () => void,
+  params: {
+    readonly responses: readonly IContent[];
+    readonly hookMode?: HookMode;
+    readonly toolConfig?: { readonly tools: readonly string[] };
+    readonly outputConfig?: OutputConfig | null;
+  },
+): Promise<RuntimeHarness> {
+  const configSettings = seedSubagentSettings();
+  const config = createSubagentConfig(configSettings, retainSubagentCleanup);
+  await acquireSubagentSettings(config, configSettings, retainSubagentCleanup);
+  const mcpRuntime = await acquireSubagentWorkspace(
+    config,
+    retainSubagentCleanup,
+  );
+  const toolRegistry = mcpRuntime.toolSelection;
   const requests: GenerateChatOptions[] = [];
   let responseIndex = 0;
   function generateChatCompletion(
@@ -321,6 +328,9 @@ async function createHarness(params: {
     getActiveProvider: () => provider,
     getProviderByName: () => provider,
     setActiveProvider: vi.fn(),
+    getProviderKeys: () => {
+      throw new Error('Test provider adapter has no key storage');
+    },
   };
   const toolsView: ToolRegistryView = {
     listToolNames: () => ['read_file', 'run_shell_command', 'todo_pause'],
@@ -336,7 +346,7 @@ async function createHarness(params: {
     toolsView,
     history: new HistoryService(),
   });
-  const hookConfig = createHookConfig(
+  const hookOwner = createHookExecution(
     config,
     params.hookMode ?? { enabled: false },
   );
@@ -344,25 +354,31 @@ async function createHarness(params: {
     ...baseBundle.runtimeContext,
     providerRuntime: {
       ...baseBundle.runtimeContext.providerRuntime,
-      config: hookConfig,
     },
   };
   const runtimeBundle = { ...baseBundle, runtimeContext };
-  const { overrides } = createRuntimeOverrides({ runtimeBundle, toolRegistry });
+  const { overrides } = createRuntimeOverrides(
+    mcpRuntime.workspaceFilesystem.paths,
+    { runtimeBundle, toolRegistry },
+  );
   const toolConfig = params.toolConfig
     ? { tools: [...params.toolConfig.tools] }
     : undefined;
-  const scope = await SubAgentScope.create(
-    'issue3526-agent',
-    config,
-    { systemPrompt: 'Complete the task and emit each required output.' },
-    defaultModelConfig,
-    defaultRunConfig,
-    toolConfig,
-    params.outputConfig === null
-      ? undefined
-      : (params.outputConfig ?? OUTPUT_CONFIG),
-    overrides,
+  const scope = await createSubagentScope(
+    {
+      name: 'issue3526-agent',
+      prompt: {
+        systemPrompt: 'Complete the task and emit each required output.',
+      },
+      model: defaultModelConfig,
+      run: defaultRunConfig,
+      toolConfig,
+      outputConfig:
+        params.outputConfig === null
+          ? undefined
+          : (params.outputConfig ?? OUTPUT_CONFIG),
+    },
+    ...scopeInputs(config, { ...overrides, hookOwner }),
   );
   return { requests, scope };
 }
@@ -375,6 +391,8 @@ const FOUR_VALUES = [
 ] as const;
 
 describe('non-interactive scope-local output emitter', () => {
+  const retainSubagentCleanup = installSubagentCleanup();
+
   beforeEach(() => {
     vi.clearAllMocks();
     readTodos.mockResolvedValue([]);
@@ -399,7 +417,7 @@ describe('non-interactive scope-local output emitter', () => {
   ])(
     'provides one correctly shaped emitter for %s',
     async (_name, toolConfig, hookMode) => {
-      const harness = await createHarness({
+      const harness = await createHarness(retainSubagentCleanup, {
         responses: [nativeEmissions(FOUR_VALUES), stopped()],
         toolConfig,
         hookMode,
@@ -430,7 +448,7 @@ describe('non-interactive scope-local output emitter', () => {
   ])(
     'retains the emitter while filtering ordinary tools for %s',
     async (_name, allowedFunctionNames, expectedOrdinaryNames) => {
-      const harness = await createHarness({
+      const harness = await createHarness(retainSubagentCleanup, {
         responses: [nativeEmissions(FOUR_VALUES), stopped()],
         hookMode: { enabled: true, allowedFunctionNames },
       });
@@ -448,7 +466,7 @@ describe('non-interactive scope-local output emitter', () => {
   );
 
   it('completes four native emissions with GOAL after one provider request', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [nativeEmissions(FOUR_VALUES)],
     });
 
@@ -470,7 +488,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('completes four Hermes emissions with GOAL after one provider request', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [hermesEmissions(FOUR_VALUES)],
     });
 
@@ -492,7 +510,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('terminates on the provider request containing the final partial emissions', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         nativeEmissions(FOUR_VALUES.slice(0, 2)),
         stopped('Waiting.'),
@@ -531,7 +549,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('stops immediately with ERROR after a successful case-insensitive todo_pause', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         {
           speaker: 'ai',
@@ -564,7 +582,7 @@ describe('non-interactive scope-local output emitter', () => {
   ])(
     'reports GOAL when successful todo_pause has %s',
     async (_name, outputConfig) => {
-      const harness = await createHarness({
+      const harness = await createHarness(retainSubagentCleanup, {
         responses: [
           {
             speaker: 'ai',
@@ -591,7 +609,7 @@ describe('non-interactive scope-local output emitter', () => {
   );
 
   it('does not treat an inherited emitted_vars property as a completed output before todo_pause', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         {
           speaker: 'ai',
@@ -617,7 +635,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('reports GOAL when successful todo_pause follows the final required emissions', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         {
           speaker: 'ai',
@@ -646,7 +664,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('does not count shell output as declared output emission', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         {
           speaker: 'ai',
@@ -689,7 +707,7 @@ describe('non-interactive scope-local output emitter', () => {
   });
 
   it('returns a cancelled todo_pause result to the model and continues', async () => {
-    const harness = await createHarness({
+    const harness = await createHarness(retainSubagentCleanup, {
       responses: [
         {
           speaker: 'ai',
@@ -726,7 +744,7 @@ describe('non-interactive scope-local output emitter', () => {
   ])(
     'returns a %s todo_pause failure to the model and continues',
     async (_name, errorMessage, error, errorType) => {
-      const harness = await createHarness({
+      const harness = await createHarness(retainSubagentCleanup, {
         responses: [
           {
             speaker: 'ai',

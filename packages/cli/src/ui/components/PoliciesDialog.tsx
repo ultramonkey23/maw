@@ -3,21 +3,18 @@
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { PolicyRulesReader } from '../hooks/policyRulesReaderHost.js';
 
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
   PolicyDecision,
-  type ApprovalMode,
-  type PolicyEngine,
   type PolicyRule,
-  listEditableRules,
   addEditableRule,
   updateEditableRule,
   deleteEditableRule,
   duplicateEditableRule,
-  reloadUserPolicyRules,
   type EditablePolicyRule,
 } from '@vybestack/llxprt-code-core';
 import { Colors } from '../colors.js';
@@ -37,14 +34,8 @@ import {
   type MenuItem,
 } from './policiesDialogViews.js';
 
-/** Narrow runtime surface the dialog depends on. */
-export interface PoliciesDialogRuntime {
-  getPolicyEngine(): PolicyEngine;
-  getApprovalMode(): ApprovalMode;
-}
-
 interface PoliciesDialogProps {
-  config?: PoliciesDialogRuntime;
+  readPolicyRules: PolicyRulesReader | null;
   addItem: UseHistoryManagerReturn['addItem'];
   onExit: () => void;
 }
@@ -127,14 +118,12 @@ function makeRunMutation(deps: RunMutationDeps) {
 }
 
 interface PoliciesDialogStateProps {
-  engine: PolicyEngine | undefined;
-  approvalMode: ApprovalMode;
+  readPolicyRules: PolicyRulesReader | null;
   addItem: UseHistoryManagerReturn['addItem'];
 }
 
 function usePoliciesDialogState({
-  engine,
-  approvalMode,
+  readPolicyRules,
   addItem,
 }: PoliciesDialogStateProps) {
   const [state, setState] = useState<DialogState>(initialDialogState);
@@ -153,12 +142,20 @@ function usePoliciesDialogState({
   }, []);
 
   const refreshRules = useCallback(async () => {
-    if (engine === undefined) return;
-    const editable = await listEditableRules();
-    await reloadUserPolicyRules(engine, approvalMode);
+    if (readPolicyRules === null) return;
+    const { rules, engineRules } = await readPolicyRules();
     if (!mountedRef.current) return;
-    patch({ rules: editable, engineRules: engine.getRules() });
-  }, [engine, approvalMode, patch]);
+    patch({
+      rules,
+      engineRules: engineRules.map((rule) => ({
+        ...rule,
+        argsPattern:
+          rule.argsPattern === undefined
+            ? undefined
+            : new RegExp(rule.argsPattern),
+      })),
+    });
+  }, [readPolicyRules, patch]);
 
   useEffect(() => {
     void refreshRules().catch((error) => {
@@ -278,15 +275,12 @@ function useMutationHandlers(
 }
 
 export const PoliciesDialog: React.FC<PoliciesDialogProps> = ({
-  config,
+  readPolicyRules,
   addItem,
   onExit,
 }) => {
-  const engine = config?.getPolicyEngine();
-  const approvalMode = config?.getApprovalMode() ?? ('default' as ApprovalMode);
   const { state, patch, runMutation, handleAdd } = usePoliciesDialogState({
-    engine,
-    approvalMode,
+    readPolicyRules,
     addItem,
   });
   const { handleEdit, handleMenuSelect, handleActionSelect } =
@@ -306,7 +300,7 @@ export const PoliciesDialog: React.FC<PoliciesDialogProps> = ({
     { isActive: state.view !== 'form' },
   );
 
-  if (engine === undefined) {
+  if (readPolicyRules === null) {
     return (
       <Box marginLeft={1}>
         <Text color={theme.status.error}>

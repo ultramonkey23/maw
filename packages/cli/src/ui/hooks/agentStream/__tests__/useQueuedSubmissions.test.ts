@@ -29,6 +29,46 @@ function hasText(part: unknown): part is { text: string } {
 }
 
 describe('useQueuedSubmissions', () => {
+  it('keeps a background notice pending across dequeue and retry until explicitly discarded', () => {
+    const { result } = renderHook(() => useQueuedSubmissions());
+    const outcomes: unknown[] = [];
+    act(() =>
+      result.current.enqueueSubmission({
+        query: 'completion',
+        onSettled: (outcome) => {
+          outcomes.push(outcome);
+        },
+      }),
+    );
+    let notice: QueuedSubmission | undefined;
+    act(() => {
+      notice = result.current.dequeueSubmission();
+    });
+    expect(outcomes).toHaveLength(0);
+    if (notice === undefined) throw new Error('Expected queued notice');
+    const retry = notice;
+    act(() => result.current.requeueSubmission(retry));
+    expect(outcomes).toHaveLength(0);
+    act(() => result.current.clearSubmissions());
+    expect(outcomes).toStrictEqual([{ status: 'discarded' }]);
+    expect(result.current.queuedSubmissions).toStrictEqual([]);
+  });
+
+  it('releases queued notification deliveries when the UI unmounts', () => {
+    const { result, unmount } = renderHook(() => useQueuedSubmissions());
+    const outcomes: unknown[] = [];
+    act(() =>
+      result.current.enqueueSubmission({
+        query: 'completion',
+        onSettled: (outcome) => {
+          outcomes.push(outcome);
+        },
+      }),
+    );
+    unmount();
+    expect(outcomes).toStrictEqual([{ status: 'discarded' }]);
+  });
+
   describe('initial state', () => {
     it('starts with an empty queue', () => {
       const { result } = renderHook(() => useQueuedSubmissions());

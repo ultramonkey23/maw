@@ -3,9 +3,9 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../__tests__/mockCommandContext.js';
 
 import * as glob from 'glob';
-import type { Config } from '@vybestack/llxprt-code-core';
 import { FileCommandLoader } from './FileCommandLoader.js';
 import {
   afterAll,
@@ -36,7 +36,6 @@ import {
   ShellProcessor,
 } from './prompt-processors/shellProcessor.js';
 import { DefaultArgumentProcessor } from './prompt-processors/argumentProcessor.js';
-import type { CommandContext } from '../ui/commands/types.js';
 
 type PromptPipelineContent = Array<{ text: string }>;
 
@@ -54,15 +53,7 @@ const settingsMockHoisted: {
   >;
 } = {};
 
-void vi.mock('@vybestack/llxprt-code-settings', () => {
-  // Resolved with vi.importActual inside the factory: it returns the genuine
-  // module on both runners, and the factory is the earliest point at which the
-  // helper can be loaded on Vitest (which hoists this call above the imports).
-  const { FsMockContext } = realMockFsModule;
-  const ctx = new FsMockContext();
-  settingsMockHoisted.ctx = ctx;
-  return ctx.settingsMock();
-});
+settingsMockHoisted.ctx = new realMockFsModule.FsMockContext();
 
 void vi.mock('./prompt-processors/shellProcessor.js', () => ({
   ShellProcessor: vi.fn().mockImplementation(() => ({
@@ -122,7 +113,7 @@ describe('FileCommandLoader (processors)', () => {
       actualGlob,
     );
     mockShellProcess.mockImplementation(
-      (prompt: string, context: CommandContext) => {
+      (prompt: string, context: CommandOwnerFixture) => {
         const userArgsRaw = context.invocation?.args ?? '';
         const processedPrompt = prompt.replaceAll(
           SHORTHAND_ARGS_PLACEHOLDER,
@@ -148,7 +139,17 @@ describe('FileCommandLoader (processors)', () => {
           'prompt = "This is the instruction."\ndescription = "Default processor test"',
       });
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       const command = commands.find((c) => c.name === 'model_led');
       expect(command).toBeDefined();
@@ -177,20 +178,40 @@ describe('FileCommandLoader (processors)', () => {
         'args_only.toml': `prompt = "Hello {{args}}"`,
       });
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       await loader.loadCommands(signal);
 
-      expect(ShellProcessor).toHaveBeenCalledWith('args_only');
+      expect(ShellProcessor).toHaveBeenCalledWith('args_only', null);
     });
     it('instantiates ShellProcessor if the trigger is present', async () => {
       getFsMock().mock({
         'shell.toml': `prompt = "Run this: ${SHELL_INJECTION_TRIGGER}echo hello}"`,
       });
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       await loader.loadCommands(signal);
 
-      expect(ShellProcessor).toHaveBeenCalledWith('shell');
+      expect(ShellProcessor).toHaveBeenCalledWith('shell', null);
     });
 
     it('does not instantiate ShellProcessor if no triggers ({{args}} or !{}) are present', async () => {
@@ -198,7 +219,17 @@ describe('FileCommandLoader (processors)', () => {
         'regular.toml': `prompt = "Just a regular prompt"`,
       });
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       await loader.loadCommands(signal);
 
       expect(ShellProcessor).not.toHaveBeenCalled();
@@ -210,7 +241,17 @@ describe('FileCommandLoader (processors)', () => {
       });
       mockShellProcess.mockResolvedValue('Run hello');
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       const command = commands.find((c) => c.name === 'shell');
       expect(command).toBeDefined();
@@ -239,7 +280,17 @@ describe('FileCommandLoader (processors)', () => {
       ]);
       mockShellProcess.mockRejectedValue(error);
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       const command = commands.find((c) => c.name === 'shell');
       expect(command).toBeDefined();
@@ -268,7 +319,17 @@ describe('FileCommandLoader (processors)', () => {
       const genericError = new Error('Something else went wrong');
       mockShellProcess.mockRejectedValue(genericError);
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       const command = commands.find((c) => c.name === 'shell');
       expect(command).toBeDefined();
@@ -309,7 +370,17 @@ describe('FileCommandLoader (processors)', () => {
           }) as unknown as DefaultArgumentProcessor,
       );
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       const command = commands.find((c) => c.name === 'pipeline');
       expect(command).toBeDefined();
@@ -379,7 +450,17 @@ describe('FileCommandLoader (processors)', () => {
           }) as unknown as DefaultArgumentProcessor,
       );
 
-      const loader = new FileCommandLoader(null as unknown as Config);
+      const loader = new FileCommandLoader(
+        {
+          userCommandsDir: getFsMock().userCommandsDir,
+          projectCommandsDir: getFsMock().projectCommandsDir,
+          getProjectRoot: () => getFsMock().root,
+          getExtensions: () => [],
+          getFolderTrust: () => false,
+          isTrustedFolder: () => true,
+        },
+        null,
+      );
       const commands = await loader.loadCommands(signal);
       return commands.find((c) => c.name === 'at-file');
     }
@@ -409,17 +490,19 @@ describe('FileCommandLoader (processors)', () => {
   describe('with folder trust enabled', () => {
     it('loads multiple commands', async () => {
       const mockConfig = {
+        userCommandsDir: getFsMock().userCommandsDir,
+        projectCommandsDir: getFsMock().projectCommandsDir,
         getProjectRoot: vi.fn(() => '/path/to/project'),
         getExtensions: vi.fn(() => []),
         getFolderTrust: vi.fn(() => true),
         isTrustedFolder: vi.fn(() => true),
-      } as unknown as Config;
+      };
       getFsMock().mock({
         'test1.toml': 'prompt = "Prompt 1"',
         'test2.toml': 'prompt = "Prompt 2"',
       });
 
-      const loader = new FileCommandLoader(mockConfig);
+      const loader = new FileCommandLoader(mockConfig, null);
       const commands = await loader.loadCommands(signal);
 
       expect(commands).toHaveLength(2);
@@ -427,17 +510,19 @@ describe('FileCommandLoader (processors)', () => {
 
     it('does not load when folder is not trusted', async () => {
       const mockConfig = {
+        userCommandsDir: getFsMock().userCommandsDir,
+        projectCommandsDir: getFsMock().projectCommandsDir,
         getProjectRoot: vi.fn(() => '/path/to/project'),
         getExtensions: vi.fn(() => []),
         getFolderTrust: vi.fn(() => true),
         isTrustedFolder: vi.fn(() => false),
-      } as unknown as Config;
+      };
       getFsMock().mock({
         'test1.toml': 'prompt = "Prompt 1"',
         'test2.toml': 'prompt = "Prompt 2"',
       });
 
-      const loader = new FileCommandLoader(mockConfig);
+      const loader = new FileCommandLoader(mockConfig, null);
       const commands = await loader.loadCommands(signal);
 
       expect(commands).toHaveLength(0);
@@ -454,18 +539,20 @@ describe('FileCommandLoader (processors)', () => {
         .mockImplementation(() => {});
 
       const mockConfig = {
+        userCommandsDir: getFsMock().userCommandsDir,
+        projectCommandsDir: getFsMock().projectCommandsDir,
         getProjectRoot: vi.fn(() => '/path/to/project'),
         getExtensions: vi.fn(() => []),
         getFolderTrust: vi.fn(() => false),
         isTrustedFolder: vi.fn(() => false),
-      } as unknown as Config;
+      };
 
       // Set up mock-fs so that the loader attempts to read a directory.
       getFsMock().mock({
         'test1.toml': 'prompt = "Prompt 1"',
       });
 
-      const loader = new FileCommandLoader(mockConfig);
+      const loader = new FileCommandLoader(mockConfig, null);
 
       // Mock glob to throw an AbortError
       const abortError = new DOMException('Aborted', 'AbortError');

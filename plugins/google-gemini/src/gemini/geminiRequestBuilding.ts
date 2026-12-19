@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { OutputLimitConfig } from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
 import type { Part, Schema } from './geminiWireTypes.js';
 import { SchemaType } from './geminiWireTypes.js';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
@@ -47,34 +48,40 @@ export function buildGeminiTools(
   if (tools === undefined) {
     return { geminiTools: undefined, toolNamesForPrompt: undefined };
   }
-  const geminiTools = tools.map((toolGroup) => ({
-    functionDeclarations: toolGroup.functionDeclarations.map((decl) => {
-      const schema: unknown = decl.parametersJsonSchema;
-      if (isMissingGeminiSchema(schema)) {
-        throw new Error(
-          `Tool "${decl.name}" is missing parametersJsonSchema — legacy schema fallback has been removed. ` +
-            `Ensure all tool declarations provide parametersJsonSchema at construction time.`,
-        );
-      }
-      let parameters = cleanGeminiSchema(schema);
-      const parametersRecord = parameters as Record<string, unknown>;
-      if (!('type' in parametersRecord) && !('anyOf' in parametersRecord)) {
-        parameters = { type: SchemaType.OBJECT, ...parameters };
-      }
-      return {
-        name: decl.name,
-        description: decl.description,
-        parameters,
-      };
-    }),
-  }));
+  const geminiTools =
+    tools.length === 0
+      ? []
+      : [
+          {
+            functionDeclarations: tools.map((decl) => {
+              const schema: unknown = decl.parametersJsonSchema;
+              if (isMissingGeminiSchema(schema)) {
+                throw new Error(
+                  `Tool "${decl.name}" is missing parametersJsonSchema — legacy schema fallback has been removed. ` +
+                    `Ensure all tool declarations provide parametersJsonSchema at construction time.`,
+                );
+              }
+              let parameters = cleanGeminiSchema(schema);
+              const parametersRecord = parameters as Record<string, unknown>;
+              if (
+                !('type' in parametersRecord) &&
+                !('anyOf' in parametersRecord)
+              ) {
+                parameters = { type: SchemaType.OBJECT, ...parameters };
+              }
+              return {
+                name: decl.name,
+                description: decl.description,
+                parameters,
+              };
+            }),
+          },
+        ];
   const toolNamesForPrompt = Array.from(
     new Set(
-      tools.flatMap((group) =>
-        group.functionDeclarations
-          .map((decl) => decl.name)
-          .filter((name): name is string => Boolean(name)),
-      ),
+      tools
+        .map((decl) => decl.name)
+        .filter((name): name is string => Boolean(name)),
     ),
   );
   return { geminiTools, toolNamesForPrompt };
@@ -102,7 +109,7 @@ export function buildRequestConfig(
   const modelParams = options.invocation.modelParams;
   const requestConfig: Record<string, unknown> = { ...modelParams };
 
-  const rawMaxOutput = options.settings.get('maxOutputTokens');
+  const rawMaxOutput = options.invocation.getEphemeral('maxOutputTokens');
   const genericMaxOutput =
     typeof rawMaxOutput === 'number' &&
     Number.isFinite(rawMaxOutput) &&
@@ -151,7 +158,7 @@ export function prepareContentsWithSignatures(
 export function convertToGeminiContents(
   content: NormalizedGenerateChatOptions['contents'],
   currentModel: string,
-  configForMessages: unknown,
+  configForMessages: OutputLimitConfig | undefined,
 ): Array<{ role: string; parts: Part[] }> {
   return convertHistoryToGeminiFormat(
     content,

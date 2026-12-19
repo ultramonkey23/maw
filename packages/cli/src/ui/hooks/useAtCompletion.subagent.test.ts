@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { installWorkspaceRuntimeHook } from '../../__tests__/workspace-runtime-fixture.js';
+import { installDefinitionRuntimeFixture } from '../../__tests__/definition-runtime-fixture.js';
+
 import {
   advanceTimersByTimeAsync,
-  runOnlyPendingTimersAsync,
   createTmpDir,
   cleanupTmpDir,
 } from '@vybestack/llxprt-code-test-utils';
@@ -26,18 +28,27 @@ import { CommandKind } from '../commands/types.js';
 
 describe('useAtCompletion (subagent/filtering/debounce)', () => {
   let testRootDir: string;
+  const createDefinitions = installDefinitionRuntimeFixture();
+  let definitions: ReturnType<typeof createDefinitions>;
+  const useFixtureRuntime = installWorkspaceRuntimeHook(
+    () => testRootDir || process.cwd(),
+    undefined,
+    undefined,
+    () => definitions,
+  );
   let mockConfig: Config;
 
   beforeEach(() => {
+    definitions = createDefinitions();
     mockConfig = {
+      getMcpServers: () => undefined,
       getFileFilteringOptions: vi.fn(() => ({
         respectGitIgnore: true,
         respectLlxprtIgnore: true,
       })),
       getEnableRecursiveFileSearch: () => true,
       getFileFilteringDisableFuzzySearch: () => false,
-      getResourceRegistry: () => ({ getAllResources: () => [] }),
-      getSubagentManager: () => undefined,
+      listResources: () => [],
     } as unknown as Config;
     vi.clearAllMocks();
   });
@@ -51,24 +62,35 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
     vi.restoreAllMocks();
   });
 
+  async function addSubagents(names: readonly string[]): Promise<void> {
+    await definitions.profileWrites.saveProfile('worker', {
+      version: 1,
+      provider: 'fake',
+      model: 'fixture',
+      modelParams: {},
+      ephemeralSettings: {},
+    });
+    for (const name of names)
+      await definitions.subagentWrites.saveSubagent(
+        name,
+        'worker',
+        'Follow the request.',
+      );
+  }
+
   describe('Subagent Suggestions', () => {
     it('should include subagent names in suggestions when SubagentManager is available', async () => {
       testRootDir = await createTmpDir({});
 
-      const subagentConfig = {
-        ...mockConfig,
-        getSubagentManager: () => ({
-          listSubagents: () =>
-            Promise.resolve([
-              'codeanalyzer',
-              'deepthinker',
-              'typescriptexpert',
-            ]),
-        }),
-      } as unknown as Config;
+      await addSubagents(['codeanalyzer', 'deepthinker', 'typescriptexpert']);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', subagentConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {
@@ -91,15 +113,15 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
     it('tags subagent suggestions with kind: CommandKind.SUBAGENT', async () => {
       testRootDir = await createTmpDir({});
 
-      const subagentConfig = {
-        ...mockConfig,
-        getSubagentManager: () => ({
-          listSubagents: () => Promise.resolve(['typescriptexpert']),
-        }),
-      } as unknown as Config;
+      await addSubagents(['typescriptexpert']);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', subagentConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {
@@ -116,23 +138,13 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
     it('should filter subagent suggestions by pattern', async () => {
       testRootDir = await createTmpDir({});
 
-      const subagentConfig = {
-        ...mockConfig,
-        getSubagentManager: () => ({
-          listSubagents: () =>
-            Promise.resolve([
-              'codeanalyzer',
-              'deepthinker',
-              'typescriptexpert',
-            ]),
-        }),
-      } as unknown as Config;
+      await addSubagents(['codeanalyzer', 'deepthinker', 'typescriptexpert']);
 
       const { result } = renderHook(() =>
         useTestHarnessForAtCompletion(
           true,
           'deep',
-          subagentConfig,
+          useFixtureRuntime(mockConfig),
           testRootDir,
         ),
       );
@@ -154,24 +166,23 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       };
       testRootDir = await createTmpDir(structure);
 
-      const subagentConfig = {
-        ...mockConfig,
-        getSubagentManager: () => ({
-          listSubagents: () => Promise.resolve(['deepthinker']),
-        }),
-      } as unknown as Config;
+      await addSubagents(['deepthinker']);
 
       const { result } = renderHook(() =>
         useTestHarnessForAtCompletion(
           true,
           'deep',
-          subagentConfig,
+          useFixtureRuntime(mockConfig),
           testRootDir,
         ),
       );
 
+      // Subagents are shown as soon as they are known, so wait for the file
+      // results before checking how the two groups are ordered.
       await waitFor(() => {
-        expect(result.current.suggestions.length).toBeGreaterThan(0);
+        expect(result.current.suggestions.map((s) => s.value)).toContain(
+          'deep-file.txt',
+        );
       });
 
       // File suggestions should appear before subagent suggestions
@@ -190,7 +201,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       testRootDir = await createTmpDir({});
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {
@@ -206,18 +222,13 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
     it('should handle gracefully when listSubagents() rejects', async () => {
       testRootDir = await createTmpDir({ 'file.txt': '' });
 
-      const failingSubagentConfig = {
-        ...mockConfig,
-        getSubagentManager: () => ({
-          listSubagents: () => Promise.reject(new Error('Failed to list')),
-        }),
-      } as unknown as Config;
+      await definitions.definitionOwner.dispose();
 
       const { result } = renderHook(() =>
         useTestHarnessForAtCompletion(
           true,
           '',
-          failingSubagentConfig,
+          useFixtureRuntime(mockConfig),
           testRootDir,
         ),
       );
@@ -246,7 +257,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       const createSpy = vi.spyOn(FileSearchFactory, 'create');
 
       renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       expect(createSpy).toHaveBeenCalledWith(
@@ -262,7 +278,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       const createSpy = vi.spyOn(FileSearchFactory, 'create');
 
       renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       expect(createSpy).toHaveBeenCalledWith(
@@ -278,7 +299,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       const createSpy = vi.spyOn(FileSearchFactory, 'create');
 
       renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       expect(createSpy).toHaveBeenCalledWith(
@@ -298,7 +324,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       testRootDir = await createTmpDir(structure);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {
@@ -324,7 +355,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       testRootDir = await createTmpDir(structure);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {
@@ -341,39 +377,67 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
 
   describe('Debounce Behavior', () => {
     it('should not search for rapid pattern changes within the debounce window', async () => {
+      vi.useFakeTimers();
       testRootDir = await createTmpDir({});
+      let resolveInitialization = (): void => {
+        throw new Error('Expected file search initialization to be pending');
+      };
+      const initialization = new Promise<void>((resolve) => {
+        resolveInitialization = resolve;
+      });
+      let resolveSubagents = (_names: string[]): void => {
+        throw new Error('Expected subagent enrichment to be pending');
+      };
+      const subagents = new Promise<string[]>((resolve) => {
+        resolveSubagents = resolve;
+      });
+      vi.spyOn(
+        definitions.subagentDefinitions,
+        'listSubagents',
+      ).mockReturnValue(subagents);
       const searchSpy = vi.fn().mockResolvedValue(['abc.txt']);
       const mockFileSearch: FileSearch = {
-        initialize: vi.fn().mockResolvedValue(undefined),
+        initialize: vi.fn(() => initialization),
         search: searchSpy,
       };
       vi.spyOn(FileSearchFactory, 'create').mockReturnValue(mockFileSearch);
 
       const { rerender } = renderHook(
         ({ pattern }: { pattern: string }) =>
-          useTestHarnessForAtCompletion(true, pattern, mockConfig, testRootDir),
+          useTestHarnessForAtCompletion(
+            true,
+            pattern,
+            useFixtureRuntime(mockConfig),
+            testRootDir,
+          ),
         { initialProps: { pattern: '' } },
       );
 
-      await waitFor(() => {
-        expect(searchSpy).toHaveBeenCalledWith('', expect.any(Object));
+      await act(async () => {
+        resolveSubagents(['deepthinker']);
+        for (let turn = 0; turn < 20; turn++) await Promise.resolve();
       });
+      expect(searchSpy).not.toHaveBeenCalled();
+      await act(async () => {
+        resolveInitialization();
+        for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+      });
+      expect(searchSpy).toHaveBeenCalledWith('', expect.any(Object));
       searchSpy.mockClear();
-
-      vi.useFakeTimers();
 
       act(() => {
         rerender({ pattern: 'a' });
         rerender({ pattern: 'ab' });
         vi.advanceTimersByTime(40);
         rerender({ pattern: 'abc' });
-        vi.advanceTimersByTime(150);
+        vi.advanceTimersByTime(149);
       });
+      expect(searchSpy).not.toHaveBeenCalled();
 
       await act(async () => {
-        await runOnlyPendingTimersAsync();
+        await advanceTimersByTimeAsync(1);
+        for (let turn = 0; turn < 20; turn++) await Promise.resolve();
       });
-      vi.useRealTimers();
 
       // Only the final pattern survives the debounce window.
       expect(searchSpy).toHaveBeenCalledTimes(1);
@@ -424,7 +488,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
 
       const { result, rerender } = renderHook(
         ({ pattern }: { pattern: string }) =>
-          useTestHarnessForAtCompletion(true, pattern, mockConfig, testRootDir),
+          useTestHarnessForAtCompletion(
+            true,
+            pattern,
+            useFixtureRuntime(mockConfig),
+            testRootDir,
+          ),
         { initialProps: { pattern: 'a' } },
       );
 
@@ -490,15 +559,22 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
     it('should not publish results after search timeout aborts during enrichment', async () => {
       vi.useFakeTimers();
       testRootDir = await createTmpDir({});
+      let resolveInitialization = (): void => {
+        throw new Error('Expected file search initialization to be pending');
+      };
+      const initialization = new Promise<void>((resolve) => {
+        resolveInitialization = resolve;
+      });
       let resolveSubagents = (_names: string[]): void => {
         throw new Error('Expected the subagent promise to be initialized');
       };
       const subagentPromise = new Promise<string[]>((resolve) => {
         resolveSubagents = resolve;
       });
+      const search = vi.fn().mockResolvedValue(['file.txt']);
       const mockFileSearch: FileSearch = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        search: vi.fn().mockResolvedValue(['file.txt']),
+        initialize: vi.fn(() => initialization),
+        search,
       };
       vi.spyOn(FileSearchFactory, 'create').mockReturnValue(mockFileSearch);
 
@@ -509,23 +585,34 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
           respectLlxprtIgnore: true,
           searchTimeout: 1,
         })),
-        getSubagentManager: () => ({
-          listSubagents: () => subagentPromise,
-        }),
       } as unknown as Config;
+      // The completion runtime reads subagents from the workspace definition
+      // reads, not from the supplied Config, so the controlled enrichment
+      // promise must be installed at that boundary. Otherwise enrichment
+      // settles on its own and can finish before the search timeout elapses.
+      vi.spyOn(
+        definitions.subagentDefinitions,
+        'listSubagents',
+      ).mockReturnValue(subagentPromise);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', timeoutConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(timeoutConfig),
+          testRootDir,
+        ),
       );
 
       await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
+        resolveInitialization();
+        for (let turn = 0; turn < 20; turn++) await Promise.resolve();
       });
       expect(mockFileSearch.search).toHaveBeenCalledWith(
         '',
         expect.any(Object),
       );
+      expect(definitions.subagentDefinitions.listSubagents).toHaveBeenCalled();
 
       await act(async () => {
         await advanceTimersByTimeAsync(2);
@@ -547,7 +634,12 @@ describe('useAtCompletion (subagent/filtering/debounce)', () => {
       testRootDir = await createTmpDir(structure);
 
       const { result } = renderHook(() =>
-        useTestHarnessForAtCompletion(true, '', mockConfig, testRootDir),
+        useTestHarnessForAtCompletion(
+          true,
+          '',
+          useFixtureRuntime(mockConfig),
+          testRootDir,
+        ),
       );
 
       await waitFor(() => {

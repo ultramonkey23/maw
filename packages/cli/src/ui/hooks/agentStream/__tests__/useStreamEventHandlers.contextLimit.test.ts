@@ -25,7 +25,12 @@ describe('contextLimit helper (cli wrapper)', () => {
     };
 
     return getTokenLimitForConfiguredContext(
-      createStreamRuntimeForTest(configWithContextLimit),
+      () => createStreamRuntimeForTest(configWithContextLimit).model.getModel(),
+      () =>
+        createStreamRuntimeForTest(
+          configWithContextLimit,
+        ).ephemeral.getEphemeralSetting('context-limit'),
+      undefined,
     );
   };
 
@@ -45,9 +50,27 @@ describe('contextLimit helper (cli wrapper)', () => {
     };
 
     const limit = getTokenLimitForConfiguredContext(
-      createStreamRuntimeForTest(configWithoutLimit),
+      () => createStreamRuntimeForTest(configWithoutLimit).model.getModel(),
+      () =>
+        createStreamRuntimeForTest(
+          configWithoutLimit,
+        ).ephemeral.getEphemeralSetting('context-limit'),
+      undefined,
     );
 
     expect(limit).toBe(128_000);
+  });
+  it('uses the explicit active provider limit rather than a generator-config manager alias', () => {
+    const runtime = createStreamRuntimeForTest({
+      getModel: () => 'gpt-4o',
+      getEphemeralSetting: () => undefined,
+    });
+    expect(
+      getTokenLimitForConfiguredContext(
+        () => runtime.model.getModel(),
+        () => runtime.ephemeral.getEphemeralSetting('context-limit'),
+        350_000,
+      ),
+    ).toBe(350_000);
   });
 });

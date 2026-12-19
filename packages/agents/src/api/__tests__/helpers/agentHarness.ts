@@ -3,7 +3,6 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-
 /**
  * @plan:PLAN-20260617-COREAPI.P11
  * @requirement:REQ-001
@@ -29,11 +28,9 @@
 
 import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { ToolConfirmationOutcome } from '@vybestack/llxprt-code-tools/types/tool-confirmation-types.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import { getInternalConfig } from '../../internalConfigAccess.js';
 import {
   createAgent,
   type Agent,
@@ -44,6 +41,7 @@ import {
   type DoneReason,
 } from '@vybestack/llxprt-code-agents';
 import { stripSandboxSegment } from './fixtureRoot.js';
+import { createTerminalOnlyIdePort } from './terminal-only-ide.js';
 
 const HARNESS_DIR = stripSandboxSegment(
   fileURLToPath(new URL('.', import.meta.url)),
@@ -56,8 +54,10 @@ const TEMP_ROOT = mkdtempSync(join(tmpdir(), 'llxprt-agent-tests-'));
 // Full-workspace coverage runs can push real-agent properties over 30s.
 export const ASYNC_PROPERTY_TIMEOUT_MS = 60000;
 
-// Identity probes (config/runtime-id invariants) are fast and don't stream.
-export const IDENTITY_PROPERTY_TIMEOUT_MS = 15000;
+// Identity probes (config/runtime-id invariants) don't stream, but each of the
+// 100 fast-check iterations builds and closes a real agent, which approaches
+// 15s on a loaded machine.
+export const IDENTITY_PROPERTY_TIMEOUT_MS = 60000;
 
 export { ToolConfirmationOutcome };
 export type {
@@ -71,9 +71,6 @@ export type {
   DoneReason,
 } from '@vybestack/llxprt-code-agents';
 export { createAgent } from '@vybestack/llxprt-code-agents';
-export function internalConfig(agent: Agent): Config {
-  return getInternalConfig(agent);
-}
 
 // ─── Agent construction via the production env seam ─────────────────────────
 
@@ -130,6 +127,7 @@ export {
   /** Absolute path to the fixtures directory (exposed for assertions). */
   FIXTURES_DIR as fixturesDir,
 };
+
 export { TEMP_ROOT as tempRoot };
 
 /**
@@ -184,6 +182,45 @@ export async function buildAgentFromContent(
     rmSync(dir, { recursive: true, force: true });
   };
   return { agent, cleanup };
+}
+
+let scratchWorkspaceDir: string | undefined;
+
+/**
+ * One small empty workspace per test process for generated cases. They never
+ * read workspace content, and building a real agent over the default workspace
+ * (the test tree inside the repository) makes every generated case admit and
+ * scan that tree, which dominates a property's time on slow filesystems.
+ */
+export function scratchWorkspace(): string {
+  scratchWorkspaceDir ??= realpathSync(
+    mkdtempSync(join(TEMP_ROOT, 'property-workspace-')),
+  );
+  return scratchWorkspaceDir;
+}
+
+/** `buildAgent` over the shared small workspace, for generated cases. */
+export function buildPropertyAgent(
+  fixtureRelPath: string,
+  configOverrides: Readonly<Partial<AgentConfig>> = {},
+): Promise<BuiltAgent> {
+  return buildAgent(fixtureRelPath, {
+    workingDir: scratchWorkspace(),
+    idePort: createTerminalOnlyIdePort(),
+    ...configOverrides,
+  });
+}
+
+/** `buildAgentFromContent` over the shared small workspace. */
+export function buildPropertyAgentFromContent(
+  jsonlContent: string,
+  configOverrides: Readonly<Partial<AgentConfig>> = {},
+): Promise<BuiltAgent> {
+  return buildAgentFromContent(jsonlContent, {
+    workingDir: scratchWorkspace(),
+    idePort: createTerminalOnlyIdePort(),
+    ...configOverrides,
+  });
 }
 
 /**
@@ -370,63 +407,6 @@ export const DONE_REASONS: readonly DoneReason[] = [
   'refusal',
 ];
 
-// ─── HistoryService identity (T4d/T4e) ──────────────────────────────────────
-//
-// The product-critical guarantee for provider/profile switching is that the
-// SAME HistoryService instance is reused across a switch — IDENTITY, not equal
-// contents. The public Agent surface has no HistoryService accessor (it is an
-// internal-only seam), so the reach happens here via documented structural
-// narrowing of the AgentImpl internals. At RED the AgentImpl has no
-// historyService / agentClient / chat field wired, so this returns undefined;
-// at GREEN (P15/P16) the real wiring is present and the SAME object reference
-// is returned before and after a switch.
-
-/**
- * Reaches the Agent's underlying HistoryService instance via structural
- * narrowing of the (opaque) AgentImpl internals. Returns `undefined` when the
- * field is absent (RED) — the caller compares the result with `toBe` so a
- * missing field fails the identity assertion NATURALLY.
- *
- * The narrowing is cast-free: the Agent is treated as `Record<string, unknown>`
- * and probed for a documented `historyService` field, then for the
- * `agentClient.getHistoryService()` chain, then for a `chat.historyService`
- * path. Each probe is guarded by `typeof` / `in` / truthiness checks.
- */
-export function captureHistoryServiceIdentity(agent: Agent): unknown {
-  const impl = agent as unknown as Record<string, unknown>;
-  // Probe 1: AgentImpl.historyService (direct field, planned at P15).
-  if (
-    'historyService' in impl &&
-    impl['historyService'] !== undefined &&
-    impl['historyService'] !== null
-  ) {
-    return impl['historyService'];
-  }
-  // Probe 2: AgentImpl.agentClient.getHistoryService() (the chat-session path).
-  const maybeClient = impl['agentClient'];
-  if (isRecord(maybeClient)) {
-    const getHs = maybeClient['getHistoryService'];
-    if (typeof getHs === 'function') {
-      const hs = getHs.call(maybeClient);
-      if (hs !== undefined && hs !== null) {
-        return hs;
-      }
-    }
-  }
-  // Probe 3: AgentImpl.chat.historyService (ChatSession direct field).
-  const maybeChat = impl['chat'];
-  if (isRecord(maybeChat)) {
-    const hs = maybeChat['historyService'];
-    if (hs !== undefined && hs !== null) {
-      return hs;
-    }
-  }
-  // No documented path populated yet — RED returns undefined; the caller's
-  // `toBe(existing)` identity check fails because both are undefined only if
-  // the switch even ran (the switch throws NYI first at RED).
-  return undefined;
-}
-
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
 }
@@ -458,3 +438,17 @@ export async function loadLoadBalancerProfileFixture(
 ): Promise<Readonly<Record<string, unknown>>> {
   return loadProfileFixture(fixtureRelPath);
 }
+
+export async function withFixtureAgent<T>(
+  agent: Agent,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } finally {
+    await agent.dispose();
+  }
+}
+
+export { WorkspaceIdeOwner } from '@vybestack/llxprt-code-core/services/workspace-ide-owner.js';
+export { WorkspaceTrustLifecycle } from '@vybestack/llxprt-code-core';

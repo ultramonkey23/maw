@@ -17,8 +17,6 @@ jobs:
   evals:
     name: Run Evals
     uses: ./.github/workflows/_evals-run.yml
-    secrets:
-      provider-api-key: ${{ secrets[vars.KEY_VAR_NAME] }}
 
   aggregate-results:
     name: Aggregate Results
@@ -38,7 +36,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # ratchet:actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version-file: '.nvmrc'
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # ratchet:oven-sh/setup-bun@v2

@@ -1,3 +1,5 @@
+import { useCommandOwners as installCommandOwners } from './command-owner-fixture.js';
+const makeDispatchAgent = installCommandOwners();
 /**
  * @plan PLAN-20260629-ISSUE2285.P11
  * @requirement REQ-006
@@ -18,6 +20,8 @@
  * new session/* modules by changing ONLY import specifiers, leaving assertion
  * bodies byte-identical.
  */
+import { createMinimalConfig } from './dispatch-settings-fixture.js';
+import { createMockSettings } from './render.js';
 
 import { waitFor } from '@vybestack/llxprt-code-test-utils';
 import {
@@ -36,6 +40,7 @@ const { mockWriteToStderr } = {
 };
 
 import * as coreModule from '@vybestack/llxprt-code-core';
+
 import {
   coreEvents,
   CoreEvent,
@@ -56,12 +61,9 @@ import {
   setupUnhandledRejectionHandler,
 } from '../session/signalHandlers.js';
 import { initializeOutputListenersAndFlush } from '../session/outputListeners.js';
-import { dispatchInteractiveOrNonInteractive } from '../session/nonInteractiveSession.js';
-import {
-  startInteractiveUI,
-  __resetInteractiveUIStateForTesting,
-  __setRenderForTesting,
-} from '../session/interactiveUI.js';
+import { dispatchInteractiveOrNonInteractive } from '../__tests__/session-dispatch-fixture.js';
+import { startInteractiveUIForTest } from './raw-interactive-startup-fixture.js';
+import { __setRenderForTesting } from '../session/interactiveUI.js';
 
 import {
   ExitCalledError,
@@ -89,7 +91,7 @@ const dispatchTrace: string[] = [];
 void vi.mock('../cliAgentBootstrap.js', () => ({
   createForegroundAgent: vi.fn(async () => {
     dispatchTrace.push('createForegroundAgent');
-    return { fake: true } as unknown;
+    return makeDispatchAgent(crypto.randomUUID());
   }),
 }));
 
@@ -101,7 +103,6 @@ const TEST_SSH_AGENT_EMPTY_WARNING =
     'Try: ssh-add ~/.ssh/id_ed25519',
   ].join('\n') + '\n';
 void vi.mock('../utils/startupWarnings.js', () => ({
-  getStartupWarnings: vi.fn(async () => []),
   getSandboxHandoffWarning: vi.fn((env: NodeJS.ProcessEnv) =>
     env.LLXPRT_SANDBOX_SSH_AGENT_EMPTY === '1'
       ? TEST_SSH_AGENT_EMPTY_WARNING
@@ -113,11 +114,10 @@ void vi.mock('../utils/userStartupWarnings.js', () => ({
   getUserStartupWarnings: vi.fn(async () => []),
 }));
 
-void vi.mock('../nonInteractiveCli.js', () => ({
-  runNonInteractive: vi.fn(async () => {
+void vi.mock('../nonInteractiveBindings.js', () => ({
+  createNonInteractiveRun: () => async () => {
     dispatchTrace.push('runNonInteractive');
-    return 0;
-  }),
+  },
 }));
 
 void vi.mock('../validateNonInteractiveAuth.js', () => ({
@@ -185,44 +185,18 @@ function findStartupWarningsProp(node: unknown): unknown[] | undefined {
 // heavyweight runtime objects.
 // ---------------------------------------------------------------------------
 
-function createMinimalConfig(options: {
-  interactive: boolean;
-  question?: string;
-  outputFormat?: string;
-}): unknown {
-  return {
-    isInteractive: () => options.interactive,
-    getQuestion: () => options.question ?? '',
-    getOutputFormat: () => options.outputFormat ?? 'text',
-    getProvider: () => undefined,
-    getProviderManager: () => undefined,
-    getModel: () => undefined,
-    getProjectRoot: () => '/tmp/test-project',
-    getTerminalBackground: () => '#000000',
-    getDebugMode: () => false,
-    getScreenReader: () => false,
-    getSessionId: () => 'test-session',
-    refreshAuth: vi.fn(async () => {}),
-    setEphemeralSetting: vi.fn(),
-    getEphemeralSetting: vi.fn(() => undefined),
-    getTelemetrySettings: () => ({ perf: { enabled: false, memory: false } }),
-  };
-}
-
 function createMinimalSettings(options?: {
   hideWindowTitle?: boolean;
   enableMouseEvents?: boolean;
   useAlternateBuffer?: boolean;
-}): unknown {
-  return {
-    merged: {
-      ui: {
-        hideWindowTitle: options?.hideWindowTitle ?? false,
-        enableMouseEvents: options?.enableMouseEvents ?? false,
-        useAlternateBuffer: options?.useAlternateBuffer ?? false,
-      },
+}): ReturnType<typeof createMockSettings> {
+  return createMockSettings({
+    ui: {
+      hideWindowTitle: options?.hideWindowTitle ?? false,
+      enableMouseEvents: options?.enableMouseEvents ?? false,
+      useAlternateBuffer: options?.useAlternateBuffer ?? false,
     },
-  };
+  });
 }
 
 // #2378: dispatch no longer constructs the Agent — the composition root builds
@@ -235,15 +209,8 @@ function createMinimalSettings(options?: {
 // returning an empty output object ({} — no systemMessage/additionalContext).
 // Without it the runner throws before reaching runNonInteractive and the
 // dispatch-branch traces would never record the runner.
-function createFakeAgent(): unknown {
-  return {
-    getMessageBus: () => ({}) as never,
-    hooks: {
-      triggerSessionStart: vi.fn(async () => ({})),
-    },
-    tools: { get: () => undefined },
-    dispose: vi.fn(async () => {}),
-  };
+async function createFakeAgent() {
+  return makeDispatchAgent(crypto.randomUUID());
 }
 
 // ---------------------------------------------------------------------------
@@ -287,20 +254,18 @@ describe('session-dispatch characterization', () => {
     });
 
     it('dispatch branch selection: interactive when config.isInteractive() returns true', async () => {
-      const config = createMinimalConfig({ interactive: true });
+      const { config: config, ...configRoot } = createMinimalConfig({
+        interactive: true,
+      });
       const settings = createMinimalSettings({ hideWindowTitle: true });
 
       await dispatchInteractiveOrNonInteractive({
+        runtimeSettings: configRoot.runtimeSettings,
         config: config as never,
-        agent: createFakeAgent() as never,
+        agent: (await createFakeAgent()) as never,
         settings: settings as never,
         workspaceRoot: '/tmp/test',
-        recording: {
-          recordingIntegration: undefined,
-          resumedHistory: undefined,
-          recordingService: undefined,
-          resumedLockHandle: null,
-        } as never,
+        recordingOwner: 'agent',
         hasPipedInput: false,
         readStdinData: async () => '',
       });
@@ -314,7 +279,7 @@ describe('session-dispatch characterization', () => {
     });
 
     it('dispatch branch selection: non-interactive piped/prompt when config.isInteractive() returns false', async () => {
-      const config = createMinimalConfig({
+      const { config: config, ...configRoot } = createMinimalConfig({
         interactive: false,
         question: 'hello',
       });
@@ -325,16 +290,12 @@ describe('session-dispatch characterization', () => {
       // (runPipedOrPromptSession propagates it), so we expect the sentinel.
       await expect(
         dispatchInteractiveOrNonInteractive({
+          runtimeSettings: configRoot.runtimeSettings,
           config: config as never,
-          agent: createFakeAgent() as never,
+          agent: (await createFakeAgent()) as never,
           settings: settings as never,
           workspaceRoot: '/tmp/test',
-          recording: {
-            recordingIntegration: undefined,
-            resumedHistory: undefined,
-            recordingService: undefined,
-            resumedLockHandle: null,
-          } as never,
+          recordingOwner: 'agent',
           hasPipedInput: false,
           readStdinData: async () => '',
         }),
@@ -630,7 +591,7 @@ describe('session-dispatch characterization', () => {
 
     it('drives the non-interactive session using piped stdin when hasPipedInput is true', async () => {
       const pipedContent = 'piped prompt content';
-      const config = createMinimalConfig({
+      const { config: config, ...configRoot } = createMinimalConfig({
         interactive: false,
         question: '',
       });
@@ -639,16 +600,12 @@ describe('session-dispatch characterization', () => {
       // The real dispatch reads stdin via readStdinData when hasPipedInput.
       await expect(
         dispatchInteractiveOrNonInteractive({
+          runtimeSettings: configRoot.runtimeSettings,
           config: config as never,
-          agent: createFakeAgent() as never,
+          agent: (await createFakeAgent()) as never,
           settings: settings as never,
           workspaceRoot: '/tmp/test',
-          recording: {
-            recordingIntegration: undefined,
-            resumedHistory: undefined,
-            recordingService: undefined,
-            resumedLockHandle: null,
-          } as never,
+          recordingOwner: 'agent',
           hasPipedInput: true,
           readStdinData: async () => {
             readStdinCalls++;
@@ -666,7 +623,7 @@ describe('session-dispatch characterization', () => {
     });
 
     async function verifyExits1WhenPipedStdinAndPromptAreBothEmptyNoInputNonInteractivePath() {
-      const config = createMinimalConfig({
+      const { config: config, ...configRoot } = createMinimalConfig({
         interactive: false,
         question: '',
       });
@@ -675,16 +632,12 @@ describe('session-dispatch characterization', () => {
       let caught: ExitCalledError | undefined;
       try {
         await dispatchInteractiveOrNonInteractive({
+          runtimeSettings: configRoot.runtimeSettings,
           config: config as never,
-          agent: createFakeAgent() as never,
+          agent: (await createFakeAgent()) as never,
           settings: settings as never,
           workspaceRoot: '/tmp/test',
-          recording: {
-            recordingIntegration: undefined,
-            resumedHistory: undefined,
-            recordingService: undefined,
-            resumedLockHandle: null,
-          } as never,
+          recordingOwner: 'agent',
           hasPipedInput: true,
           readStdinData: async () => '',
         });
@@ -716,7 +669,7 @@ describe('session-dispatch characterization', () => {
     });
 
     it('uses the --prompt value directly when hasPipedInput is false and prompt is present', async () => {
-      const config = createMinimalConfig({
+      const { config: config, ...configRoot } = createMinimalConfig({
         interactive: false,
         question: 'cli-prompt-value',
       });
@@ -724,16 +677,12 @@ describe('session-dispatch characterization', () => {
 
       await expect(
         dispatchInteractiveOrNonInteractive({
+          runtimeSettings: configRoot.runtimeSettings,
           config: config as never,
-          agent: createFakeAgent() as never,
+          agent: (await createFakeAgent()) as never,
           settings: settings as never,
           workspaceRoot: '/tmp/test',
-          recording: {
-            recordingIntegration: undefined,
-            resumedHistory: undefined,
-            recordingService: undefined,
-            resumedLockHandle: null,
-          } as never,
+          recordingOwner: 'agent',
           hasPipedInput: false,
           readStdinData: async () => {
             readStdinCalls++;
@@ -762,7 +711,6 @@ describe('session-dispatch characterization', () => {
       // Reset interactiveUI module-level state (cleanupRegistered,
       // titleResetExitListenerRegistered, latestInstance) so each test starts
       // with a fresh first-call registration.
-      __resetInteractiveUIStateForTesting();
     });
 
     afterEach(() => {
@@ -770,7 +718,9 @@ describe('session-dispatch characterization', () => {
     });
 
     it('startInteractiveUI registers a process exit handler for terminal protocol restoration', async () => {
-      const config = createMinimalConfig({ interactive: true });
+      const { config: config, ...configRoot } = createMinimalConfig({
+        interactive: true,
+      });
       const settings = createMinimalSettings({
         hideWindowTitle: true,
         enableMouseEvents: false,
@@ -779,12 +729,16 @@ describe('session-dispatch characterization', () => {
 
       const exitBefore = listeners.listenerCount('exit');
 
-      await startInteractiveUI(
+      await startInteractiveUIForTest(
         config as never,
-        { fake: true } as never,
+        (await createFakeAgent()) as never,
         settings as never,
         [],
         '/tmp/test',
+        {
+          recordingOwner: 'agent',
+          runtimeSettings: configRoot.runtimeSettings,
+        },
       );
 
       // Observable effect: the real code registered process.on('exit') handlers
@@ -794,7 +748,9 @@ describe('session-dispatch characterization', () => {
     });
 
     it('startInteractiveUI registers mouse-events exit handler when mouse events are enabled', async () => {
-      const config = createMinimalConfig({ interactive: true });
+      const { config: config, ...configRoot } = createMinimalConfig({
+        interactive: true,
+      });
       const settings = createMinimalSettings({
         hideWindowTitle: true,
         enableMouseEvents: true,
@@ -803,12 +759,16 @@ describe('session-dispatch characterization', () => {
 
       const exitBefore = listeners.listenerCount('exit');
 
-      await startInteractiveUI(
+      await startInteractiveUIForTest(
         config as never,
-        { fake: true } as never,
+        (await createFakeAgent()) as never,
         settings as never,
         [],
         '/tmp/test',
+        {
+          recordingOwner: 'agent',
+          runtimeSettings: configRoot.runtimeSettings,
+        },
       );
 
       // Observable effect: with mouse events enabled, the real code registers
@@ -820,17 +780,23 @@ describe('session-dispatch characterization', () => {
     });
 
     it('startInteractiveUI calls Ink render with the AppWrapper element tree', async () => {
-      const config = createMinimalConfig({ interactive: true });
+      const { config: config, ...configRoot } = createMinimalConfig({
+        interactive: true,
+      });
       const settings = createMinimalSettings({
         hideWindowTitle: true,
       });
 
-      await startInteractiveUI(
+      await startInteractiveUIForTest(
         config as never,
-        { fake: true } as never,
+        (await createFakeAgent()) as never,
         settings as never,
         ['startup warning'],
         '/tmp/test',
+        {
+          recordingOwner: 'agent',
+          runtimeSettings: configRoot.runtimeSettings,
+        },
       );
 
       // Observable effect: the real code called Ink render (the recording fake
@@ -909,7 +875,7 @@ describe('session-dispatch characterization', () => {
       const stdoutWrite = vi
         .spyOn(process.stdout, 'write')
         .mockImplementation(() => true);
-      const config = createMinimalConfig({
+      const { config: config } = createMinimalConfig({
         interactive: false,
         outputFormat: OutputFormat.STREAM_JSON,
       });
@@ -937,7 +903,7 @@ describe('session-dispatch characterization', () => {
       const stdoutWrite = vi
         .spyOn(process.stdout, 'write')
         .mockImplementation(() => true);
-      const config = createMinimalConfig({
+      const { config: config } = createMinimalConfig({
         interactive: false,
         outputFormat: OutputFormat.JSON,
       });
@@ -965,7 +931,7 @@ describe('session-dispatch characterization', () => {
       const stdoutWrite = vi
         .spyOn(process.stdout, 'write')
         .mockImplementation(() => true);
-      const config = createMinimalConfig({
+      const { config: config } = createMinimalConfig({
         interactive: false,
         outputFormat: 'text',
       });
@@ -1020,18 +986,19 @@ describe('session-dispatch characterization', () => {
     });
 
     /** Runs dispatch with the fixed recording/stdin arguments these cases share. */
-    function runDispatch(config: unknown, settings: unknown) {
+    async function runDispatch(
+      { config, runtimeSettings }: ReturnType<typeof createMinimalConfig>,
+      settings: unknown,
+      recordingStartupWarnings: string[] = [],
+    ) {
       return dispatchInteractiveOrNonInteractive({
+        runtimeSettings,
         config: config as never,
-        agent: createFakeAgent() as never,
+        agent: (await createFakeAgent()) as never,
         settings: settings as never,
         workspaceRoot: '/tmp/test',
-        recording: {
-          recordingIntegration: undefined,
-          resumedHistory: undefined,
-          recordingService: undefined,
-          resumedLockHandle: null,
-        } as never,
+        recordingOwner: 'agent',
+        recordingStartupWarnings,
         hasPipedInput: false,
         readStdinData: async () => '',
       });
@@ -1105,6 +1072,43 @@ describe('session-dispatch characterization', () => {
       // The warning was the only event on the timeline when it was written:
       // runNonInteractive had not run yet, and it did run afterwards.
       expect(order).toStrictEqual(['warning']);
+      expect(dispatchTrace).toContain('runNonInteractive');
+    });
+
+    const RESUME_WARNING =
+      'Skipped 1 unreadable session recording(s):\n  /x: bad';
+
+    it('interactive: appends the session-resume warnings to the startup warnings rendered by the TUI', async () => {
+      delete process.env.LLXPRT_SANDBOX_SSH_AGENT_EMPTY;
+
+      await runDispatch(
+        createMinimalConfig({ interactive: true }),
+        createMinimalSettings({ hideWindowTitle: true }),
+        [RESUME_WARNING],
+      );
+
+      expect(renderedStartupWarnings()).toStrictEqual([RESUME_WARNING]);
+    });
+
+    it('non-interactive: writes each session-resume warning to stderr before the session runs and nothing to stdout', async () => {
+      delete process.env.LLXPRT_SANDBOX_SSH_AGENT_EMPTY;
+      const stdoutWrite = vi.spyOn(process.stdout, 'write');
+      const order: string[] = [];
+      stderrWriteSpy.mockImplementation((chunk: unknown) => {
+        order.push(...dispatchTrace, String(chunk));
+        return true;
+      });
+
+      await expect(
+        runDispatch(
+          createMinimalConfig({ interactive: false, question: 'prompt' }),
+          createMinimalSettings(),
+          [RESUME_WARNING, 'second'],
+        ),
+      ).rejects.toThrow('process.exit');
+
+      expect(order).toStrictEqual([`${RESUME_WARNING}\n`, 'second\n']);
+      expect(stdoutWrite).not.toHaveBeenCalled();
       expect(dispatchTrace).toContain('runNonInteractive');
     });
 

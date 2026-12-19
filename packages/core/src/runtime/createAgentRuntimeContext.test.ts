@@ -3,6 +3,7 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { SessionSettingsOwner } from '../session/session-settings-owner.js';
 
 import { describe, it, expect, beforeEach, vi } from 'bun:test';
 import { createAgentRuntimeContext } from './createAgentRuntimeContext.js';
@@ -39,6 +40,9 @@ describe('createAgentRuntimeContext', () => {
     mockProviderAdapter = {
       getActiveProvider: vi.fn().mockReturnValue(mockProvider),
       setActiveProvider: vi.fn(),
+      getProviderKeys: () => {
+        throw new Error('Test fake provider adapter has no key storage');
+      },
     };
 
     // Mock telemetry adapter
@@ -81,15 +85,16 @@ describe('createAgentRuntimeContext', () => {
   describe('ephemerals.semanticMediaPurge()', () => {
     it('keeps missing and explicit off settings behaviorally identical', () => {
       const liveSettings = new SettingsService();
+      const owner = new SessionSettingsOwner(liveSettings);
       const context = createAgentRuntimeContext({
         state: mockState,
         settings,
         provider: mockProviderAdapter,
         telemetry: mockTelemetryAdapter,
         tools: mockToolsView,
+        readRuntimeSettings: () => owner.readRuntimePolicy(),
         providerRuntime: {
           ...mockProviderRuntime,
-          settingsService: liveSettings,
         },
       });
 
@@ -101,24 +106,26 @@ describe('createAgentRuntimeContext', () => {
       expect(resolvedModes).toStrictEqual(['off', 'off']);
     });
 
-    it('rejects malformed live profile values before request construction', () => {
+    it('rejects malformed live profile values before request construction', async () => {
       const liveSettings = new SettingsService();
+      const owner = new SessionSettingsOwner(liveSettings);
       liveSettings.set('media.semantic-purge', 'REMOVE');
-      const context = createAgentRuntimeContext({
-        state: mockState,
-        settings,
-        provider: mockProviderAdapter,
-        telemetry: mockTelemetryAdapter,
-        tools: mockToolsView,
-        providerRuntime: {
-          ...mockProviderRuntime,
-          settingsService: liveSettings,
-        },
-      });
-
-      expect(() => context.ephemerals.semanticMediaPurge()).toThrow(
+      expect(() => {
+        createAgentRuntimeContext({
+          state: mockState,
+          settings,
+          provider: mockProviderAdapter,
+          telemetry: mockTelemetryAdapter,
+          tools: mockToolsView,
+          readRuntimeSettings: () => owner.readRuntimePolicy(),
+          providerRuntime: {
+            ...mockProviderRuntime,
+          },
+        });
+      }).toThrow(
         "Invalid media.semantic-purge setting: expected 'off', 'remove', or 'summary'",
       );
+      await owner.dispose();
     });
   });
 
@@ -654,6 +661,9 @@ describe('createAgentRuntimeContext', () => {
       const lbProviderAdapter: AgentRuntimeProviderAdapter = {
         getActiveProvider: vi.fn().mockReturnValue(lbProvider),
         setActiveProvider: vi.fn(),
+        getProviderKeys: () => {
+          throw new Error('Test fake provider adapter has no key storage');
+        },
       };
 
       const options: AgentRuntimeContextFactoryOptions = {
@@ -682,6 +692,9 @@ describe('createAgentRuntimeContext', () => {
       const lbProviderAdapter: AgentRuntimeProviderAdapter = {
         getActiveProvider: vi.fn().mockReturnValue(lbProvider),
         setActiveProvider: vi.fn(),
+        getProviderKeys: () => {
+          throw new Error('Test fake provider adapter has no key storage');
+        },
       };
 
       const options: AgentRuntimeContextFactoryOptions = {
@@ -710,6 +723,9 @@ describe('createAgentRuntimeContext', () => {
       const lbProviderAdapter: AgentRuntimeProviderAdapter = {
         getActiveProvider: vi.fn().mockReturnValue(lbProvider),
         setActiveProvider: vi.fn(),
+        getProviderKeys: () => {
+          throw new Error('Test fake provider adapter has no key storage');
+        },
       };
 
       const options: AgentRuntimeContextFactoryOptions = {
@@ -737,6 +753,9 @@ describe('createAgentRuntimeContext', () => {
       const lbProviderAdapter: AgentRuntimeProviderAdapter = {
         getActiveProvider: vi.fn().mockReturnValue(lbProvider),
         setActiveProvider: vi.fn(),
+        getProviderKeys: () => {
+          throw new Error('Test fake provider adapter has no key storage');
+        },
       };
 
       const options: AgentRuntimeContextFactoryOptions = {
@@ -765,6 +784,9 @@ describe('createAgentRuntimeContext', () => {
           throw new Error('no active provider');
         }),
         setActiveProvider: vi.fn(),
+        getProviderKeys: () => {
+          throw new Error('Test fake provider adapter has no key storage');
+        },
       };
 
       const options: AgentRuntimeContextFactoryOptions = {

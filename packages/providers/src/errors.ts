@@ -22,7 +22,7 @@ import {
   getSafeProviderMessage,
   summarizeProviderLabels,
 } from './providerErrorObservation.js';
-import { getActiveRuntimeKind } from './runtime/active-runtime-identity.js';
+import type { RuntimeKind } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 
 /**
  * Error thrown when authentication is required but not available
@@ -460,6 +460,12 @@ export class ClientError extends ProviderError {
  */
 export type BucketFailureReason =
   | 'quota-exhausted'
+  | 'payment'
+  | 'rate-limited'
+  | 'provider-failed'
+  | 'auth-rejected'
+  | 'lock-wait-failed'
+  | 'credential-failed'
   | 'expired-refresh-failed'
   | 'reauth-failed'
   | 'reauth-timeout'
@@ -475,12 +481,12 @@ const AUTH_BUCKET_FAILURE_REASONS: ReadonlySet<BucketFailureReason> = new Set([
 function buildReauthenticateSuffix(
   providerName: string,
   hasAuthReason: boolean,
+  runtimeKind: RuntimeKind | undefined,
 ): string {
   if (!hasAuthReason) {
     return '';
   }
 
-  const runtimeKind = getActiveRuntimeKind();
   if (
     runtimeKind === 'agent' ||
     runtimeKind === 'subagent' ||
@@ -500,6 +506,60 @@ export function isAuthBucketFailureReason(
   reason: BucketFailureReason,
 ): boolean {
   return AUTH_BUCKET_FAILURE_REASONS.has(reason);
+}
+
+/**
+ * The interactive-login lock for a slot could not be acquired in time and no
+ * valid credential appeared while waiting. This is a wait failure, not a
+ * missing credential and not a failed token refresh.
+ */
+export class AuthLockUnavailableError extends Error {
+  readonly isRetryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthLockUnavailableError';
+  }
+}
+
+/**
+ * A `{all}` selection could not be turned into slots to visit: the provider has
+ * no stored credentials, or the store could not be listed. Nothing was sent, no
+ * default slot was assumed and no interactive login was started.
+ */
+export class OAuthSlotRefreshError extends Error {
+  constructor(readonly reason: 'lock-wait-failed' | 'refresh-failed') {
+    super(
+      reason === 'lock-wait-failed'
+        ? 'Could not acquire the OAuth refresh lock'
+        : 'Could not refresh the selected OAuth credential',
+    );
+    this.name = 'OAuthSlotRefreshError';
+  }
+}
+
+export class OAuthSlotPoolError extends Error {
+  readonly kind: 'pool-empty' | 'discovery-failed';
+  readonly providerName: string;
+  readonly isRetryable = false;
+
+  constructor(
+    kind: 'pool-empty' | 'discovery-failed',
+    providerName: string,
+    options: { readonly cause?: unknown } = {},
+  ) {
+    const causeDetail =
+      options.cause instanceof Error ? ` ${options.cause.message}` : '';
+    super(
+      kind === 'pool-empty'
+        ? `No OAuth credentials are stored for provider "${providerName}". Log in with /auth ${providerName} login <bucket> before using the all-buckets selector.`
+        : `Could not list the stored OAuth credentials for provider "${providerName}".${causeDetail}`,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+    this.name = 'OAuthSlotPoolError';
+    this.kind = kind;
+    this.providerName = providerName;
+  }
 }
 
 /**
@@ -523,7 +583,8 @@ export class AllBucketsExhaustedError extends Error {
     providerName: string,
     attemptedBuckets: string[],
     lastError: Error,
-    bucketFailureReasons?: Record<string, BucketFailureReason>,
+    bucketFailureReasons: Record<string, BucketFailureReason> | undefined,
+    runtimeKind: RuntimeKind | undefined,
   ) {
     const storedReasons: Record<string, BucketFailureReason> =
       bucketFailureReasons ? { ...bucketFailureReasons } : {};
@@ -549,6 +610,7 @@ export class AllBucketsExhaustedError extends Error {
     const reauthenticateSuffix = buildReauthenticateSuffix(
       providerName,
       hasAuthReason,
+      runtimeKind,
     );
 
     super(

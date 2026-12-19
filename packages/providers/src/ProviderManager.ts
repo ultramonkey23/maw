@@ -1,3 +1,10 @@
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { ProviderKeyStorageLike } from '@vybestack/llxprt-code-storage';
+import type { CredentialAuthority } from './auth/proxy/credential-store-factory.js';
+import type { ModelRegistry } from '@vybestack/llxprt-code-core/models/registry.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,10 +12,17 @@
  * @plan PLAN-20250909-TOKTRACK.P08
  */
 
+import { bindProviderMediaAndFiles } from '@vybestack/llxprt-code-core/runtime/bindProviderMediaAndFiles.js';
+import { BaseProvider } from './BaseProvider.js';
+import { LoadBalancingProvider } from './LoadBalancingProvider.js';
+import { routeOAuthSelectionScopes } from './loadBalancing/memberOAuthBinding.js';
+import type { OAuthManager } from './auth/oauth-manager.js';
+import type { ProviderFileLifecycle } from './providerFilePolicy.js';
 import { type IProvider, type GenerateChatOptions } from './IProvider.js';
 import { type IProviderManager } from './IProviderManager.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { HydratedModel } from '@vybestack/llxprt-code-core/models/hydration.js';
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import { LoggingProviderWrapper } from './LoggingProviderWrapper.js';
 import { RetryOrchestrator } from './RetryOrchestrator.js';
 import {
@@ -21,9 +35,15 @@ import {
 } from '@vybestack/llxprt-code-core/telemetry/types.js';
 import type { ProviderCapabilities, ProviderComparison } from './types.js';
 import type { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type {
+  ProviderRuntimeContext,
+  RuntimeSettingsState,
+} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { RuntimeTokenizerFactory } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeTokenizerFactory.js';
 import { MissingProviderRuntimeError } from './errors.js';
+import { RoutingTraceStore } from './routingTrace.js';
+import type { RuntimeProviderManager } from '@vybestack/llxprt-code-core';
+import type { RoutingRequestSnapshot } from '@vybestack/llxprt-code-core/runtime/contracts/index.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
 import {
   TokenUsageTracker,
@@ -31,36 +51,31 @@ import {
   type SessionTokenUsage,
 } from './tokenUsageTracker.js';
 import { ProviderCapabilitiesService } from './providerCapabilitiesService.js';
+import { normalizeRuntimeInputs } from './runtimeNormalizer.js';
+import { buildProviderSettingsSnapshot } from '@vybestack/llxprt-code-core/runtime/admit-model-parameters.js';
 import {
-  buildEphemeralsSnapshot,
-  normalizeRuntimeInputs,
-} from './runtimeNormalizer.js';
+  captureProviderInvocation,
+  type ProviderInvocationData,
+} from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 import { resolveAvailableModels } from './modelResolver.js';
 
 const logger = new DebugLogger('llxprt:provider:manager');
 
 function asSettingsService(
-  settingsService: ProviderRuntimeContext['settingsService'],
+  settingsService: RuntimeSettingsState,
 ): SettingsService {
   return settingsService as SettingsService;
 }
 
-interface ProviderManagerInit {
-  runtime?: ProviderRuntimeContext;
-  config?: Config;
-  settingsService?: SettingsService;
-}
-
-/**
- * Type guard: distinguish ProviderRuntimeContext from ProviderManagerInit.
- * A ProviderRuntimeContext has settingsService plus either runtimeId or metadata.
- */
-function isRuntimeContext(
-  init: ProviderManagerInit | ProviderRuntimeContext,
-): init is ProviderRuntimeContext {
-  return (
-    'settingsService' in init && ('runtimeId' in init || 'metadata' in init)
-  );
+function unwrapProvider(
+  provider: IProvider | undefined,
+): IProvider | undefined {
+  while (
+    provider instanceof LoggingProviderWrapper ||
+    provider instanceof RetryOrchestrator
+  )
+    provider = provider.wrappedProvider;
+  return provider;
 }
 
 /**
@@ -75,9 +90,48 @@ function isBlankValue(value: unknown): boolean {
   return typeof value === 'number' && Number.isNaN(value);
 }
 
+import type { ProviderRetryOperations } from '@vybestack/llxprt-code-core/runtime/contracts/ProviderRetryOperations.js';
+import {
+  ADMITTED_OAUTH_BINDING_KEY,
+  issueAdmittedOAuthBinding,
+  readAdmittedOAuthBinding,
+  type BucketRequestRecovery,
+} from './auth/admittedOAuthBinding.js';
+
 export class ProviderManager implements IProviderManager {
+  private retryOperationsFactory?: (
+    providerName: string,
+    profileId?: string,
+  ) => ProviderRetryOperations & BucketRequestRecovery;
+
+  setRetryOperationsFactory(
+    factory: (
+      providerName: string,
+      profileId?: string,
+    ) => ProviderRetryOperations & BucketRequestRecovery,
+  ): void {
+    this.retryOperationsFactory = factory;
+  }
+
+  bindOAuthRetryOperations(oauth: OAuthManager): void {
+    this.setRetryOperationsFactory((name, profileId) =>
+      oauth.composeRetryOperations(name, profileId ? { profileId } : undefined),
+    );
+    oauth.bindActiveRouteScopes((providerName) => {
+      const active = unwrapProvider(this.getActiveProvider());
+      return active instanceof LoadBalancingProvider
+        ? routeOAuthSelectionScopes(
+            active.getLoadBalancerConfig().subProfiles,
+            providerName,
+          )
+        : undefined;
+    });
+  }
+
   private providers: Map<string, IProvider>;
   private config?: Config;
+  private stopSettingsLifecycle?: () => void;
+  private sessionSettings?: SessionSettingsOwner;
   private injectedTokenizerFactory?: RuntimeTokenizerFactory;
   /**
    * @plan PLAN-20250218-STATELESSPROVIDER.P05
@@ -87,18 +141,70 @@ export class ProviderManager implements IProviderManager {
   private settingsService: SettingsService;
   private runtime?: ProviderRuntimeContext;
   private providerCapabilities: Map<string, ProviderCapabilities> = new Map();
+  private readonly routingTraces = new RoutingTraceStore();
   private tokenUsageTracker: TokenUsageTracker = new TokenUsageTracker();
   private capabilitiesService: ProviderCapabilitiesService;
+  private aliasRefresher?: () => void;
+  private providerKeyStorage?: ProviderKeyStorageLike;
+  private closeProviderKeyStorage?: () => void;
 
-  constructor(init?: ProviderManagerInit | ProviderRuntimeContext) {
-    const resolved = this.resolveInit(init);
+  bindProviderKeyStorage(
+    storage: ProviderKeyStorageLike,
+    close?: () => void,
+  ): void {
+    this.providerKeyStorage = storage;
+    this.closeProviderKeyStorage = close;
+  }
+
+  peekProviderKeyStorage(): ProviderKeyStorageLike | undefined {
+    return this.providerKeyStorage;
+  }
+
+  getProviderKeys(): ProviderKeyStorageLike {
+    if (!this.providerKeyStorage)
+      throw new Error(
+        'Provider key storage requires an explicit credential owner',
+      );
+    return this.providerKeyStorage;
+  }
+
+  registerAliasRefresher(refresh: () => void): void {
+    this.aliasRefresher = refresh;
+  }
+
+  refreshAliases(): void {
+    if (!this.aliasRefresher) {
+      throw new Error(
+        'Alias refresh requires an initialized provider manager.',
+      );
+    }
+    this.aliasRefresher();
+  }
+
+  constructor(
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private readonly providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
+    settingsService?: RuntimeSettingsState,
+    config?: Config,
+    runtime?: ProviderRuntimeContext,
+    credentialAuthority?: Pick<CredentialAuthority, 'createProviderKeyStorage'>,
+    sessionSettings?: SessionSettingsOwner,
+  ) {
     this.providers = new Map<string, IProvider>();
-    this.settingsService = resolved.settingsService;
-    this.config = resolved.config ?? this.config;
-    this.runtime = resolved.runtime;
+    this.settingsService = this.resolveInit(settingsService);
+    this.config = config;
+    this.runtime = runtime;
+    this.sessionSettings = sessionSettings;
+    this.bindSettingsLifecycle();
     this.capabilitiesService = new ProviderCapabilitiesService(
       this.providerCapabilities,
     );
+    if (credentialAuthority) {
+      const storage = credentialAuthority.createProviderKeyStorage();
+      this.bindProviderKeyStorage(storage, () => storage.close());
+    }
   }
 
   /**
@@ -109,32 +215,7 @@ export class ProviderManager implements IProviderManager {
    * @requirement:REQ-SP2-002
    * @pseudocode multi-runtime-baseline.md lines 3-4
    */
-  private resolveInit(init?: ProviderManagerInit | ProviderRuntimeContext): {
-    settingsService: SettingsService;
-    config?: Config;
-    runtime?: ProviderRuntimeContext;
-  } {
-    // Identity/settings must be supplied explicitly by the caller. The manager
-    // never reads ambient global runtime state to backfill a missing runtime,
-    // so a background/isolated runtime can never silently adopt the foreground
-    // context (issue #2300). config remains optional — methods that require it
-    // (e.g. prepareStatelessProviderInvocation) throw a precise error when it
-    // is genuinely absent.
-    if (init && isRuntimeContext(init)) {
-      return {
-        settingsService: asSettingsService(init.settingsService),
-        config: init.config,
-        runtime: init,
-      };
-    }
-
-    const runtime = init?.runtime;
-    const settingsService =
-      init?.settingsService ??
-      (runtime?.settingsService
-        ? asSettingsService(runtime.settingsService)
-        : undefined);
-
+  private resolveInit(settingsService?: RuntimeSettingsState): SettingsService {
     if (!settingsService) {
       throw new MissingProviderRuntimeError({
         providerKey: 'ProviderManager',
@@ -142,44 +223,93 @@ export class ProviderManager implements IProviderManager {
         requirement: 'REQ-SP2-002',
         stage: 'ProviderManager.constructor',
         message:
-          'ProviderManager requires an explicit runtime context or { settingsService }; ' +
+          'ProviderManager requires separately selected settings; ' +
           'it does not read ambient global runtime state (issue #2300).',
       });
     }
 
-    return {
-      settingsService,
-      config: init?.config ?? runtime?.config,
-      runtime,
-    };
+    return asSettingsService(settingsService);
   }
 
   buildEphemeralsSnapshot(
     settingsService: SettingsService,
     providerName: string,
   ): Record<string, unknown> {
-    return buildEphemeralsSnapshot(settingsService, providerName);
+    return buildProviderSettingsSnapshot(
+      settingsService.getAllGlobalSettings(),
+      settingsService.getProviderSettings(providerName),
+      providerName,
+    );
+  }
+
+  private requireSessionSettings(): SessionSettingsOwner {
+    const owner = this.sessionSettings;
+    if (owner === undefined)
+      throw new Error('Provider diagnostics require selected session settings');
+    return owner;
+  }
+
+  private bindSettingsLifecycle(): void {
+    this.stopSettingsLifecycle?.();
+    const invalidate = (key: string): void => {
+      if (
+        ![
+          'auth-key',
+          'auth-keyfile',
+          'base-url',
+          'socket-timeout',
+          'socket-keepalive',
+          'socket-nodelay',
+          'streaming',
+        ].includes(key)
+      )
+        return;
+      const provider = unwrapProvider(this.getActiveProvider());
+      if (provider === undefined) return;
+      if (
+        'clearClientCache' in provider &&
+        typeof provider.clearClientCache === 'function'
+      )
+        provider.clearClientCache();
+      provider.clearAuthCache?.();
+    };
+    const owner = this.sessionSettings;
+    if (owner !== undefined) {
+      const releaseSettings = owner.subscribeProviderSettings(invalidate);
+      const releaseTelemetry = owner.onTelemetrySettingsChange(() =>
+        this.updateProviderWrapping(),
+      );
+      this.stopSettingsLifecycle = () => {
+        const failures: unknown[] = [];
+        for (const release of [releaseSettings, releaseTelemetry]) {
+          try {
+            release();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1)
+          throw new AggregateError(
+            failures,
+            'Provider settings release failed',
+          );
+      };
+    }
+  }
+
+  dispose(): void {
+    const release = this.stopSettingsLifecycle;
+    this.stopSettingsLifecycle = undefined;
+    release?.();
+    const close = this.closeProviderKeyStorage;
+    this.closeProviderKeyStorage = undefined;
+    close?.();
   }
 
   setConfig(config: Config): void {
-    const hadConfig = Boolean(this.config);
-    const oldLoggingEnabled =
-      this.config?.getConversationLoggingEnabled() ?? false;
-    const newLoggingEnabled = config.getConversationLoggingEnabled();
-
     this.config = config;
-    this.runtime = this.runtime
-      ? { ...this.runtime, config }
-      : { settingsService: this.settingsService, config };
-
-    // Always ensure providers are wrapped once config becomes available
-    if (!hadConfig || oldLoggingEnabled !== newLoggingEnabled) {
-      logger.debug(
-        () =>
-          `[provider-manager] Wrapping providers (hadConfig=${hadConfig}, loggingChanged=${oldLoggingEnabled !== newLoggingEnabled})`,
-      );
-      this.updateProviderWrapping();
-    }
+    this.updateProviderWrapping();
   }
 
   /**
@@ -190,11 +320,19 @@ export class ProviderManager implements IProviderManager {
    * @plan PLAN-20250218-STATELESSPROVIDER.P05
    * @requirement REQ-SP4-004
    */
-  setRuntimeContext(runtime: ProviderRuntimeContext): void {
+  setRuntimeContext(
+    runtime: ProviderRuntimeContext,
+    sessionSettings: SessionSettingsOwner | undefined,
+    settingsService: RuntimeSettingsState,
+    config: Config | undefined,
+  ): void {
     const currentActiveProvider = this.getActiveProviderName();
     this.runtime = runtime;
-    this.settingsService = asSettingsService(runtime.settingsService);
-    this.config = runtime.config ?? this.config;
+    this.sessionSettings = sessionSettings;
+    this.stopSettingsLifecycle?.();
+    this.settingsService = asSettingsService(settingsService);
+    this.bindSettingsLifecycle();
+    this.config = config;
     if (
       currentActiveProvider &&
       this.providers.has(currentActiveProvider) &&
@@ -230,6 +368,12 @@ export class ProviderManager implements IProviderManager {
         baseProvider = baseProvider.wrappedProvider as IProvider;
       }
 
+      if (baseProvider instanceof BaseProvider)
+        baseProvider = baseProvider.bindOwnerAuthentication(
+          this.settingsService,
+          () => this.fetchNetwork,
+          this.providerKeyStorage,
+        );
       this.syncProviderRuntime(baseProvider);
 
       // Apply wrapping order (inner to outer):
@@ -238,15 +382,30 @@ export class ProviderManager implements IProviderManager {
       let finalProvider: IProvider = baseProvider;
 
       // First wrap with RetryOrchestrator
-      finalProvider = new RetryOrchestrator(finalProvider);
+      finalProvider = new RetryOrchestrator(
+        finalProvider,
+        undefined,
+        this.routingTraces,
+      );
 
       // Then wrap with LoggingProviderWrapper if config is available
       if (this.config) {
-        finalProvider = new LoggingProviderWrapper(finalProvider, this.config);
+        const ownerConfig = this.config;
+        finalProvider = new LoggingProviderWrapper(
+          finalProvider,
+          ownerConfig,
+          undefined,
+          () =>
+            captureProviderRequestDiagnostics(
+              ownerConfig,
+              this.requireSessionSettings(),
+              (name, usage) => this.accumulateSessionTokens(name, usage),
+            ),
+        );
       }
 
       this.syncProviderRuntime(finalProvider);
-      this.providers.set(name, finalProvider);
+      this.providers.set(name, this.bindRequestProvider(finalProvider));
     }
   }
 
@@ -262,8 +421,11 @@ export class ProviderManager implements IProviderManager {
     const runtimeAware = provider as IProvider & {
       setRuntimeSettingsService?: (settingsService: SettingsService) => void;
       setConfig?: (config: Config) => void;
-      setRuntimeContextResolver?: (
-        resolver: () => ProviderRuntimeContext,
+      setInvocationDataReader?: (
+        reader: (providerName: string) => ProviderInvocationData,
+      ) => void;
+      setRuntimeKindReader?: (
+        reader: () => ProviderRuntimeContext['runtimeKind'],
       ) => void;
       setOptionsNormalizer?: (
         normalizer: (
@@ -276,14 +438,13 @@ export class ProviderManager implements IProviderManager {
     if (this.config && runtimeAware.setConfig) {
       runtimeAware.setConfig(this.config);
     }
-    if (
-      runtimeAware.setRuntimeContextResolver &&
-      typeof runtimeAware.setRuntimeContextResolver === 'function'
-    ) {
-      runtimeAware.setRuntimeContextResolver(() =>
-        this.snapshotRuntimeContext('ProviderManager.syncProviderRuntime'),
-      );
-    }
+    runtimeAware.setInvocationDataReader?.((providerName) =>
+      this.snapshotInvocationData(
+        'ProviderManager.syncProviderRuntime',
+        providerName,
+      ),
+    );
+    runtimeAware.setRuntimeKindReader?.(() => this.runtime?.runtimeKind);
     if (
       runtimeAware.setOptionsNormalizer &&
       typeof runtimeAware.setOptionsNormalizer === 'function'
@@ -294,54 +455,24 @@ export class ProviderManager implements IProviderManager {
     }
   }
 
+  getAuthIdentity(): Pick<ProviderRuntimeContext, 'runtimeId' | 'runtimeKind'> {
+    return {
+      runtimeId: this.runtime?.runtimeId,
+      runtimeKind: this.runtime?.runtimeKind,
+    };
+  }
+
   /**
    * @plan:PLAN-20251023-STATELESS-HARDENING.P05
    * @requirement:REQ-SP4-001
    * @pseudocode provider-runtime-handling.md lines 10-15
    */
-  private snapshotRuntimeContext(source: string): ProviderRuntimeContext {
-    const baseRuntime: ProviderRuntimeContext = this.runtime ?? {
-      settingsService: this.settingsService,
-      config: this.config,
-      runtimeId: 'provider-manager.default-runtime',
-      metadata: { source: 'ProviderManager', requirement: 'REQ-SP4-001' },
-    };
-
-    if (!this.runtime) {
-      this.runtime = baseRuntime;
-    } else if (!this.runtime.config && baseRuntime.config) {
-      this.runtime = { ...this.runtime, config: baseRuntime.config };
-    }
-
-    const settingsService = (
-      baseRuntime as { settingsService?: SettingsService | null }
-    ).settingsService;
-    if (settingsService === null || settingsService === undefined) {
-      throw new MissingProviderRuntimeError({
-        providerKey: 'ProviderManager',
-        missingFields: ['settings'],
-        stage: source,
-        metadata: {
-          requirement: 'REQ-SP4-001',
-          hint: 'ProviderManager requires a SettingsService to construct runtime contexts.',
-        },
-      });
-    }
-
-    const config = baseRuntime.config ?? this.config;
-    if (!config) {
-      throw new MissingProviderRuntimeError({
-        providerKey: 'ProviderManager',
-        missingFields: ['config'],
-        stage: source,
-        metadata: {
-          requirement: 'REQ-SP4-001',
-          hint: 'Call ProviderManager.setConfig before invoking providers.',
-        },
-      });
-    }
-
-    const baseMetadata = baseRuntime.metadata ?? {};
+  private snapshotInvocationData(
+    source: string,
+    providerName: string,
+  ): ProviderInvocationData {
+    const baseRuntime = this.runtime;
+    const baseMetadata = baseRuntime?.metadata ?? {};
     const callMetadata: Record<string, unknown> = {
       ...baseMetadata,
       source,
@@ -349,17 +480,18 @@ export class ProviderManager implements IProviderManager {
       generatedAt: new Date().toISOString(),
     };
 
-    const baseId = baseRuntime.runtimeId;
+    const baseId = baseRuntime?.runtimeId;
     const callRuntimeId =
       typeof baseId === 'string' && baseId.trim() !== ''
         ? `${baseId}:${Math.random().toString(36).slice(2, 10)}`
         : `provider-manager:${source}:${Date.now().toString(36)}`;
 
     return {
-      settingsService,
-      config,
       runtimeId: callRuntimeId,
       metadata: callMetadata,
+      globalSettings: this.settingsService.getAllGlobalSettings(),
+      providerSettings: this.settingsService.getProviderSettings(providerName),
+      fetch: this.fetchNetwork,
     };
   }
 
@@ -373,6 +505,66 @@ export class ProviderManager implements IProviderManager {
    *
    * Normalize runtime inputs per call - no stored settings/config fallbacks.
    */
+  private appliedOAuthProfile?: NonNullable<
+    Parameters<NonNullable<RuntimeProviderManager['setAppliedOAuthProfile']>>[0]
+  >;
+
+  setAppliedOAuthProfile(profile: typeof this.appliedOAuthProfile): void {
+    this.appliedOAuthProfile =
+      profile === undefined
+        ? undefined
+        : {
+            ...profile,
+            selector:
+              profile.selector === 'all'
+                ? 'all'
+                : Object.freeze([...profile.selector]),
+          };
+  }
+
+  private bindAppliedOAuth(
+    options: GenerateChatOptions,
+    providerName: string,
+  ): GenerateChatOptions {
+    const profile = this.appliedOAuthProfile;
+    if (
+      profile === undefined ||
+      profile.providerName !== providerName ||
+      profile.profileName !== this.settingsService.getCurrentProfileName()
+    )
+      return options;
+    if (
+      options.metadata?.loadBalancerDelegate === true ||
+      readAdmittedOAuthBinding(options.metadata) !== undefined
+    )
+      return options;
+    const memberName = profile.profileName ?? '';
+    const binding = issueAdmittedOAuthBinding({
+      providerName,
+      memberName,
+      revision: profile,
+      selector:
+        profile.selector === 'all'
+          ? { kind: 'all' }
+          : { kind: 'ordered', slots: profile.selector },
+      sameSlotAttempts: 2,
+      retryDelayMs: 0,
+      assertCurrent: () => {
+        if (this.appliedOAuthProfile !== profile)
+          throw new Error('Applied OAuth profile changed during request');
+      },
+    });
+    return {
+      ...options,
+      metadata: {
+        ...options.metadata,
+        [ADMITTED_OAUTH_BINDING_KEY]: binding,
+        authIntent: 'oauth',
+        profileId: memberName,
+      },
+    };
+  }
+
   normalizeRuntimeInputs(
     rawOptions: GenerateChatOptions,
     providerName?: string,
@@ -382,6 +574,29 @@ export class ProviderManager implements IProviderManager {
       {
         getActiveProviderName: () => this.getActiveProviderName(),
         getProvider: (name) => this.providers.get(name),
+        composeRetryOperations: this.retryOperationsFactory,
+        admitRequest: (options, name) => {
+          const owner = this.runtime;
+          return {
+            ...this.bindAppliedOAuth(options, name),
+            runtimeKind: options.runtimeKind ?? owner?.runtimeKind,
+            userMemory: options.userMemory,
+            invocation:
+              options.invocation ??
+              captureProviderInvocation(
+                {
+                  runtimeId: owner?.runtimeId,
+                  metadata: owner?.metadata,
+                  globalSettings: this.settingsService.getAllGlobalSettings(),
+                  providerSettings:
+                    this.settingsService.getProviderSettings(name),
+                  fetch: this.fetchNetwork,
+                },
+                name,
+                options.modelParameters,
+              ),
+          };
+        },
       },
       providerName,
     );
@@ -393,7 +608,32 @@ export class ProviderManager implements IProviderManager {
    * @requirement REQ-SP2-001
    * @pseudocode base-provider-call-contract.md lines 3-5
    */
+  private requestFetch: NetworkFetch | undefined;
+
+  readonly fetchNetwork: NetworkFetch = (input, init, options) => {
+    if (this.requestFetch === undefined) {
+      throw new Error('Provider request requires the owner transport');
+    }
+    return this.requestFetch(input, init, options);
+  };
+
+  private modelRegistry?: ModelRegistry;
+
+  bindModelRegistry(registry: ModelRegistry): void {
+    this.modelRegistry = registry;
+  }
+
+  bindNetworkFetch(requestFetch: NetworkFetch): void {
+    this.requestFetch = requestFetch;
+  }
+
   registerProvider(provider: IProvider): void {
+    if (provider instanceof BaseProvider)
+      provider = provider.bindOwnerAuthentication(
+        this.settingsService,
+        () => this.fetchNetwork,
+        this.providerKeyStorage,
+      );
     this.syncProviderRuntime(provider);
 
     // Wrapping order (inner to outer):
@@ -404,19 +644,31 @@ export class ProviderManager implements IProviderManager {
     let finalProvider: IProvider = provider;
 
     // First wrap with RetryOrchestrator for centralized retry/failover
-    finalProvider = new RetryOrchestrator(finalProvider, {
-      // Config will be read from ephemeral settings at call time
-      // Default values will be used if not provided
-    });
+    finalProvider = new RetryOrchestrator(
+      finalProvider,
+      undefined,
+      this.routingTraces,
+    );
 
     // Then wrap with LoggingProviderWrapper for token tracking
     if (this.config) {
-      finalProvider = new LoggingProviderWrapper(finalProvider, this.config);
+      const ownerConfig = this.config;
+      finalProvider = new LoggingProviderWrapper(
+        finalProvider,
+        ownerConfig,
+        undefined,
+        () =>
+          captureProviderRequestDiagnostics(
+            ownerConfig,
+            this.requireSessionSettings(),
+            (name, usage) => this.accumulateSessionTokens(name, usage),
+          ),
+      );
     }
 
     this.syncProviderRuntime(finalProvider);
 
-    this.providers.set(provider.name, finalProvider);
+    this.providers.set(provider.name, this.bindRequestProvider(finalProvider));
 
     // Capture provider capabilities
     const capabilities = this.capabilitiesService.captureProviderCapabilities(
@@ -427,7 +679,10 @@ export class ProviderManager implements IProviderManager {
     this.providerCapabilities.set(provider.name, capabilities);
 
     // Log provider capability information if logging enabled
-    if (this.config?.getConversationLoggingEnabled() === true) {
+    if (
+      this.sessionSettings?.readConversationLoggingEnabled() === true &&
+      this.config !== undefined
+    ) {
       const context = this.capabilitiesService.createProviderContext(
         provider,
         capabilities,
@@ -437,6 +692,7 @@ export class ProviderManager implements IProviderManager {
       logProviderCapability(
         this.config,
         new ProviderCapabilityEvent(provider.name, capabilities, context),
+        this.requireSessionSettings().telemetry,
       );
     }
   }
@@ -466,7 +722,8 @@ export class ProviderManager implements IProviderManager {
 
     // Log provider switch if conversation logging enabled
     if (
-      this.config?.getConversationLoggingEnabled() === true &&
+      this.config !== undefined &&
+      this.sessionSettings?.readConversationLoggingEnabled() === true &&
       previousProviderName &&
       previousProviderName !== name
     ) {
@@ -481,11 +738,19 @@ export class ProviderManager implements IProviderManager {
             name,
           ),
         ),
+        this.requireSessionSettings().telemetry,
       );
     }
 
     // Update SettingsService as the single source of truth
     this.settingsService.set('activeProvider', name);
+  }
+
+  checkpointProviderRegistry(): () => void {
+    const providers = new Map(this.providers);
+    return () => {
+      this.providers = new Map(providers);
+    };
   }
 
   clearActiveProvider(): void {
@@ -517,7 +782,9 @@ export class ProviderManager implements IProviderManager {
       }
     }
 
-    return resolveAvailableModels(provider);
+    if (this.modelRegistry === undefined)
+      throw new Error('Model listing requires an owning root registry');
+    return resolveAvailableModels(this.modelRegistry, provider);
   }
 
   listProviders(): string[] {
@@ -537,24 +804,31 @@ export class ProviderManager implements IProviderManager {
     return this.providers.get(name);
   }
 
+  readonly beginRoutingTrace: RoutingTraceStore['begin'] = (input) =>
+    this.routingTraces.begin(input);
+
+  /** Redacted trace of this manager's recent routed requests, oldest first. */
+  readRoutingRequests(): readonly RoutingRequestSnapshot[] {
+    return this.routingTraces.snapshot();
+  }
+
+  private bindRequestProvider(provider: IProvider): IProvider {
+    return bindProviderMediaAndFiles(
+      provider,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      this.config?.getTargetDir(),
+    );
+  }
+
   setTokenizerFactory(factory: RuntimeTokenizerFactory | undefined): void {
     this.injectedTokenizerFactory = factory;
   }
 
   getTokenizerFactory(): RuntimeTokenizerFactory | undefined {
-    if (this.injectedTokenizerFactory) {
-      return this.injectedTokenizerFactory;
-    }
-
-    try {
-      return this.config?.getTokenizerFactory();
-    } catch (error) {
-      logger.warn(
-        () =>
-          `Runtime tokenizer factory unavailable from config: ${String(error)}`,
-      );
-      return undefined;
-    }
+    return this.injectedTokenizerFactory;
   }
 
   getActiveProviderName(): string | undefined {
@@ -673,9 +947,9 @@ export class ProviderManager implements IProviderManager {
 
   /* @plan:PLAN-20251023-STATELESS-HARDENING.P06 */
   /* @requirement:REQ-SP4-004 */
-  prepareStatelessProviderInvocation(context?: ProviderRuntimeContext): void {
+  prepareStatelessProviderInvocation(): void {
     const stage = 'ProviderManager.prepareStatelessProviderInvocation';
-    const runtimeContext = context ?? this.runtime;
+    const runtimeContext = this.runtime;
 
     if (!runtimeContext) {
       throw new MissingProviderRuntimeError({
@@ -689,27 +963,7 @@ export class ProviderManager implements IProviderManager {
       });
     }
 
-    const invocationSettingsService = (
-      runtimeContext as { settingsService?: SettingsService | null }
-    ).settingsService;
-    if (
-      invocationSettingsService === null ||
-      invocationSettingsService === undefined
-    ) {
-      throw new MissingProviderRuntimeError({
-        providerKey: 'ProviderManager',
-        missingFields: ['settings'],
-        requirement: 'REQ-SP4-004',
-        stage,
-        metadata: {
-          runtimeId: runtimeContext.runtimeId,
-          hint: 'ProviderManager requires a SettingsService for stateless invocation.',
-        },
-      });
-    }
-
-    const resolvedConfig = runtimeContext.config ?? this.config;
-    if (!resolvedConfig) {
+    if (!this.config) {
       throw new MissingProviderRuntimeError({
         providerKey: 'ProviderManager',
         missingFields: ['config'],
@@ -735,12 +989,8 @@ export class ProviderManager implements IProviderManager {
 
     this.runtime = {
       ...runtimeContext,
-      settingsService: invocationSettingsService,
-      config: resolvedConfig,
       metadata: statelessMetadata,
     };
-    this.settingsService = asSettingsService(runtimeContext.settingsService);
-    this.config = resolvedConfig;
 
     for (const provider of this.providers.values()) {
       this.attachStatelessRuntimeMetadata(provider, statelessMetadata);

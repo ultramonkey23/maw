@@ -8,6 +8,8 @@
  * @see https://docs.mistral.ai/capabilities/function_calling
  * @issue #760
  */
+
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { describe, it, expect, beforeEach } from 'bun:test';
 import { OpenAIProvider } from './OpenAIProvider.js';
 import {
@@ -21,6 +23,10 @@ import type {
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
 import type OpenAI from 'openai';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 describe('OpenAIProvider Mistral API Compatibility @issue:760', () => {
   let _provider: OpenAIProvider;
@@ -36,13 +42,12 @@ describe('OpenAIProvider Mistral API Compatibility @issue:760', () => {
     settingsMap: Record<string, unknown> = {},
   ): NormalizedGenerateChatOptions =>
     ({
-      settings: {
-        get: (key: string) => settingsMap[key],
-      },
-      invocation: {
-        requestId: 'test-request',
-        timestamp: Date.now(),
-      },
+      invocation: createRuntimeInvocationContext({
+        fetch: requestFetch,
+        runtimeId: 'test-request',
+        providerName: 'openai',
+        ephemeralsSnapshot: settingsMap,
+      }),
       resolved: {
         model: 'mistral-large-latest',
         authToken: { token: 'test-token', type: 'api-key' },

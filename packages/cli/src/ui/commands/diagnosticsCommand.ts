@@ -6,16 +6,20 @@
  * @plan PLAN-20250909-TOKTRACK.P16
  * @requirement REQ-INT-001.3
  */
+import {
+  type GetLoadBalancerStatsOperation,
+  type GetLoadBalancerTokenAccountingOperation,
+  type GetRuntimeDiagnosticsSnapshotOperation,
+  type GetSessionTokenUsageOperation,
+} from '../contexts/RuntimeContext.js';
 
-import type {
-  SlashCommand,
-  CommandContext,
-  MessageActionReturn,
-} from './types.js';
+import type { SlashCommand, MessageActionReturn } from './types.js';
 import { CommandKind } from './types.js';
-import { getRuntimeApi } from '../contexts/RuntimeContext.js';
+
+import type { OAuthControl } from '../contexts/OAuthControlContext.js';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import type { Agent } from '@vybestack/llxprt-code-agents';
+import { appendRoutingDiagnostics } from './diagnosticsRouting.js';
+import type { ToolInfo } from '@vybestack/llxprt-code-agents';
 import path from 'node:path';
 import process from 'node:process';
 import {
@@ -26,10 +30,40 @@ import type {
   ExtendedLoadBalancerStats,
   TokenAccountingDiagnostics,
 } from '@vybestack/llxprt-code-providers';
-import { appendOAuthTokens } from './diagnosticsTokens.js';
 
-type RuntimeApi = ReturnType<typeof getRuntimeApi>;
-type RuntimeOAuthManager = ReturnType<RuntimeApi['maybeGetCliOAuthManager']>;
+interface DiagnosticStaticInfo {
+  readonly workingDirectory: string;
+  readonly debugMode: boolean;
+  readonly approvalMode: string;
+  readonly theme: string | undefined;
+  readonly defaultProfile: string | undefined;
+  readonly sandbox: unknown;
+  readonly ideMode: boolean;
+  readonly ideConnected: boolean;
+  readonly mcpServers: readonly string[];
+  readonly mcpServerCommand: string | undefined;
+  readonly userMemory: unknown;
+  readonly memoryFileCount: number;
+  readonly usageStatistics: boolean;
+}
+export interface DiagnosticsCommandReads {
+  readonly isConfigured: boolean;
+  readonly readSnapshot: GetRuntimeDiagnosticsSnapshotOperation;
+  readonly isOAuthAvailable: OAuthControl['isAvailable'];
+  readonly readSessionBucket: OAuthControl['getSessionBucket'];
+  readonly readFailoverBuckets: () => readonly string[];
+  readonly readCurrentBucket: () => string | undefined;
+  readonly readProviderName: () => string | undefined;
+  readonly readLoadBalancerStats: GetLoadBalancerStatsOperation;
+  readonly readTokenAccounting: GetLoadBalancerTokenAccountingOperation;
+  readonly readSessionTokens: GetSessionTokenUsageOperation;
+  readonly readStaticInfo: () => DiagnosticStaticInfo;
+  readonly listTools: () => readonly ToolInfo[];
+  readonly appendTokens: (
+    lines: string[],
+    logger: DebugLogger,
+  ) => Promise<void>;
+}
 
 interface RuntimeSessionTokenUsage {
   input: number;
@@ -38,73 +72,6 @@ interface RuntimeSessionTokenUsage {
   tool: number;
   thought: number;
   total: number;
-}
-
-interface BucketFailoverDiagnosticsHandler {
-  getBuckets: () => string[];
-  getCurrentBucket: () => string | undefined;
-  isEnabled: () => boolean;
-}
-
-function getBucketFailoverDiagnosticsHandler(
-  config: unknown,
-): BucketFailoverDiagnosticsHandler | undefined {
-  if (
-    config === null ||
-    typeof config !== 'object' ||
-    !('getBucketFailoverHandler' in config) ||
-    typeof (config as { getBucketFailoverHandler?: unknown })
-      .getBucketFailoverHandler !== 'function'
-  ) {
-    return undefined;
-  }
-
-  const handler = (
-    config as {
-      getBucketFailoverHandler: () => unknown;
-    }
-  ).getBucketFailoverHandler();
-  if (!isBucketFailoverHandler(handler)) {
-    return undefined;
-  }
-
-  return handler as BucketFailoverDiagnosticsHandler;
-}
-
-function isBucketFailoverHandler(handler: unknown): boolean {
-  if (handler === null || typeof handler !== 'object') {
-    return false;
-  }
-  const candidate = handler as {
-    getBuckets?: unknown;
-    getCurrentBucket?: unknown;
-    isEnabled?: unknown;
-  };
-  return (
-    typeof candidate.getBuckets === 'function' &&
-    typeof candidate.getCurrentBucket === 'function' &&
-    typeof candidate.isEnabled === 'function'
-  );
-}
-
-function isLoadBalancingProvider(provider: unknown): provider is {
-  getStats: () => ExtendedLoadBalancerStats;
-  getTokenAccountingDiagnostics?: () => TokenAccountingDiagnostics;
-} {
-  return (
-    provider !== null &&
-    typeof provider === 'object' &&
-    'getStats' in provider &&
-    typeof (provider as { getStats?: unknown }).getStats === 'function'
-  );
-}
-
-function supportsTokenAccountingDiagnostics(provider: {
-  getTokenAccountingDiagnostics?: () => TokenAccountingDiagnostics;
-}): provider is {
-  getTokenAccountingDiagnostics: () => TokenAccountingDiagnostics;
-} {
-  return typeof provider.getTokenAccountingDiagnostics === 'function';
 }
 
 interface OptionalDiagnosticField {
@@ -139,33 +106,36 @@ function isSessionTokenUsage(
 function appendProviderInfo(
   diagnostics: string[],
   providerName: string | undefined,
-  oauthMgr: RuntimeOAuthManager,
+  oauthAvailable: boolean,
+  readSessionBucket: OAuthControl['getSessionBucket'],
 ): void {
   diagnostics.push('## Provider Information');
   diagnostics.push(`- Active Provider: ${providerName ?? 'none'}`);
 
-  if (oauthMgr && providerName) {
-    const sessionBucket = oauthMgr.getSessionBucket(providerName);
+  if (oauthAvailable && providerName) {
+    const sessionBucket = readSessionBucket(providerName);
     diagnostics.push(`- OAuth Bucket: ${sessionBucket ?? 'default'}`);
   }
 }
 
 function appendFailoverInfo(
   diagnostics: string[],
-  config: NonNullable<CommandContext['services']['config']>,
+  reads: Pick<
+    DiagnosticsCommandReads,
+    'readFailoverBuckets' | 'readCurrentBucket'
+  >,
   providerName: string | undefined,
-  oauthMgr: RuntimeOAuthManager,
+  oauthAvailable: boolean,
 ): void {
-  const failoverHandler = getBucketFailoverDiagnosticsHandler(config);
-  if (failoverHandler === undefined) {
-    if (oauthMgr && providerName) {
+  const buckets = reads.readFailoverBuckets();
+  if (buckets.length === 0) {
+    if (oauthAvailable && providerName) {
       diagnostics.push(`- Bucket Failover: Not configured`);
     }
     return;
   }
-  const buckets = failoverHandler.getBuckets();
-  const currentBucket = failoverHandler.getCurrentBucket();
-  const isEnabled = failoverHandler.isEnabled();
+  const currentBucket = reads.readCurrentBucket();
+  const isEnabled = buckets.length > 1;
   diagnostics.push(`- Bucket Failover: ${isEnabled ? 'Enabled' : 'Disabled'}`);
   if (buckets.length === 0) {
     return;
@@ -198,13 +168,10 @@ function appendProfileDistribution(
 
 function appendTokenAccountingDiagnostics(
   diagnostics: string[],
-  runtimeApi: ReturnType<typeof getRuntimeApi>,
-  lbProvider: {
-    getTokenAccountingDiagnostics: () => TokenAccountingDiagnostics;
-  },
+  readSessionTokens: DiagnosticsCommandReads['readSessionTokens'],
+  tokenAccounting: TokenAccountingDiagnostics,
 ): void {
-  const tokenAccounting = lbProvider.getTokenAccountingDiagnostics();
-  const sessionTokens = runtimeApi.getSessionTokenUsage();
+  const sessionTokens = readSessionTokens();
   appendOptionalDiagnostics(diagnostics, [
     {
       label: 'Load Balancer Profile',
@@ -252,19 +219,20 @@ function appendTokenAccountingDiagnostics(
 function appendLoadBalancerStats(
   diagnostics: string[],
   logger: DebugLogger,
+  reads: Pick<
+    DiagnosticsCommandReads,
+    | 'readProviderName'
+    | 'readLoadBalancerStats'
+    | 'readTokenAccounting'
+    | 'readSessionTokens'
+  >,
 ): void {
-  const runtimeApi = getRuntimeApi();
-  const providerStatus = runtimeApi.getActiveProviderStatus();
-  if (providerStatus.providerName !== 'load-balancer') {
+  if (reads.readProviderName() !== 'load-balancer') {
     return;
   }
   try {
-    const providerManager = runtimeApi.getCliProviderManager();
-    const lbProvider = providerManager.getProviderByName('load-balancer');
-    if (!isLoadBalancingProvider(lbProvider)) {
-      return;
-    }
-    const lbStats = lbProvider.getStats();
+    const lbStats = reads.readLoadBalancerStats();
+    if (lbStats === undefined) return;
     diagnostics.push('\n## Load Balancer Stats');
     diagnostics.push(
       '_Note: "Current Profile" above is runtime profile state (the profile loaded by the CLI); "Load Balancer Profile" below is provider stats/config state (reported by the load-balancer provider). They commonly share the same value._',
@@ -279,9 +247,17 @@ function appendLoadBalancerStats(
     diagnostics.push(`- Active Model: ${lbStats.lastSelectedModel ?? 'none'}`);
     diagnostics.push(`- Total Requests: ${lbStats.totalRequests}`);
     appendProfileDistribution(diagnostics, lbStats);
+    diagnostics.push(
+      '_Active Sub-Profile and Profile Distribution describe which member was selected, not what was sent. See Routing Diagnostics for dispatch._',
+    );
 
-    if (supportsTokenAccountingDiagnostics(lbProvider)) {
-      appendTokenAccountingDiagnostics(diagnostics, runtimeApi, lbProvider);
+    const accounting = reads.readTokenAccounting();
+    if (accounting !== undefined) {
+      appendTokenAccountingDiagnostics(
+        diagnostics,
+        reads.readSessionTokens,
+        accounting,
+      );
     }
   } catch (error) {
     logger.debug(
@@ -365,35 +341,34 @@ function appendDumpContextInfo(
   ephemeralSettings: Record<string, unknown>,
 ): void {
   const dumpcontextSetting = ephemeralSettings['dumpcontext'];
-  const dumpcontextFallback =
-    ephemeralSettings['dumponerror'] === 'enabled' ? 'error' : 'off';
   const dumpcontextMode =
-    typeof dumpcontextSetting === 'string' && dumpcontextSetting.length > 0
+    typeof dumpcontextSetting === 'string' &&
+    ['off', 'error', 'on'].includes(dumpcontextSetting)
       ? dumpcontextSetting
-      : dumpcontextFallback;
-  if (dumpcontextMode !== 'off') {
-    diagnostics.push(`\n## Context Dumping`);
-    diagnostics.push(`- Mode: ${dumpcontextMode}`);
-    diagnostics.push(
-      `- Dump Directory: ${path.join(Storage.getGlobalCacheDir(), 'dumps')}`,
-    );
+      : 'off';
+  diagnostics.push(`\n## Context Dumping`);
+  diagnostics.push(`- Mode: ${dumpcontextMode}`);
+  diagnostics.push(
+    `- Dump Directory: ${path.join(Storage.getGlobalCacheDir(), 'dumps')}`,
+  );
+  const maxBytes = ephemeralSettings['dump-retention-max-bytes'];
+  const maxAgeDays = ephemeralSettings['dump-retention-max-age-days'];
+  if (typeof maxBytes === 'number' && typeof maxAgeDays === 'number') {
+    diagnostics.push(`- Retention: ${maxBytes} bytes, ${maxAgeDays} days`);
   }
 }
 
 function appendStaticSections(
   diagnostics: string[],
-  config: NonNullable<CommandContext['services']['config']>,
-  settings: CommandContext['services']['settings'],
+  info: DiagnosticStaticInfo,
   ephemeralSettings: Record<string, unknown>,
 ): void {
   diagnostics.push('\n## System Information');
   diagnostics.push(`- Platform: ${process.platform}`);
   diagnostics.push(`- Node Version: ${process.version}`);
-  diagnostics.push(`- Working Directory: ${process.cwd()}`);
-  diagnostics.push(
-    `- Debug Mode: ${config.getDebugMode() ? 'Enabled' : 'Disabled'}`,
-  );
-  diagnostics.push(`- Approval Mode: ${config.getApprovalMode()}`);
+  diagnostics.push(`- Working Directory: ${info.workingDirectory}`);
+  diagnostics.push(`- Debug Mode: ${info.debugMode ? 'Enabled' : 'Disabled'}`);
+  diagnostics.push(`- Approval Mode: ${info.approvalMode}`);
 
   diagnostics.push('\n## Compression');
   const compressionThreshold =
@@ -405,49 +380,43 @@ function appendStaticSections(
   );
 
   diagnostics.push('\n## Settings');
-  const { merged } = settings;
-  diagnostics.push(`- Theme: ${merged.ui.theme ?? 'default'}`);
-  diagnostics.push(`- Default Profile: ${merged.defaultProfile ?? 'none'}`);
-  diagnostics.push(`- Sandbox: ${merged.sandbox ?? 'disabled'}`);
+  diagnostics.push(`- Theme: ${info.theme ?? 'default'}`);
+  diagnostics.push(`- Default Profile: ${info.defaultProfile ?? 'none'}`);
+  diagnostics.push(`- Sandbox: ${info.sandbox ?? 'disabled'}`);
 
   diagnostics.push('\n## IDE Integration');
-  diagnostics.push(
-    `- IDE Mode: ${config.getIdeMode() ? 'Enabled' : 'Disabled'}`,
-  );
-  const ideClient = config.getIdeClient();
+  diagnostics.push(`- IDE Mode: ${info.ideMode ? 'Enabled' : 'Disabled'}`);
+  const ideClient = info.ideConnected;
   diagnostics.push(`- IDE Client: ${ideClient ? 'Connected' : 'Offline'}`);
 
   diagnostics.push('\n## MCP (Model Context Protocol)');
-  const mcpServers = config.getMcpServers();
-  if (mcpServers && Object.keys(mcpServers).length > 0) {
-    diagnostics.push(`- MCP Servers: ${Object.keys(mcpServers).join(', ')}`);
+  const mcpServers = info.mcpServers;
+  if (mcpServers.length > 0) {
+    diagnostics.push(`- MCP Servers: ${mcpServers.join(', ')}`);
   } else {
     diagnostics.push('- MCP Servers: None configured');
   }
-  const mcpServerCommand = config.getMcpServerCommand();
+  const mcpServerCommand = info.mcpServerCommand;
   diagnostics.push(`- MCP Server Command: ${mcpServerCommand ?? 'not set'}`);
 
   diagnostics.push('\n## Memory/Context');
-  const userMemory = config.getUserMemory();
+  const userMemory = info.userMemory;
   const userMemoryText =
     typeof userMemory === 'string' && userMemory.length > 0
       ? `${userMemory.length} characters`
       : 'Not loaded';
   diagnostics.push(`- User Memory: ${userMemoryText}`);
-  diagnostics.push(`- Context Files: ${config.getLlxprtMdFileCount()} files`);
+  diagnostics.push(`- Context Files: ${info.memoryFileCount} files`);
 }
 
 function appendToolsAndTelemetry(
   diagnostics: string[],
-  agent: Agent | null,
-  settings: CommandContext['services']['settings'],
+  listTools: () => readonly ToolInfo[],
+  usageStatistics: boolean,
 ): void {
   diagnostics.push('\n## Tools');
   try {
-    if (!agent) {
-      throw new Error('agent not available');
-    }
-    const tools = agent.tools.list();
+    const tools = listTools();
     diagnostics.push(`- Available Tools: ${tools.length}`);
     const toolNames = tools.map((t) => t.name).slice(0, 10);
     if (toolNames.length > 0) {
@@ -459,90 +428,106 @@ function appendToolsAndTelemetry(
 
   diagnostics.push('\n## Telemetry');
   diagnostics.push(
-    `- Usage Statistics: ${settings.merged.ui.usageStatisticsEnabled === true ? 'Enabled' : 'Disabled'}`,
+    `- Usage Statistics: ${usageStatistics ? 'Enabled' : 'Disabled'}`,
   );
 }
 
-export const diagnosticsCommand: SlashCommand = {
-  name: 'diagnostics',
-  description: 'show current configuration and diagnostic information',
-  kind: CommandKind.BUILT_IN,
-  action: async (context: CommandContext): Promise<MessageActionReturn> => {
-    try {
-      const config = context.services.config;
-      const settings = context.services.settings;
-      const logger = new DebugLogger('llxprt:ui:diagnostics');
+function appendModelParameters(
+  diagnostics: string[],
+  modelParams: Readonly<Record<string, unknown>>,
+): void {
+  diagnostics.push('\n## Model Parameters');
+  if (Object.keys(modelParams).length === 0) {
+    diagnostics.push('- No custom model parameters set');
+  } else {
+    for (const [key, value] of Object.entries(modelParams)) {
+      diagnostics.push(`- ${key}: ${JSON.stringify(value)}`);
+    }
+  }
+}
 
-      if (!config) {
+export function createDiagnosticsCommand(
+  reads: DiagnosticsCommandReads,
+): SlashCommand {
+  return {
+    name: 'diagnostics',
+    description: 'show current configuration and diagnostic information',
+    kind: CommandKind.BUILT_IN,
+    action: async (): Promise<MessageActionReturn> => {
+      try {
+        const logger = new DebugLogger('llxprt:ui:diagnostics');
+
+        if (!reads.isConfigured) {
+          return {
+            type: 'message',
+            messageType: 'error',
+            content: 'Configuration not available',
+          };
+        }
+
+        const snapshot = reads.readSnapshot();
+        let oauthAvailable = false;
+        try {
+          oauthAvailable = reads.isOAuthAvailable();
+        } catch (oauthError) {
+          logger.debug(
+            () =>
+              `[diagnostics] Failed to retrieve OAuth manager: ${oauthError instanceof Error ? oauthError.message : String(oauthError)}`,
+          );
+        }
+        logger.debug(
+          () =>
+            `[diagnostics] snapshot provider=${snapshot.providerName ?? 'unknown'}`,
+        );
+        const diagnostics: string[] = ['# LLxprt Diagnostics\n'];
+
+        appendProviderInfo(
+          diagnostics,
+          snapshot.providerName ?? undefined,
+          oauthAvailable,
+          reads.readSessionBucket,
+        );
+        diagnostics.push(`- Current Model: ${snapshot.modelName ?? 'unknown'}`);
+        diagnostics.push(
+          `- Current Profile: ${snapshot.profileName ?? 'none'}`,
+        );
+        diagnostics.push(`- API Key: unavailable via runtime helpers`);
+
+        appendFailoverInfo(
+          diagnostics,
+          reads,
+          snapshot.providerName ?? undefined,
+          oauthAvailable,
+        );
+        appendLoadBalancerStats(diagnostics, logger, reads);
+        appendRoutingDiagnostics(diagnostics, snapshot.routingRequests);
+
+        appendModelParameters(diagnostics, snapshot.modelParams);
+
+        const ephemeralSettings = snapshot.ephemeralSettings;
+        appendEphemeralSettings(diagnostics, ephemeralSettings, logger);
+        appendDumpContextInfo(diagnostics, ephemeralSettings);
+        const info = reads.readStaticInfo();
+        appendStaticSections(diagnostics, info, ephemeralSettings);
+        appendToolsAndTelemetry(
+          diagnostics,
+          reads.listTools,
+          info.usageStatistics,
+        );
+        await reads.appendTokens(diagnostics, logger);
+
+        return {
+          type: 'message',
+          messageType: 'info',
+          content: diagnostics.join('\n'),
+        };
+      } catch (error) {
         return {
           type: 'message',
           messageType: 'error',
-          content: 'Configuration not available',
+          content: `Failed to generate diagnostics: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
-
-      const runtimeApi = getRuntimeApi();
-      const snapshot = runtimeApi.getRuntimeDiagnosticsSnapshot();
-      let runtimeOAuthManager: RuntimeOAuthManager = null;
-      try {
-        runtimeOAuthManager = runtimeApi.maybeGetCliOAuthManager();
-      } catch (oauthError) {
-        logger.debug(
-          () =>
-            `[diagnostics] Failed to retrieve OAuth manager: ${oauthError instanceof Error ? oauthError.message : String(oauthError)}`,
-        );
-      }
-      logger.debug(
-        () =>
-          `[diagnostics] snapshot provider=${snapshot.providerName ?? 'unknown'}`,
-      );
-      const diagnostics: string[] = ['# LLxprt Diagnostics\n'];
-
-      appendProviderInfo(
-        diagnostics,
-        snapshot.providerName ?? undefined,
-        runtimeOAuthManager,
-      );
-      diagnostics.push(`- Current Model: ${snapshot.modelName ?? 'unknown'}`);
-      diagnostics.push(`- Current Profile: ${snapshot.profileName ?? 'none'}`);
-      diagnostics.push(`- API Key: unavailable via runtime helpers`);
-
-      appendFailoverInfo(
-        diagnostics,
-        config,
-        snapshot.providerName ?? undefined,
-        runtimeOAuthManager,
-      );
-      appendLoadBalancerStats(diagnostics, logger);
-
-      diagnostics.push('\n## Model Parameters');
-      const modelParams = snapshot.modelParams;
-      if (Object.keys(modelParams).length === 0) {
-        diagnostics.push('- No custom model parameters set');
-      } else {
-        for (const [key, value] of Object.entries(modelParams)) {
-          diagnostics.push(`- ${key}: ${JSON.stringify(value)}`);
-        }
-      }
-
-      const ephemeralSettings = snapshot.ephemeralSettings;
-      appendEphemeralSettings(diagnostics, ephemeralSettings, logger);
-      appendDumpContextInfo(diagnostics, ephemeralSettings);
-      appendStaticSections(diagnostics, config, settings, ephemeralSettings);
-      appendToolsAndTelemetry(diagnostics, context.services.agent, settings);
-      await appendOAuthTokens(diagnostics, logger);
-
-      return {
-        type: 'message',
-        messageType: 'info',
-        content: diagnostics.join('\n'),
-      };
-    } catch (error) {
-      return {
-        type: 'message',
-        messageType: 'error',
-        content: `Failed to generate diagnostics: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
-};
+    },
+  };
+}

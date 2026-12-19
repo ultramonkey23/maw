@@ -3,51 +3,50 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+/**
+ * @license
+ * Copyright 2025 Vybestack LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
+import type { TaskExecutionPolicy } from '@vybestack/llxprt-code-core/session/session-settings-policies.js';
+import type { ToolGovernance } from '@vybestack/llxprt-code-tools';
+import type { TaskLaunchOwner } from '../session/task-launch-owner.js';
+
+import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import { ContextState } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
+import type { ToolSelection } from '@vybestack/llxprt-code-tools';
 import {
   BaseDeclarativeTool,
   BaseToolInvocation,
   Kind,
-  type ToolResult,
-  type LiveOutputUpdate,
   type IToolMessageBus,
+  type LiveOutputUpdate,
+  type ToolResult,
 } from '@vybestack/llxprt-code-tools';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import {
-  SubagentOrchestrator,
-  type SubagentLaunchRequest,
-} from '../core/subagentOrchestrator.js';
-import type { SubAgentScope } from '../core/subagent.js';
-import { ContextState } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import type { SubagentSchedulerFactory } from '../core/subagentScheduler.js';
-import type { SubagentManager } from '@vybestack/llxprt-code-core/config/subagentManager.js';
-import type { ProfileManager } from '@vybestack/llxprt-code-settings';
-import type { ToolRegistry } from '@vybestack/llxprt-code-tools';
-import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import type { AsyncTaskManager } from '@vybestack/llxprt-code-core/services/asyncTaskManager.js';
-import type { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 import {
   requireEffectiveTimeoutSeconds,
-  validateTimeoutSeconds,
   type TimeoutResolution,
 } from '@vybestack/llxprt-code-tools/utils/timeoutResolution.js';
+import type { AgentDisplayCallbacks } from '../api/agent.js';
+import type {
+  ChildTaskRun,
+  SubagentOrchestrator,
+} from '../core/subagentOrchestrator.js';
+import { type SubagentLaunchRequest } from '../core/subagentOrchestrator.js';
 import {
+  TASK_TIMEOUT_DEFAULT_SETTING,
+  TASK_TIMEOUT_MAX_SETTING,
   createAbortState,
   createTimeoutControllers,
   isAbortError as isAbortErrorHelper,
   isTimeoutError as isTimeoutErrorHelper,
-  TASK_TIMEOUT_DEFAULT_SETTING,
-  TASK_TIMEOUT_MAX_SETTING,
   type TimeoutControllers,
 } from './taskAbortHelpers.js';
-import {
-  buildGovernedToolWhitelist,
-  filterExcludedFromWhitelist,
-  normalizeTaskParams,
-  validateCanonicalTaskParamSpellings,
-  validateOutputParams,
-  type TaskToolInvocationParams,
-} from './taskToolGovernance.js';
+import { executeAsyncTask } from './taskAsyncExecution.js';
+import { startTaskHeartbeat, type TaskHeartbeat } from './taskHeartbeat.js';
 import {
   attachTimeoutMetadata,
   createCancelledResult,
@@ -56,28 +55,18 @@ import {
   formatSuccessContent,
   formatSuccessDisplay,
 } from './taskResultHelpers.js';
-import { executeAsyncTask } from './taskAsyncExecution.js';
-import { startTaskHeartbeat, type TaskHeartbeat } from './taskHeartbeat.js';
-import { setupTaskStreaming } from './taskStreaming.js';
 import { taskToolSchema } from './taskSchema.js';
+import { setupTaskStreaming } from './taskStreaming.js';
+import {
+  buildGovernedToolWhitelist,
+  filterExcludedFromWhitelist,
+  normalizeTaskParams,
+  validateCanonicalTaskParamSpellings,
+  validateTaskParamValues,
+  type TaskToolInvocationParams,
+} from './taskToolGovernance.js';
 
 const taskLogger = new DebugLogger('llxprt:task');
-
-/**
- * Boundary-validates a config accessor whose static type declares it required
- * but whose runtime value may be absent (partial mocks / lightweight configs).
- * Uses `typeof === 'function'` so the guard is real without tripping
- * `@typescript-eslint/no-unnecessary-condition`.
- */
-function resolveOptionalConfigMethod<T>(
-  config: Config,
-  methodName: 'getProfileManager' | 'getSubagentManager',
-): T | undefined {
-  const fn = (config as unknown as Record<string, unknown>)[methodName];
-  return typeof fn === 'function'
-    ? (fn as (this: Config) => T).call(config)
-    : undefined;
-}
 
 export interface TaskToolParams {
   subagent_name?: string;
@@ -93,19 +82,14 @@ export interface TaskToolParams {
 }
 
 export interface TaskToolDependencies {
-  /**
-   * Required session/runtime MessageBus threaded into the
-   * SubagentOrchestrator so non-interactive subagent tool execution can satisfy
-   * Config.getOrCreateScheduler's explicit MessageBus dependency
-   * (Issue #2312).
-   */
-  messageBus: MessageBus;
-  orchestratorFactory?: (messageBus: MessageBus) => SubagentOrchestrator;
-  profileManager?: ProfileManager;
-  subagentManager?: SubagentManager;
-  schedulerFactoryProvider?: () => SubagentSchedulerFactory | undefined;
-  isInteractiveEnvironment?: () => boolean;
-  getAsyncTaskManager?: () => AsyncTaskManager | undefined;
+  readonly launchChild: SubagentOrchestrator['launch'];
+  readonly readTaskPolicy: () => TaskExecutionPolicy;
+  readonly readGovernance: () => ToolGovernance;
+  readonly toolRegistry?: ToolSelection;
+  readonly messageBus: MessageBus;
+  readonly openChildDisplay?: () => AgentDisplayCallbacks;
+  readonly isInteractiveEnvironment?: () => boolean;
+  readonly taskLaunchOwner?: TaskLaunchOwner;
 }
 function launchRequestName(
   launchResult: Awaited<ReturnType<SubagentOrchestrator['launch']>>,
@@ -114,11 +98,13 @@ function launchRequestName(
 }
 
 interface TaskToolInvocationDeps {
-  createOrchestrator: () => SubagentOrchestrator;
-  getToolRegistry?: () => ToolRegistry | undefined;
-  getSchedulerFactory?: () => SubagentSchedulerFactory | undefined;
+  readTaskPolicy: () => TaskExecutionPolicy;
+  readGovernance: () => ToolGovernance;
+  launchChild: SubagentOrchestrator['launch'];
+  getToolRegistry?: () => ToolSelection | undefined;
+  openChildDisplay?: () => AgentDisplayCallbacks;
   isInteractiveEnvironment?: () => boolean;
-  getAsyncTaskManager?: () => AsyncTaskManager | undefined;
+  taskLaunchOwner?: TaskLaunchOwner;
 }
 
 class TaskToolInvocation extends BaseToolInvocation<
@@ -141,9 +127,13 @@ class TaskToolInvocation extends BaseToolInvocation<
 
   private buildGovernedToolWhitelist(
     candidateTools: string[] | undefined,
-    registry: ToolRegistry,
+    registry: ToolSelection,
   ): string[] | undefined {
-    return buildGovernedToolWhitelist(candidateTools, registry, this.config);
+    return buildGovernedToolWhitelist(
+      candidateTools,
+      registry,
+      this.deps.readGovernance(),
+    );
   }
 
   private filterExcludedFromWhitelist(
@@ -255,7 +245,7 @@ class TaskToolInvocation extends BaseToolInvocation<
     }
 
     const controllers = createTimeoutControllers(
-      this.config,
+      this.deps.readTaskPolicy(),
       signal,
       this.params.timeout_seconds,
     );
@@ -283,29 +273,11 @@ class TaskToolInvocation extends BaseToolInvocation<
       return createCancelledResult('Task execution aborted before launch.');
     }
 
-    let orchestrator: SubagentOrchestrator;
-    try {
-      orchestrator = this.deps.createOrchestrator();
-    } catch (error) {
-      taskLogger.warn(
-        () =>
-          `Failed to create orchestrator for '${this.normalized.subagentName}': ${error instanceof Error ? error.message : String(error)}`,
-      );
-      signal.removeEventListener('abort', onUserAbort);
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-      }
-      return createErrorResult(
-        error,
-        'Task tool could not initialize subagent orchestrator.',
-      );
-    }
-
     const launchRequest = this.createLaunchRequest(timeoutMs);
     taskLogger.debug(() => `Launching subagent '${launchRequest.name}'`);
 
     return this.launchSubagent(
-      orchestrator,
+      this.deps.launchChild,
       launchRequest,
       signal,
       timeoutController,
@@ -317,7 +289,7 @@ class TaskToolInvocation extends BaseToolInvocation<
   }
 
   private async launchSubagent(
-    orchestrator: SubagentOrchestrator,
+    launchChild: SubagentOrchestrator['launch'],
     launchRequest: SubagentLaunchRequest,
     signal: AbortSignal,
     timeoutController: AbortController,
@@ -341,7 +313,7 @@ class TaskToolInvocation extends BaseToolInvocation<
     }
 
     const launchResult = await this.attemptLaunch(
-      orchestrator,
+      launchChild,
       launchRequest,
       signal,
       timeoutController,
@@ -385,7 +357,7 @@ class TaskToolInvocation extends BaseToolInvocation<
   }
 
   private async attemptLaunch(
-    orchestrator: SubagentOrchestrator,
+    launchChild: SubagentOrchestrator['launch'],
     launchRequest: SubagentLaunchRequest,
     signal: AbortSignal,
     timeoutController: AbortController,
@@ -404,10 +376,7 @@ class TaskToolInvocation extends BaseToolInvocation<
       | Awaited<ReturnType<SubagentOrchestrator['launch']>>
       | undefined;
     try {
-      launchResult = await orchestrator.launch(
-        launchRequest,
-        timeoutController.signal,
-      );
+      launchResult = await launchChild(launchRequest, timeoutController.signal);
       abortState.setLaunchResult(launchResult);
       if (signal.aborted) {
         const scopeCandidate = launchResult.scope as
@@ -553,7 +522,7 @@ class TaskToolInvocation extends BaseToolInvocation<
   private setupStreaming(
     launchResult: Awaited<ReturnType<SubagentOrchestrator['launch']>>,
     agentId: string,
-    scope: SubAgentScope,
+    scope: ChildTaskRun,
     updateOutput?: (update: LiveOutputUpdate) => void,
   ): { emitClosingSubagentTag: () => void; heartbeat: TaskHeartbeat } {
     const subagentName =
@@ -568,17 +537,16 @@ class TaskToolInvocation extends BaseToolInvocation<
   }
 
   private async runSubagent(
-    scope: SubAgentScope,
+    scope: ChildTaskRun,
     contextState: ContextState,
   ): Promise<void> {
     const environmentInteractive =
       this.deps.isInteractiveEnvironment?.() ?? true;
 
     if (environmentInteractive && typeof scope.runInteractive === 'function') {
-      const schedulerFactory = this.deps.getSchedulerFactory?.();
-      const interactiveOptions = schedulerFactory
-        ? { schedulerFactory }
-        : undefined;
+      const interactiveOptions = {
+        displayCallbacks: this.deps.openChildDisplay?.(),
+      };
       await scope.runInteractive(contextState, interactiveOptions);
     } else {
       await scope.runNonInteractive(contextState);
@@ -591,7 +559,7 @@ class TaskToolInvocation extends BaseToolInvocation<
     timeoutController: AbortController,
     resolution: TimeoutResolution,
     agentId: string,
-    scope: SubAgentScope,
+    scope: ChildTaskRun,
     teardown: () => Promise<void>,
     abortedState: { aborted: boolean; timedOut: boolean },
   ): Promise<ToolResult> {
@@ -627,7 +595,7 @@ class TaskToolInvocation extends BaseToolInvocation<
   }
 
   private async handleExecutionResult(
-    scope: SubAgentScope,
+    scope: ChildTaskRun,
     agentId: string,
     signal: AbortSignal,
     timeoutController: AbortController,
@@ -701,12 +669,13 @@ class TaskToolInvocation extends BaseToolInvocation<
     return executeAsyncTask(
       {
         config: this.config,
+        readTaskPolicy: this.deps.readTaskPolicy,
         normalized: this.normalized,
         params: this.params,
-        createOrchestrator: () => this.deps.createOrchestrator(),
-        getAsyncTaskManager: this.deps.getAsyncTaskManager,
+        launchChild: this.deps.launchChild,
+        taskLaunchOwner: this.deps.taskLaunchOwner,
         isInteractiveEnvironment: this.deps.isInteractiveEnvironment,
-        getSchedulerFactory: this.deps.getSchedulerFactory,
+        openChildDisplay: this.deps.openChildDisplay,
         buildLaunchRequest: (timeoutMs?: number) =>
           this.createLaunchRequest(timeoutMs),
         buildContextState: () => this.buildContextState(),
@@ -756,7 +725,20 @@ export class TaskTool extends BaseDeclarativeTool<TaskToolParams, ToolResult> {
       messageBus,
     );
     this.config = config;
+    if (dependencies?.launchChild === undefined)
+      throw new Error('Task tool requires a bound child launch operation.');
     this.dependencies = { ...dependencies, messageBus };
+  }
+
+  withChildDisplay(
+    openChildDisplay: () => AgentDisplayCallbacks,
+    taskLaunchOwner?: TaskLaunchOwner,
+  ): TaskTool {
+    return new TaskTool(this.config, {
+      ...this.dependencies,
+      openChildDisplay,
+      taskLaunchOwner,
+    });
   }
 
   override validateToolParams(params: TaskToolParams): string | null {
@@ -770,33 +752,7 @@ export class TaskTool extends BaseDeclarativeTool<TaskToolParams, ToolResult> {
   protected override validateToolParamValues(
     params: TaskToolParams,
   ): string | null {
-    const spellingError = validateCanonicalTaskParamSpellings(params);
-    if (spellingError !== null) {
-      return spellingError;
-    }
-    const subagentName = params.subagent_name;
-    if (!subagentName || subagentName.trim().length === 0) {
-      return 'Task tool requires a subagent_name.';
-    }
-
-    const goalPrompt = params.goal_prompt;
-    if (!goalPrompt || goalPrompt.trim().length === 0) {
-      return 'Task tool requires a goal_prompt describing the assignment.';
-    }
-
-    if (params.max_turns !== undefined) {
-      const maxTurns = params.max_turns;
-      if (!Number.isInteger(maxTurns) || (maxTurns !== -1 && maxTurns < 1)) {
-        return 'Task tool max_turns must be a positive integer or -1 for unlimited.';
-      }
-    }
-
-    const timeoutError = validateTimeoutSeconds(params.timeout_seconds);
-    if (timeoutError !== null) {
-      return timeoutError;
-    }
-
-    return validateOutputParams(params);
+    return validateTaskParamValues(params);
   }
 
   protected createInvocation(
@@ -808,24 +764,21 @@ export class TaskTool extends BaseDeclarativeTool<TaskToolParams, ToolResult> {
         'TaskTool requires a concrete session/runtime MessageBus to build an invocation.',
       );
     }
-    const coreSchedulerMessageBus = this.dependencies.messageBus;
     const normalized = this.normalizeParams(params);
     return new TaskToolInvocation(
       this.config,
       params,
       normalized,
       {
-        createOrchestrator: () =>
-          this.ensureOrchestrator(coreSchedulerMessageBus),
-        getToolRegistry:
-          typeof this.config.getToolRegistry === 'function'
-            ? () => this.config.getToolRegistry()
-            : undefined,
-        getSchedulerFactory: this.dependencies.schedulerFactoryProvider,
+        launchChild: this.dependencies.launchChild,
+        readTaskPolicy: this.dependencies.readTaskPolicy,
+        readGovernance: this.dependencies.readGovernance,
+        getToolRegistry: () => this.dependencies.toolRegistry,
+        openChildDisplay: this.dependencies.openChildDisplay,
         isInteractiveEnvironment:
           this.dependencies.isInteractiveEnvironment ??
           (() => this.config.isInteractive()),
-        getAsyncTaskManager: this.dependencies.getAsyncTaskManager,
+        taskLaunchOwner: this.dependencies.taskLaunchOwner,
       },
       toolMessageBus,
     );
@@ -833,31 +786,5 @@ export class TaskTool extends BaseDeclarativeTool<TaskToolParams, ToolResult> {
 
   private normalizeParams(params: TaskToolParams): TaskToolInvocationParams {
     return normalizeTaskParams(params);
-  }
-
-  private ensureOrchestrator(messageBus: MessageBus): SubagentOrchestrator {
-    if (this.dependencies.orchestratorFactory) {
-      return this.dependencies.orchestratorFactory(messageBus);
-    }
-
-    const profileManager =
-      this.dependencies.profileManager ??
-      resolveOptionalConfigMethod(this.config, 'getProfileManager');
-    const subagentManager =
-      this.dependencies.subagentManager ??
-      resolveOptionalConfigMethod(this.config, 'getSubagentManager');
-
-    if (!profileManager || !subagentManager) {
-      throw new Error(
-        'Task tool requires profile and subagent managers to be configured.',
-      );
-    }
-
-    return new SubagentOrchestrator({
-      subagentManager,
-      profileManager,
-      foregroundConfig: this.config,
-      messageBus,
-    });
   }
 }

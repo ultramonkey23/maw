@@ -16,46 +16,34 @@
  * functionResponse parts → feed back → repeat until the model stops requesting
  * tools. Cancellation via AbortSignal cleanly tears down the scheduler.
  *
- * Two injection points:
- *  - **Policy**: `config` carries the `PolicyEngine` and `ApprovalMode`. Pure
- *    engine logic — never touches UI. ALLOW/DENY are resolved synchronously
- *    inside the scheduler's ConfirmationCoordinator.
- *  - **Approval**: the optional `approvalHandler`, invoked only when policy
- *    returns `ASK_USER`. It resolves an {@link ApprovalResult} (outcome +
- *    optional payload) which the loop forwards back over the confirmation bus.
+ * Model streaming and tool-history writes are bound to the admitted client by
+ * the session execution owner. The loop only consumes those operations and
+ * small session/budget reads.
  *
- * Bus-native: when an `approvalHandler` is provided the loop subscribes to
- * `MessageBusType.TOOL_CONFIRMATION_REQUEST` and replies via
- * `messageBus.respondToConfirmation`. If no `approvalHandler` is provided,
- * headless callers should use a non-asking policy. An ASK_USER decision in
- * non-interactive mode is returned to the model as a safe tool error rather
- * than executing unapproved tools.
+ * The tool execution owner acquires the confirmation subscription and admits
+ * tool-call IDs through its scheduling leases. It forwards ASK_USER decisions
+ * to the bound approval handler and rejects late replies after retirement.
+ * Without an approval handler, headless callers should use a non-asking
+ * policy; unsatisfiable confirmation requests remain safe tool errors.
  */
 
 import { randomUUID } from 'node:crypto';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
 import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { AgentMessageInput } from '@vybestack/llxprt-code-core/llm-types/index.js';
+import type { AgentChatRecordingExecution } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import { iContentFromAgentMessageInput } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import {
   AgentEventType,
   type ToolCallRequestInfo,
 } from '@vybestack/llxprt-code-core/core/turn.js';
 import type { CompletedToolCall } from '@vybestack/llxprt-code-core/scheduler/types.js';
-import type { SchedulerHandle } from '@vybestack/llxprt-code-core/session/sessionExecutionServices.js';
-import {
-  MessageBusType,
-  type ToolConfirmationRequest,
-} from '@vybestack/llxprt-code-core/confirmation-bus/types.js';
-import { ToolConfirmationOutcome } from '@vybestack/llxprt-code-tools/types/tool-confirmation-types.js';
+import type { SchedulerLease } from '../../session/sessionSchedulerOwner.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import type { AgenticLoopEvent, AgenticLoopOptions } from './types.js';
 import { AgenticEventQueue } from './agenticEventQueue.js';
-import {
-  buildToolResponses,
-  classifyCompletedTools,
-  recordCancelledToolHistory,
-  recordCompletedToolHistory,
-} from './loopHelpers.js';
+import { buildToolResponses, classifyCompletedTools } from './loopHelpers.js';
+import { isRefusalFinishReason } from '../../refusal/refusalDetection.js';
 
 const logger = new DebugLogger('llxprt:agents:agentic-loop');
 
@@ -155,13 +143,18 @@ function wrapCompletionTask(
 }
 
 export class AgenticLoop {
-  private readonly agentClient: AgenticLoopOptions['agentClient'];
+  private readonly streamModel: AgenticLoopOptions['streamModel'];
+  private readonly recordToolHistory: AgenticLoopOptions['recordToolHistory'];
   private readonly config: AgenticLoopOptions['config'];
-  private readonly messageBus: AgenticLoopOptions['messageBus'];
-  private readonly approvalHandler?: AgenticLoopOptions['approvalHandler'];
-  private readonly interactiveMode: boolean;
+  private readonly tools: AgenticLoopOptions['tools'];
   private readonly displayCallbacks: AgenticLoopOptions['displayCallbacks'];
-  private readonly ownedToolCallIds = new Set<string>();
+  private retired = false;
+
+  retire(): void {
+    this.retired = true;
+    this.tools.retire();
+  }
+
   private promptCount = 0;
   private isRunning = false;
   /**
@@ -172,11 +165,10 @@ export class AgenticLoop {
   private pendingSteer: string[] = [];
 
   constructor(options: AgenticLoopOptions) {
-    this.agentClient = options.agentClient;
+    this.streamModel = options.streamModel;
+    this.recordToolHistory = options.recordToolHistory;
     this.config = options.config;
-    this.messageBus = options.messageBus;
-    this.approvalHandler = options.approvalHandler;
-    this.interactiveMode = options.interactiveMode ?? false;
+    this.tools = options.tools;
     this.displayCallbacks = options.displayCallbacks;
   }
 
@@ -200,6 +192,7 @@ export class AgenticLoop {
    * should queue it for the next turn instead.
    */
   injectSteer(text: string): void {
+    if (this.retired) throw new Error('Agent loop is retired');
     if (!this.isRunning) {
       return;
     }
@@ -242,63 +235,6 @@ export class AgenticLoop {
   }
 
   /**
-   * @requirement REQ-LOOP-002
-   * Subscribe to confirmation requests on the bus and forward them to the
-   * injected approval handler, replying via `respondToConfirmation`. Returns
-   * an unsubscribe function. No-op when no approvalHandler was provided.
-   */
-  private wireApprovalHandler(): () => void {
-    if (!this.approvalHandler) {
-      return () => {};
-    }
-    const handler = this.approvalHandler;
-    const bus = this.messageBus;
-    let active = true;
-    const unsubscribe = bus.subscribe<ToolConfirmationRequest>(
-      MessageBusType.TOOL_CONFIRMATION_REQUEST,
-      (request) => {
-        const callId = request.toolCall.id;
-        if (callId === undefined || !this.ownedToolCallIds.has(callId)) {
-          return;
-        }
-        void handler(request)
-          .then((result) => {
-            if (!active || !this.ownedToolCallIds.has(callId)) {
-              return;
-            }
-            bus.respondToConfirmation(
-              request.correlationId,
-              result.outcome,
-              result.payload,
-            );
-          })
-          .catch((error: unknown) => {
-            if (!active || !this.ownedToolCallIds.has(callId)) {
-              return;
-            }
-            // A rejecting approval handler must not leave the confirmation
-            // unanswered (which would hang the loop). Respond with a safe
-            // denial so the scheduler cancels the tool and the loop proceeds.
-            logger.debug(
-              () =>
-                `approvalHandler rejected; denying confirmation: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-            );
-            bus.respondToConfirmation(
-              request.correlationId,
-              ToolConfirmationOutcome.Cancel,
-            );
-          });
-      },
-    );
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }
-
-  /**
    * @requirement REQ-LOOP-001
    * @requirement REQ-LOOP-005
    * Run the multi-turn loop. Yields a flat {@link AgenticLoopEvent} stream
@@ -314,13 +250,19 @@ export class AgenticLoop {
     message: AgentMessageInput,
     signal: AbortSignal,
     promptId?: string,
+    recordingExecution?: AgentChatRecordingExecution,
+    modelParameters?: AdmittedModelParameters,
   ): AsyncGenerator<AgenticLoopEvent> {
+    if (this.retired) throw new Error('Agent loop is retired');
     if (this.isRunning) {
       throw new Error('AgenticLoop.run does not support concurrent executions');
     }
     this.isRunning = true;
-    const unsubscribe = this.wireApprovalHandler();
+    let unsubscribe = (): void => {};
+    let failed = false;
+    let primary: unknown;
     try {
+      unsubscribe = this.tools.begin();
       let currentMessage = message;
       const initialPromptId = promptId ?? this.generateInitialPromptId();
       let currentPromptId = initialPromptId;
@@ -329,6 +271,8 @@ export class AgenticLoop {
           currentMessage,
           signal,
           currentPromptId,
+          recordingExecution,
+          modelParameters,
         );
         const steerText = this.drainSteer();
         const steerContinuation =
@@ -355,13 +299,33 @@ export class AgenticLoop {
         currentPromptId = this.generateContinuationPromptId(initialPromptId);
       }
     } catch (error) {
+      failed = true;
+      primary = error;
       logger.debug(
         () =>
           `AgenticLoop.run error: ${error instanceof Error ? error.message : String(error)}`,
       );
       throw error;
     } finally {
+      this.finishRun(unsubscribe, failed, primary);
+    }
+  }
+
+  private finishRun(
+    unsubscribe: () => void,
+    failed: boolean,
+    primary: unknown,
+  ): void {
+    try {
       unsubscribe();
+    } catch (error) {
+      if (failed)
+        throw new AggregateError(
+          [primary, error],
+          'Agent loop and approval cleanup failed',
+        );
+      throw error;
+    } finally {
       this.isRunning = false;
       this.pendingSteer = [];
     }
@@ -376,6 +340,8 @@ export class AgenticLoop {
     message: AgentMessageInput,
     signal: AbortSignal,
     promptId: string,
+    recordingExecution?: AgentChatRecordingExecution,
+    modelParameters?: AdmittedModelParameters,
   ): AsyncGenerator<AgenticLoopEvent, TurnRunResult> {
     const toolCallRequests: ToolCallRequestInfo[] = [];
     const streamResult = yield* this.streamAndCollect(
@@ -383,6 +349,8 @@ export class AgenticLoop {
       signal,
       promptId,
       toolCallRequests,
+      recordingExecution,
+      modelParameters,
     );
 
     if (signal.aborted || !streamResult.shouldScheduleTools) {
@@ -401,19 +369,11 @@ export class AgenticLoop {
     }
 
     const dedupedRequests = deduplicateToolCallRequests(toolCallRequests);
-    for (const request of dedupedRequests) {
-      this.ownedToolCallIds.add(request.callId);
-    }
-
-    let completed: CompletedToolCall[] | null;
-    try {
-      const result = yield* this.scheduleAndAwait(dedupedRequests, signal);
-      completed = result.completed;
-    } finally {
-      for (const request of dedupedRequests) {
-        this.ownedToolCallIds.delete(request.callId);
-      }
-    }
+    const { completed } = yield* this.scheduleAndAwait(
+      dedupedRequests,
+      signal,
+      recordingExecution?.hookOwner,
+    );
 
     if (completed === null || completed.length === 0) {
       return {
@@ -471,25 +431,37 @@ export class AgenticLoop {
     signal: AbortSignal,
     promptId: string,
     toolCallRequests: ToolCallRequestInfo[],
+    recordingExecution?: AgentChatRecordingExecution,
+    modelParameters?: AdmittedModelParameters,
   ): AsyncGenerator<AgenticLoopEvent, StreamCollectionResult> {
-    const stream = this.agentClient.sendMessageStream(
+    const stream = this.streamModel(
       message,
       signal,
       promptId,
+      recordingExecution,
+      modelParameters,
     );
     let shouldScheduleTools = true;
+    let refused = false;
     for await (const event of stream) {
       yield { kind: 'stream', event };
       if (event.type === AgentEventType.ToolCallRequest) {
-        toolCallRequests.push(event.value);
+        if (!refused) toolCallRequests.push(event.value);
       } else if (event.type === AgentEventType.Retry) {
         toolCallRequests.length = 0;
+        refused = false;
       } else if (isTerminalStreamOutcome(event.type)) {
         toolCallRequests.length = 0;
         shouldScheduleTools = false;
+      } else if (
+        event.type === AgentEventType.Finished &&
+        isRefusalFinishReason(event.value.reason)
+      ) {
+        toolCallRequests.length = 0;
+        refused = true;
       }
     }
-    return { shouldScheduleTools };
+    return { shouldScheduleTools: shouldScheduleTools && !refused };
   }
 
   /**
@@ -501,6 +473,7 @@ export class AgenticLoop {
   private async *scheduleAndAwait(
     requests: ToolCallRequestInfo[],
     signal: AbortSignal,
+    hookOwner?: AgentChatRecordingExecution['hookOwner'],
   ): AsyncGenerator<AgenticLoopEvent, TurnToolResult> {
     const queue = new AgenticEventQueue();
 
@@ -532,7 +505,7 @@ export class AgenticLoop {
     );
 
     const scheduleTask = scheduler
-      .schedule(requests, signal)
+      .schedule(requests, signal, hookOwner)
       .then(() => {
         if (!acceptedToolUpdateSeen) {
           resolveCompletion([]);
@@ -548,12 +521,10 @@ export class AgenticLoop {
         resolveCompletion([]);
       });
 
-    let normalExit = false;
     try {
       yield* this.drainWhileRunning(completionTask, state, queue, signal);
 
       if (signal.aborted) {
-        scheduler.cancelAll();
         await Promise.race([scheduleTask, completionTask, abortPromise]);
         yield* flushBuffered(queue);
       } else {
@@ -565,20 +536,12 @@ export class AgenticLoop {
         queue.flushOutputOmissionNotices();
         yield* flushBuffered(queue);
       }
-      normalExit = completed !== null && !signal.aborted;
       return { completed };
     } finally {
-      if (!normalExit) {
-        scheduler.cancelAll();
-        await Promise.race([scheduleTask, completionTask, abortPromise]);
-      }
       forwardingState.active = false;
       queue.close();
       cleanupAbortListener();
-      // Pass the loop's cached handle: after a disposeAll sweep that
-      // replaced this key's entry, a bare-key release could otherwise
-      // decrement a scheduler this loop never acquired.
-      this.config.disposeScheduler(this, 'agentic-loop', scheduler);
+      await scheduler.release();
     }
   }
 
@@ -603,7 +566,7 @@ export class AgenticLoop {
     rejectCompletion: (error: unknown) => void,
     forwardingState: { active: boolean },
     markAcceptedUpdate: () => void,
-  ): Promise<SchedulerHandle> {
+  ): Promise<SchedulerLease> {
     const display = this.displayCallbacks;
     const pushQueueEvent = (event: AgenticLoopEvent): boolean => {
       try {
@@ -622,66 +585,57 @@ export class AgenticLoop {
       }
     };
 
-    // The loop instance is its own registry owner ('agentic-loop' purpose):
-    // object identity keeps this transient per-turn scheduler separate from
-    // the CLI main scheduler ('session' purpose) even though both live on the
-    // same Config, and the loop's setCallbacks can never clobber the main
-    // scheduler's callbacks.
-    return this.config.getOrCreateScheduler(
-      this,
-      'agentic-loop',
-      {
-        outputUpdateHandler: (callId, update) => {
-          if (!forwardingState.active) {
-            return;
-          }
-          if (
-            update.mode === 'append' &&
-            !pushQueueEvent({
-              kind: 'tool_output',
-              callId,
-              chunk: update.data,
-            })
-          ) {
-            return;
-          }
-          display?.outputUpdateHandler?.(callId, update);
-        },
-        onToolCallsUpdate: (toolCalls) => {
-          if (!forwardingState.active) {
-            return;
-          }
-          if (toolCalls.length > 0) {
-            markAcceptedUpdate();
-          }
-          if (!pushQueueEvent({ kind: 'tool_update', toolCalls })) {
-            return;
-          }
-          if (
-            toolCalls.some((tc) => tc.status === 'awaiting_approval') &&
-            !pushQueueEvent({ kind: 'awaiting_approval', toolCalls })
-          ) {
-            return;
-          }
-          display?.onToolCallsUpdate?.(toolCalls);
-        },
-        onAllToolCallsComplete: async (completed) => {
-          try {
-            if (forwardingState.active) {
-              pushQueueEvent({ kind: 'tool_update', toolCalls: [] });
-              display?.onToolCallsUpdate?.([]);
-            }
-          } finally {
-            resolveCompletion(completed);
-          }
-        },
-        getPreferredEditor: display?.getPreferredEditor ?? (() => undefined),
-        onEditorOpen: display?.onEditorOpen ?? (() => {}),
-        onEditorClose: display?.onEditorClose ?? (() => {}),
+    const lease = this.tools.acquire({
+      outputUpdateHandler: (callId, update) => {
+        if (!forwardingState.active) {
+          return;
+        }
+        if (
+          update.mode === 'append' &&
+          !pushQueueEvent({
+            kind: 'tool_output',
+            callId,
+            chunk: update.data,
+          })
+        ) {
+          return;
+        }
+        display?.outputUpdateHandler?.(callId, update);
       },
-      { interactiveMode: this.interactiveMode },
-      { messageBus: this.messageBus },
-    );
+      onToolCallsUpdate: (toolCalls) => {
+        if (!forwardingState.active) {
+          return;
+        }
+        if (toolCalls.length > 0) {
+          markAcceptedUpdate();
+        }
+        if (!pushQueueEvent({ kind: 'tool_update', toolCalls })) {
+          return;
+        }
+        if (
+          toolCalls.some((tc) => tc.status === 'awaiting_approval') &&
+          !pushQueueEvent({ kind: 'awaiting_approval', toolCalls })
+        ) {
+          return;
+        }
+        display?.onToolCallsUpdate?.(toolCalls);
+      },
+      onAllToolCallsComplete: async (completed) => {
+        try {
+          if (forwardingState.active) {
+            pushQueueEvent({ kind: 'tool_update', toolCalls: [] });
+            display?.onToolCallsUpdate?.([]);
+          }
+        } finally {
+          resolveCompletion(completed);
+        }
+      },
+      getPreferredEditor: display?.getPreferredEditor ?? (() => undefined),
+      onEditorOpen: display?.onEditorOpen ?? (() => {}),
+      onEditorClose: display?.onEditorClose ?? (() => {}),
+    });
+    await lease.ready;
+    return lease;
   }
 
   /**
@@ -718,7 +672,7 @@ export class AgenticLoop {
     }
     if (agentTools.every((tc) => tc.status === 'cancelled')) {
       // Await so the cancelled-tool history is persisted before the loop ends.
-      await recordCancelledToolHistory(agentTools, this.agentClient);
+      await this.recordToolHistory(agentTools);
       return { continueLoop: false, nextMessage: [] };
     }
     // A successful pause request (the pause tool) is a terminal signal: the
@@ -729,7 +683,7 @@ export class AgenticLoop {
     if (hasSuccessfulTodoPause(agentTools)) {
       // Eagerly persist tool history since there will be no next model turn
       // to carry the response parts naturally.
-      await recordCompletedToolHistory(agentTools, this.agentClient);
+      await this.recordToolHistory(agentTools);
       return { continueLoop: false, nextMessage: [] };
     }
     const responseParts = buildToolResponses(

@@ -33,6 +33,7 @@ import { readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execa } from 'execa';
 import { messageOf, propertyValue } from './utils/error-guards.ts';
+import { compilerEmittedSiblings } from './compiler-emitted-siblings.js';
 
 /**
  * Heap ceiling for each ESLint process. Sized to the largest single group
@@ -55,11 +56,14 @@ const PACKAGES_DIR = 'packages';
 const PACKAGES_IGNORE_PATTERN = `${PACKAGES_DIR}/*/**`;
 const LINT_TARGETS_ENV = 'LLXPRT_LINT_TARGETS';
 /**
- * Applied only to the per-package groups of a full run, whose targets are
- * derived from the filesystem. A package matching only ignored files is
- * legitimate there (eslint.config.js ignores `packages/lsp` wholesale) and
- * would otherwise be a hard error. Scoped targets and the rest-of-tree group
- * do not get this: an unmatched target there is a real misconfiguration.
+ * Applied only to targets that are known package directories on disk: the
+ * per-package groups of a full run and the scoped targets that name one. A
+ * package matching only ignored files is legitimate (eslint.config.js ignores
+ * `packages/lsp` wholesale, and CI's selector still selects it when only its
+ * ignored tests changed) and would otherwise be a hard error. Scoped targets
+ * that are not package directories and the rest-of-tree group do not get
+ * this: an unmatched target there is a real misconfiguration. The flag never
+ * skips linting of non-ignored files; it only tolerates an empty match.
  */
 const NO_ERROR_ON_UNMATCHED = '--no-error-on-unmatched-pattern';
 
@@ -91,11 +95,13 @@ export interface BuildCommandsParams {
    * Directories under `packages/` to partition a full run across, as paths
    * relative to the repo root (e.g. `packages/cli`). Supplied by the caller so
    * the builder stays pure and testable. An empty list means there is nothing
-   * to partition and a full run stays a single root invocation.
+   * to partition and a full run stays a single root invocation. A scoped run
+   * uses it only to recognise targets that are real package directories.
    */
   readonly packageDirs?: readonly string[];
   readonly heapMb?: number;
   readonly nodeOptions?: string;
+  readonly emittedSiblings?: readonly string[];
 }
 
 function nodeOptionsWithoutMemoryLimit(nodeOptions: string): string[] {
@@ -145,6 +151,7 @@ export function buildLintCommands({
   packageDirs = [],
   heapMb = DEFAULT_HEAP_MB,
   nodeOptions,
+  emittedSiblings = [],
 }: BuildCommandsParams): readonly LintCommand[] {
   const eslintBin = fileURLToPath(
     new URL('../node_modules/.bin/eslint', import.meta.url),
@@ -183,14 +190,32 @@ export function buildLintCommands({
     label,
   });
 
+  const withEmittedIgnores = (command: LintCommand): LintCommand => ({
+    ...command,
+    args: [
+      ...command.args,
+      ...emittedSiblings.flatMap((path) => ['--ignore-pattern', path]),
+    ],
+  });
+
   if (targets === null) {
-    return fullRunCommands(packageDirs, makeCommand);
+    return fullRunCommands(packageDirs, makeCommand).map(withEmittedIgnores);
   }
   // Scoped run: one process per target, always including integration-tests
   // (deduplicated), so a scoped run never holds several package type programs
   // at once either. Scoped targets come from CI's affected-target selector, so
-  // an unmatched one is a stale or mistyped target and must still fail loudly.
-  return scopedTargets(targets).map((target) => makeCommand(target, [target]));
+  // an unmatched one is a stale or mistyped target and must still fail loudly,
+  // unless it is an existing package directory whose files are all ignored.
+  const knownPackages = new Set(packageDirs);
+  return scopedTargets(targets).map((target) =>
+    withEmittedIgnores(
+      makeCommand(
+        target,
+        [target],
+        knownPackages.has(target) ? [NO_ERROR_ON_UNMATCHED] : [],
+      ),
+    ),
+  );
 }
 
 /** Factory that turns a group label plus its ESLint targets into a command. */
@@ -329,13 +354,18 @@ export function stripRunnerArgs(rawArgs: readonly string[]): string[] {
  *
  * A lint failure in one group must not hide findings in the others, so every
  * group runs and the first failure is re-thrown at the end, preserving its
- * exit code. An interruption (Ctrl-C, watchdog, OOM kill) is not a lint result
- * and aborts the remaining groups immediately.
+ * exit code. An interruption is not a lint result and aborts the remaining
+ * groups immediately. POSIX reports an externally killed child (watchdog, OOM
+ * kill) as a signal. Windows has no signals: a terminated child is only an
+ * exit code, indistinguishable from a lint failure, so the runner owns the
+ * cancellation itself. Aborting `cancelSignal` terminates the running child
+ * and execa marks that error as canceled on every platform.
  *
  * Exported so this behavior can be tested against real child processes.
  */
 export async function executeLintCommands(
   commands: readonly LintCommand[],
+  cancelSignal?: AbortSignal,
 ): Promise<void> {
   let firstFailure: unknown;
   for (const [index, command] of commands.entries()) {
@@ -345,13 +375,14 @@ export async function executeLintCommands(
     try {
       await execa(command.cmd, [...command.args], {
         stdio: 'inherit',
+        cancelSignal,
         env: {
           ...process.env,
           NODE_OPTIONS: command.nodeOptions,
         },
       });
     } catch (error) {
-      if (terminationSignal(error) !== undefined) {
+      if (isInterruption(error)) {
         throw error;
       }
       firstFailure ??= error;
@@ -373,13 +404,22 @@ async function runLint(): Promise<void> {
   const cache = isCacheEnabled(rawArgs);
   const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
+  // Ctrl-C, a terminate request or Windows Ctrl-Break cancels the running
+  // group through the runner, which is the only interruption Windows can name.
+  const cancellation = new AbortController();
+  for (const name of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+    process.once(name, () => cancellation.abort());
+  }
+
   await executeLintCommands(
     buildLintCommands({
       targets,
       forwardedArgs,
       cache,
-      packageDirs: targets === null ? readPackageDirs(repoRoot) : [],
+      packageDirs: readPackageDirs(repoRoot),
+      emittedSiblings: compilerEmittedSiblings(repoRoot),
     }),
+    cancellation.signal,
   );
 }
 
@@ -405,6 +445,16 @@ function terminationSignal(error: unknown): string | undefined {
   return signalNumber(signal) === undefined ? undefined : String(signal);
 }
 
+/** True when the runner itself canceled the child (see executeLintCommands). */
+function wasCanceled(error: unknown): boolean {
+  return propertyValue(error, 'isCanceled') === true;
+}
+
+/** A child terminated by a signal or canceled by the runner, not by linting. */
+function isInterruption(error: unknown): boolean {
+  return wasCanceled(error) || terminationSignal(error) !== undefined;
+}
+
 /** A classified runner termination: an exit code and optional diagnostic. */
 export interface RunnerFailure {
   readonly exitCode: number;
@@ -425,6 +475,14 @@ function buildSignalDiagnostic(signal: string, signum: number): string {
  * (issue #2994 / AC4) is testable without spawning ESLint.
  */
 export function classifyRunnerFailure(error: unknown): RunnerFailure {
+  if (wasCanceled(error)) {
+    const sigterm = osConstants.signals.SIGTERM;
+    return {
+      exitCode: 128 + sigterm,
+      message:
+        'Lint runner: the run was canceled and the remaining groups were not run. This is an interruption, not a lint failure.',
+    };
+  }
   const exitCode = propertyValue(error, 'exitCode');
   if (typeof exitCode === 'number') {
     return { exitCode };

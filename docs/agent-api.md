@@ -133,24 +133,24 @@ activates the provider and model, resolves auth, and returns a ready-to-use
 
 ### Commonly used optional fields
 
-| Field                          | Type                                   | Description                                                                                                                                                    |
-| ------------------------------ | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modelParams`                  | `Readonly<Record<string, unknown>>`    | Provider/model knobs (temperature, etc.).                                                                                                                      |
-| `auth`                         | `AgentAuth`                            | Credentials — see [Authentication and precedence](#authentication-and-precedence).                                                                             |
-| `tools`                        | `readonly string[]`                    | Allow-list of tool names to enable.                                                                                                                            |
-| `excludeTools`                 | `readonly string[]`                    | Tools to exclude.                                                                                                                                              |
-| `mcpServers`                   | `Record<string, AgentMcpServerConfig>` | MCP servers to wire at startup.                                                                                                                                |
-| `approvalMode`                 | `ApprovalMode`                         | Tool-confirmation policy.                                                                                                                                      |
-| `systemPrompt`                 | `string`                               | System instruction.                                                                                                                                            |
-| `workingDir`                   | `string`                               | Workspace root for file tools.                                                                                                                                 |
-| `sessionId`                    | `string`                               | Stable runtime id (defaults to a generated one).                                                                                                               |
-| `sandbox`                      | `AgentSandboxConfig`                   | Sandbox configuration. See the [sandbox documentation](sandbox.md).                                                                                            |
-| `hooks`                        | `AgentHooks`                           | Lifecycle hooks keyed by event name.                                                                                                                           |
-| `streamIdleTimeoutMs`          | `number`                               | Idle-timeout for a stream turn.                                                                                                                                |
-| `streamFirstResponseTimeoutMs` | `number`                               | First-response (time-to-first-content) watchdog in milliseconds. Default `300000`; `0` or a negative value disables it. A provider liveness signal disarms it. |
-| `onApproval`                   | `ApprovalHandler`                      | Callback invoked for tool confirmations.                                                                                                                       |
-| `onOAuthPrompt`                | `OAuthPromptHandler`                   | Callback invoked when an OAuth flow needs the user.                                                                                                            |
-| `editorCallbacks`              | `EditorCallbacks`                      | Hooks for opening/closing an external editor.                                                                                                                  |
+| Field                          | Type                                   | Description                                                                                                                                                                                         |
+| ------------------------------ | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `modelParams`                  | `Readonly<Record<string, unknown>>`    | Provider/model knobs (temperature, etc.).                                                                                                                                                           |
+| `auth`                         | `AgentAuth`                            | Credentials — see [Authentication and precedence](#authentication-and-precedence).                                                                                                                  |
+| `tools`                        | `readonly string[]`                    | Allow-list of tool names to enable.                                                                                                                                                                 |
+| `excludeTools`                 | `readonly string[]`                    | Tools to exclude.                                                                                                                                                                                   |
+| `mcpServers`                   | `Record<string, AgentMcpServerConfig>` | MCP servers to wire at startup.                                                                                                                                                                     |
+| `approvalMode`                 | `ApprovalMode`                         | Tool-confirmation policy.                                                                                                                                                                           |
+| `systemPrompt`                 | `string`                               | System instruction.                                                                                                                                                                                 |
+| `workingDir`                   | `string`                               | Workspace root for file tools.                                                                                                                                                                      |
+| `sessionId`                    | `string`                               | Stable runtime id (defaults to a generated one).                                                                                                                                                    |
+| `sandbox`                      | `AgentSandboxConfig`                   | Sandbox configuration. See the [sandbox documentation](sandbox.md).                                                                                                                                 |
+| `hooks`                        | `AgentHooks`                           | Lifecycle hooks keyed by event name.                                                                                                                                                                |
+| `streamIdleTimeoutMs`          | `number`                               | Idle-timeout for a stream turn.                                                                                                                                                                     |
+| `streamFirstResponseTimeoutMs` | `number`                               | First-response (time-to-first-content) watchdog in milliseconds. Default `-1` (no limit); a positive value arms it, and `0` or a negative value disables it. A provider liveness signal disarms it. |
+| `onApproval`                   | `ApprovalHandler`                      | Callback invoked for tool confirmations.                                                                                                                                                            |
+| `onOAuthPrompt`                | `OAuthPromptHandler`                   | Callback invoked when an OAuth flow needs the user.                                                                                                                                                 |
+| `editorCallbacks`              | `EditorCallbacks`                      | Hooks for opening/closing an external editor.                                                                                                                                                       |
 
 `AgentConfig` carries additional long-tail fields (telemetry, compression,
 recording, file filtering, policy, extensions, skills, IDE mode, and more).
@@ -428,7 +428,7 @@ Every `stream()` turn yields a sequence of `AgentEvent` values discriminated by
 | `tool-status`       | `update: ToolUpdate`                                | No                 |
 | `usage`             | `usage: UsageMetadataValue`                         | No                 |
 | `model-info`        | `info: ModelInfo`                                   | No                 |
-| `notice`            | `message: string`                                   | No                 |
+| `notice`            | `message: string`, `source?: 'refusal-recovery'`    | No                 |
 | `compression`       | `info: ChatCompressionInfo \| null`                 | No                 |
 | `context-warning`   | `estimatedRequestTokenCount`, `remainingTokenCount` | No (precedes done) |
 | `retry`             | _(none)_                                            | No                 |
@@ -692,6 +692,26 @@ const agent = await fromConfig({
   onApproval: () => ToolConfirmationOutcome.ProceedOnce,
 });
 ```
+
+### Supplied workspace memory ownership
+
+`createAgent` and `fromConfig` accept an explicit workspace memory root through
+`memoryOwner: { owner, ownership }`. Omitting `ownership`, or setting it to
+`'caller'`, borrows the root. The caller retains its lifetime. Disposing a facade
+removes its session subscriptions without closing or disposing that memory root,
+so the caller and other sessions can continue reading and refreshing it.
+
+Set `ownership: 'agent'` to transfer the root. The agent closes new memory
+admission synchronously when disposal begins and joins refreshes and subscriber
+publication already accepted by the root. Failed adoption also disposes a
+transferred root and preserves cleanup failures alongside the adoption error.
+Caller-owned roots are left usable after failed adoption.
+
+Memory constructed internally is agent-owned. An activation preflight that
+constructed the workspace memory root transfers it explicitly during adoption.
+An existing `mcpRuntime` handoff retains its memory composition; do not also
+supply `memoryOwner` to replace it. This contract does not transfer the caller's
+Config, provider manager, settings store or other supplied workspace roots.
 
 ## Related guides
 

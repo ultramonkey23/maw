@@ -10,6 +10,7 @@
  * @pseudocode consumer-migration.md lines 10-15
  */
 
+import { firstNonEmptyString } from '../../utils/coalesce.js';
 import type {
   SlashCommand,
   CommandContext,
@@ -17,82 +18,39 @@ import type {
   MessageActionReturn,
 } from './types.js';
 import { CommandKind } from './types.js';
-import {
-  getProviderManager,
-  refreshAliasProviders,
-} from '@vybestack/llxprt-code-providers/composition.js';
 import { MessageType } from '../types.js';
-import {
-  writeProviderAliasConfig,
-  type ProviderAliasConfig,
-} from '@vybestack/llxprt-code-providers/composition.js';
-import type { IProvider } from '@vybestack/llxprt-code-providers';
-import { getRuntimeApi } from '../contexts/RuntimeContext.js';
-import { firstNonEmptyString } from '../../utils/coalesce.js';
+import type { ProviderAliasConfig } from '@vybestack/llxprt-code-providers/composition.js';
 import type {
+  SessionProviderReads,
   AgentOAuthUIEvent,
+  AgentProviderSwitchOptions,
   AgentProviderSwitchResult,
 } from '@vybestack/llxprt-code-agents';
+type AliasResolveResult = ReturnType<
+  SessionProviderReads['inspection']['getActiveProviderAliasConfig']
+>;
 import { UNCONFIGURED_PROVIDER } from '@vybestack/llxprt-code-core';
-import {
-  getOptionalString,
-  hasFunction,
-  hasObject,
-} from '../../utils/typeGuards.js';
 
-type WrappedProvider = IProvider & { wrappedProvider: IProvider };
-
-function hasWrappedProvider(provider: IProvider): provider is WrappedProvider {
-  return (
-    'wrappedProvider' in provider &&
-    (provider as { wrappedProvider?: unknown }).wrappedProvider !== undefined &&
-    (provider as { wrappedProvider?: unknown }).wrappedProvider !== null
-  );
+/**
+ * Operations bound by the application host that registers /provider. The
+ * command never selects an owner from its invocation.
+ */
+export interface ProviderCommandOperations {
+  /** Name of the active provider, or null when none can be determined. */
+  getActiveProviderName: () => string | null;
+  getActiveModelName: () => string;
+  switchProvider: (
+    providerName: string,
+    options: AgentProviderSwitchOptions,
+  ) => Promise<AgentProviderSwitchResult>;
+  recordProviderSwitch: (provider: string, model: string) => Promise<void>;
+  resolveActiveProviderAliasConfig: () => AliasResolveResult;
+  writeProviderAlias: (alias: string, config: ProviderAliasConfig) => void;
+  refreshProviderAliases: () => Promise<void>;
 }
 
-function unwrapProvider(provider: IProvider): IProvider {
-  if (hasWrappedProvider(provider)) {
-    return provider.wrappedProvider;
-  }
-  return provider;
-}
-
-function resolveBaseProviderId(provider: IProvider): string {
-  const constructorName = provider.constructor.name;
-  if (constructorName === 'OpenAIProvider') {
-    return 'openai';
-  }
-  if (constructorName === 'OpenAIResponsesProvider') {
-    return 'openai-responses';
-  }
-  return provider.name;
-}
-
-function getProviderBaseUrl(provider: IProvider): string | undefined {
-  if (hasObject(provider, 'providerConfig')) {
-    const configBaseUrl = getOptionalString(provider.providerConfig, 'baseUrl');
-    if (configBaseUrl && configBaseUrl !== 'none') {
-      return configBaseUrl;
-    }
-  }
-
-  if (hasObject(provider, 'baseProviderConfig')) {
-    const baseConfigUrl = getOptionalString(
-      provider.baseProviderConfig,
-      'baseURL',
-    );
-    if (baseConfigUrl && baseConfigUrl !== 'none') {
-      return baseConfigUrl;
-    }
-  }
-
-  if (hasFunction(provider, 'getBaseURL')) {
-    const baseUrl = provider.getBaseURL();
-    return typeof baseUrl === 'string' ? baseUrl : undefined;
-  }
-
-  return undefined;
-}
+/** The UI publication surface a /provider invocation needs. */
+type ProviderInvocation = Pick<CommandContext, 'ui'>;
 
 /**
  * Translates the agent's OAuthUIEvent type into a UI MessageType. The agent
@@ -140,39 +98,6 @@ function formatOAuthText(event: AgentOAuthUIEvent): string {
   }
 }
 
-function buildAliasConfig(
-  provider: IProvider,
-  configBaseUrl: string | undefined,
-): ProviderAliasConfig | null {
-  const unwrapped = unwrapProvider(provider);
-  const baseProviderId = resolveBaseProviderId(unwrapped);
-
-  const resolvedBaseUrl = firstNonEmptyString(
-    configBaseUrl && configBaseUrl !== 'none' ? configBaseUrl : undefined,
-    getProviderBaseUrl(unwrapped),
-  );
-
-  if (!resolvedBaseUrl) {
-    return null;
-  }
-
-  const defaultModel = firstNonEmptyString(
-    unwrapped.getCurrentModel?.(),
-    unwrapped.getDefaultModel(),
-  );
-
-  const aliasConfig: ProviderAliasConfig = {
-    baseProvider: baseProviderId,
-    'base-url': resolvedBaseUrl,
-    description: `User-defined alias for ${baseProviderId}`,
-  };
-
-  if (defaultModel) {
-    aliasConfig.defaultModel = defaultModel;
-  }
-  return aliasConfig;
-}
-
 /**
  * Reserved alias names that cannot be used for user-saved provider aliases.
  * These are internal sentinel identities that must not collide with real
@@ -195,43 +120,8 @@ function validateAliasName(alias: string): string | null {
   return null;
 }
 
-type AliasResolveResult =
-  | { ok: true; provider: IProvider }
-  | { ok: false; content: string };
-
-function resolveActiveProviderForAlias(
-  providerManager: ReturnType<typeof getProviderManager>,
-): AliasResolveResult {
-  try {
-    const provider = providerManager.getActiveProvider();
-    if (provider === undefined) {
-      return {
-        ok: false,
-        content: 'No active provider set. Use /setup to configure a provider.',
-      };
-    }
-    return { ok: true, provider };
-  } catch (error) {
-    return {
-      ok: false,
-      content: `Failed to determine active provider: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    };
-  }
-}
-
-function resolveAliasConfigBaseUrl(
-  config: NonNullable<CommandContext['services']['config']>,
-): string | undefined {
-  return typeof config.getEphemeralSetting === 'function'
-    ? (config.getEphemeralSetting('base-url') as string | undefined)
-    : undefined;
-}
-
 async function handleSaveAlias(
-  providerManager: ReturnType<typeof getProviderManager>,
-  context: CommandContext,
+  operations: ProviderCommandOperations,
   rawArgs: string,
 ): Promise<MessageActionReturn> {
   const alias = rawArgs.replace(/^save\b\s*/i, '').trim();
@@ -241,16 +131,7 @@ async function handleSaveAlias(
     return { type: 'message', messageType: 'error', content: validationError };
   }
 
-  const config = context.services.config;
-  if (!config) {
-    return {
-      type: 'message',
-      messageType: 'error',
-      content: 'Unable to access configuration to save provider alias.',
-    };
-  }
-
-  const resolveResult = resolveActiveProviderForAlias(providerManager);
+  const resolveResult = operations.resolveActiveProviderAliasConfig();
   if (!resolveResult.ok) {
     return {
       type: 'message',
@@ -259,8 +140,7 @@ async function handleSaveAlias(
     };
   }
 
-  const configBaseUrl = resolveAliasConfigBaseUrl(config);
-  const aliasConfig = buildAliasConfig(resolveResult.provider, configBaseUrl);
+  const aliasConfig = resolveResult.config;
   if (!aliasConfig) {
     return {
       type: 'message',
@@ -271,8 +151,8 @@ async function handleSaveAlias(
   }
 
   try {
-    writeProviderAliasConfig(alias, aliasConfig);
-    refreshAliasProviders();
+    operations.writeProviderAlias(alias, aliasConfig);
+    await operations.refreshProviderAliases();
   } catch (error) {
     return {
       type: 'message',
@@ -290,29 +170,12 @@ async function handleSaveAlias(
   };
 }
 
-function resolveCurrentProvider(
-  runtime: ReturnType<typeof getRuntimeApi>,
-  providerManager: ReturnType<typeof getProviderManager>,
-): string | null {
-  try {
-    return runtime.getActiveProviderName();
-  } catch {
-    try {
-      return providerManager.getActiveProviderName() ?? null;
-    } catch {
-      return null;
-    }
-  }
-}
-
 async function switchProvider(
-  context: CommandContext,
+  operations: ProviderCommandOperations,
+  invocation: ProviderInvocation,
   providerName: string,
 ): Promise<MessageActionReturn> {
-  const runtime = getRuntimeApi();
-  const providerManager = getProviderManager();
-  const currentProvider = resolveCurrentProvider(runtime, providerManager);
-  const agent = context.services.agent;
+  const currentProvider = operations.getActiveProviderName();
 
   if (providerName === currentProvider) {
     return {
@@ -322,22 +185,13 @@ async function switchProvider(
     };
   }
 
-  if (!agent) {
-    return {
-      type: 'message',
-      messageType: 'error',
-      content:
-        'Cannot switch provider: the interactive Agent is not available. Restart the session.',
-    };
-  }
-
   const fromProvider = firstNonEmptyString(currentProvider, 'none');
 
   let switchResult: AgentProviderSwitchResult;
   try {
-    switchResult = await agent.setProvider(providerName, undefined, {
+    switchResult = await operations.switchProvider(providerName, {
       addItem: (event, timestamp) =>
-        context.ui.addItem(
+        invocation.ui.addItem(
           { type: mapOAuthEventType(event.type), text: formatOAuthText(event) },
           timestamp ?? Date.now(),
         ),
@@ -355,23 +209,11 @@ async function switchProvider(
     if (!info) {
       continue;
     }
-    context.ui.addItem({ type: MessageType.INFO, text: info }, Date.now());
+    invocation.ui.addItem({ type: MessageType.INFO, text: info }, Date.now());
   }
 
-  context.recordingIntegration?.recordProviderSwitch(
-    switchResult.nextProvider,
-    switchResult.defaultModel ?? runtime.getActiveModelName(),
-  );
-
-  const extendedContext = context as CommandContext & {
-    checkPaymentModeChange?: (forcePreviousProvider?: string) => void;
-  };
-  if (extendedContext.checkPaymentModeChange) {
-    setTimeout(
-      () => extendedContext.checkPaymentModeChange!(fromProvider),
-      100,
-    );
-  }
+  const model = switchResult.defaultModel ?? operations.getActiveModelName();
+  await operations.recordProviderSwitch(switchResult.nextProvider, model);
 
   return {
     type: 'message',
@@ -380,33 +222,37 @@ async function switchProvider(
   };
 }
 
-export const providerCommand: SlashCommand = {
-  name: 'provider',
-  description:
-    'switch between different AI providers (openai, anthropic, etc.)',
-  kind: CommandKind.BUILT_IN,
-  action: async (
-    context: CommandContext,
-    args: string,
-  ): Promise<OpenDialogActionReturn | MessageActionReturn | void> => {
-    const trimmedArgs = args.trim();
+export function createProviderCommand(
+  operations: ProviderCommandOperations,
+): SlashCommand {
+  return {
+    name: 'provider',
+    description:
+      'switch between different AI providers (openai, anthropic, etc.)',
+    kind: CommandKind.BUILT_IN,
+    action: async (
+      invocation: ProviderInvocation,
+      args: string,
+    ): Promise<OpenDialogActionReturn | MessageActionReturn | void> => {
+      const trimmedArgs = args.trim();
 
-    if (!trimmedArgs) {
-      return { type: 'dialog', dialog: 'provider' };
-    }
+      if (!trimmedArgs) {
+        return { type: 'dialog', dialog: 'provider' };
+      }
 
-    if (/^save\b/i.test(trimmedArgs)) {
-      return handleSaveAlias(getProviderManager(), context, trimmedArgs);
-    }
+      if (/^save\b/i.test(trimmedArgs)) {
+        return handleSaveAlias(operations, trimmedArgs);
+      }
 
-    try {
-      return await switchProvider(context, trimmedArgs);
-    } catch (error) {
-      return {
-        type: 'message',
-        messageType: 'error',
-        content: `Failed to switch provider: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
-};
+      try {
+        return await switchProvider(operations, invocation, trimmedArgs);
+      } catch (error) {
+        return {
+          type: 'message',
+          messageType: 'error',
+          content: `Failed to switch provider: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    },
+  };
+}

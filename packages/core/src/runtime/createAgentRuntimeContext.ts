@@ -1,3 +1,4 @@
+import { buildToolGovernance } from '@vybestack/llxprt-code-tools';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -18,33 +19,33 @@ import type {
   AgentRuntimeContext,
   AgentRuntimeContextFactoryOptions,
   AgentRuntimeProviderAdapter,
+  ReadonlySettingsSnapshot,
 } from './AgentRuntimeContext.js';
-import type { ProviderRuntimeContext } from './providerRuntimeContext.js';
-import type { RuntimeSettingsState } from './providerRuntimeContext.js';
 import {
   resolveEffectiveContextLimit,
   resolveProviderReportedLimit,
 } from '../core/tokenLimits.js';
 /** @plan PLAN-20260211-COMPRESSION.P12 */
 import {
+  DEFAULT_TOKEN_USAGE_LOG_LEVEL,
   getSettingSpec,
   validateSetting,
 } from '@vybestack/llxprt-code-settings';
 
-const EPHEMERAL_DEFAULTS = {
+const EPHEMERAL_DEFAULTS = Object.freeze({
   compressionThreshold: 0.85,
   preserveThreshold: 0.4,
   topPreserveThreshold: 0.2,
   /** @plan PLAN-20251202-THINKING.P03b @requirement REQ-THINK-006 */
-  reasoning: {
+  reasoning: Object.freeze({
     enabled: true, // REQ-THINK-006.1
     includeInContext: true, // REQ-THINK-006.2
     includeInResponse: true, // REQ-THINK-006.3
     format: 'field' as const, // REQ-THINK-006.4
     stripFromContext: 'none' as const, // REQ-THINK-006.5
     fieldName: 'reasoning_content' as const, // issue #2488
-  },
-} as const;
+  }),
+} as const);
 
 /**
  * Widened view of factory options used at the external boundary so the
@@ -91,20 +92,12 @@ function validateRequiredOptions(options: BoundaryFactoryOptions): void {
  */
 function createGetLiveSetting(
   options: AgentRuntimeContextFactoryOptions,
-): <T>(key: string, snapshotValue: T | undefined) => T | undefined {
-  return <T>(key: string, snapshotValue: T | undefined): T | undefined => {
-    const providerRuntime = options.providerRuntime as
-      | { settingsService?: RuntimeSettingsState | null }
-      | undefined;
-    const settingsService = providerRuntime?.settingsService;
-    if (settingsService !== undefined && settingsService !== null) {
-      const liveValue = settingsService.get(key) as T | undefined;
-      if (liveValue !== undefined) {
-        return liveValue;
-      }
-    }
-    return snapshotValue;
-  };
+): <K extends keyof ReadonlySettingsSnapshot>(
+  key: K,
+  snapshotValue: ReadonlySettingsSnapshot[K],
+) => ReadonlySettingsSnapshot[K] {
+  return (key, snapshotValue) =>
+    options.readRuntimeSettings?.()[key] ?? snapshotValue;
 }
 
 /**
@@ -131,7 +124,7 @@ function resolveSemanticMediaPurgeSetting(
   getLiveSetting: ReturnType<typeof createGetLiveSetting>,
   options: AgentRuntimeContextFactoryOptions,
 ): 'off' | 'remove' | 'summary' {
-  const value = getLiveSetting<unknown>(
+  const value = getLiveSetting(
     'media.semantic-purge',
     options.settings['media.semantic-purge'],
   );
@@ -152,6 +145,85 @@ function resolveSemanticMediaPurgeSetting(
 }
 
 /**
+ * Reads a refusal setting live, falling back to the registry default when the
+ * live value is absent or fails the registry validator.
+ */
+function readRefusalSetting<T extends number | boolean>(
+  key:
+    | 'refusal.retries'
+    | 'refusal.backoff-ms'
+    | 'refusal.rewrite'
+    | 'refusal.max-rewrites',
+  live: unknown,
+  accepts: (value: unknown) => value is T,
+): T {
+  const validation = validateSetting(key, live);
+  if (live !== undefined && validation.success && accepts(validation.value)) {
+    return validation.value;
+  }
+  const fallback = getSettingSpec(key)?.default;
+  if (!accepts(fallback)) throw new Error(`Missing default for ${key}`);
+  return fallback;
+}
+
+const isNumber = (value: unknown): value is number => typeof value === 'number';
+const isBoolean = (value: unknown): value is boolean =>
+  typeof value === 'boolean';
+
+/**
+ * Build the refusal recovery accessors (issue #4036). A value that fails the
+ * registry validator is ignored in favour of the default, so a corrupt
+ * profile cannot turn recovery into an unbounded loop.
+ */
+function buildRefusalEphemerals(
+  getLiveSetting: ReturnType<typeof createGetLiveSetting>,
+  options: AgentRuntimeContextFactoryOptions,
+): AgentRuntimeContext['ephemerals']['refusal'] {
+  return {
+    retries: () =>
+      readRefusalSetting(
+        'refusal.retries',
+        getLiveSetting('refusal.retries', options.settings['refusal.retries']),
+        isNumber,
+      ),
+    backoffMs: () =>
+      readRefusalSetting(
+        'refusal.backoff-ms',
+        getLiveSetting(
+          'refusal.backoff-ms',
+          options.settings['refusal.backoff-ms'],
+        ),
+        isNumber,
+      ),
+    rewrite: () =>
+      readRefusalSetting(
+        'refusal.rewrite',
+        getLiveSetting('refusal.rewrite', options.settings['refusal.rewrite']),
+        isBoolean,
+      ),
+    reviewProfile: () => {
+      const live = getLiveSetting(
+        'refusal.review-profile',
+        options.settings['refusal.review-profile'],
+      );
+      return live !== undefined &&
+        validateSetting('refusal.review-profile', live).success
+        ? live.trim()
+        : undefined;
+    },
+    maxRewrites: () =>
+      readRefusalSetting(
+        'refusal.max-rewrites',
+        getLiveSetting(
+          'refusal.max-rewrites',
+          options.settings['refusal.max-rewrites'],
+        ),
+        isNumber,
+      ),
+  };
+}
+
+/**
  * Build compression-related ephemeral accessors.
  */
 function buildCompressionEphemerals(
@@ -160,8 +232,8 @@ function buildCompressionEphemerals(
 ) {
   return {
     compressionThreshold: (): number => {
-      const liveThreshold = getLiveSetting<number>(
-        'compression-threshold',
+      const liveThreshold = getLiveSetting(
+        'compressionThreshold',
         options.settings.compressionThreshold,
       );
       const normalized =
@@ -171,8 +243,8 @@ function buildCompressionEphemerals(
       return normalized ?? EPHEMERAL_DEFAULTS.compressionThreshold;
     },
     contextLimit: (): number => {
-      const liveLimit = getLiveSetting<number>(
-        'context-limit',
+      const liveLimit = getLiveSetting(
+        'contextLimit',
         options.settings.contextLimit,
       );
       const providerContextLimit = resolveProviderContextLimit(
@@ -185,32 +257,33 @@ function buildCompressionEphemerals(
       );
     },
     preserveThreshold: (): number =>
-      options.settings.preserveThreshold ??
+      getLiveSetting('preserveThreshold', options.settings.preserveThreshold) ??
       EPHEMERAL_DEFAULTS.preserveThreshold,
     topPreserveThreshold: (): number =>
-      options.settings.topPreserveThreshold ??
-      EPHEMERAL_DEFAULTS.topPreserveThreshold,
+      getLiveSetting(
+        'topPreserveThreshold',
+        options.settings.topPreserveThreshold,
+      ) ?? EPHEMERAL_DEFAULTS.topPreserveThreshold,
     toolFormatOverride: (): string | undefined =>
-      options.settings.toolFormatOverride,
+      getLiveSetting('toolFormatOverride', options.settings.toolFormatOverride),
     /** @plan PLAN-20260211-COMPRESSION.P12 */
     compressionStrategy: (): string => {
-      const live = getLiveSetting<string>(
-        'compression.strategy',
+      const live = getLiveSetting(
+        'compressionStrategy',
         options.settings.compressionStrategy,
       );
-      return (
-        live ?? (getSettingSpec('compression.strategy')?.default as string)
-      );
+      const fallback = getSettingSpec('compression.strategy')?.default;
+      if (live !== undefined) return live;
+      if (typeof fallback !== 'string')
+        throw new Error('Missing compression strategy default');
+      return fallback;
     },
     /** @plan PLAN-20260211-COMPRESSION.P12 */
     compressionProfile: (): string | undefined =>
-      getLiveSetting<string>(
-        'compression.profile',
-        options.settings.compressionProfile,
-      ),
+      getLiveSetting('compressionProfile', options.settings.compressionProfile),
     ...buildDensityEphemerals(getLiveSetting, options),
     compressionVerification: (): boolean => {
-      const value = getLiveSetting<boolean>(
+      const value = getLiveSetting(
         'compressionVerification',
         options.settings.compressionVerification,
       );
@@ -238,42 +311,42 @@ function buildDensityEphemerals(
      * @pseudocode settings-factory.md lines 90-121
      */
     densityReadWritePruning: (): boolean => {
-      const value = getLiveSetting<boolean>(
+      const value = getLiveSetting(
         'compression.density.readWritePruning',
         options.settings['compression.density.readWritePruning'],
       );
       return typeof value === 'boolean' ? value : true;
     },
     densityFileDedupe: (): boolean => {
-      const value = getLiveSetting<boolean>(
+      const value = getLiveSetting(
         'compression.density.fileDedupe',
         options.settings['compression.density.fileDedupe'],
       );
       return typeof value === 'boolean' ? value : true;
     },
     densityRecencyPruning: (): boolean => {
-      const value = getLiveSetting<boolean>(
+      const value = getLiveSetting(
         'compression.density.recencyPruning',
         options.settings['compression.density.recencyPruning'],
       );
       return typeof value === 'boolean' ? value : false;
     },
     densityRecencyRetention: (): number => {
-      const value = getLiveSetting<number>(
+      const value = getLiveSetting(
         'compression.density.recencyRetention',
         options.settings['compression.density.recencyRetention'],
       );
       return typeof value === 'number' && value >= 1 ? value : 3;
     },
     densityCompressHeadroom: (): number => {
-      const value = getLiveSetting<number>(
+      const value = getLiveSetting(
         'compression.density.compressHeadroom',
         options.settings['compression.density.compressHeadroom'],
       );
       return typeof value === 'number' && value > 0 && value <= 1 ? value : 0.6;
     },
     densityOptimizeThreshold: (): number | undefined => {
-      const value = getLiveSetting<number>(
+      const value = getLiveSetting(
         'compression.density.optimizeThreshold',
         options.settings['compression.density.optimizeThreshold'],
       );
@@ -352,10 +425,25 @@ function buildReasoningEphemerals(
   };
 }
 
+function freezeProviderRuntime(
+  providerRuntime: AgentRuntimeContextFactoryOptions['providerRuntime'],
+) {
+  return Object.freeze({
+    ...providerRuntime,
+    metadata: providerRuntime.metadata
+      ? Object.freeze({ ...providerRuntime.metadata })
+      : undefined,
+  });
+}
+
 export function createAgentRuntimeContext(
   options: AgentRuntimeContextFactoryOptions,
 ): AgentRuntimeContext {
   validateRequiredOptions(options);
+  // Every policy below is read live, per request. Reading the live policy once
+  // here as well makes a malformed stored value fail at construction, before
+  // any request is built, instead of on the first send.
+  options.readRuntimeSettings?.();
 
   const history = options.history ?? new HistoryService();
   if (options.mediaStore !== undefined) {
@@ -367,23 +455,62 @@ export function createAgentRuntimeContext(
   const ephemerals = {
     ...buildCompressionEphemerals(getLiveSetting, options),
     reasoning: buildReasoningEphemerals(getLiveSetting, options),
+    refusal: buildRefusalEphemerals(getLiveSetting, options),
   };
 
-  const providerRuntime = Object.freeze({
-    ...options.providerRuntime,
-    metadata: options.providerRuntime.metadata
-      ? Object.freeze({ ...options.providerRuntime.metadata })
-      : undefined,
-  }) as ProviderRuntimeContext;
+  const providerRuntime = freezeProviderRuntime(options.providerRuntime);
 
   const context: AgentRuntimeContext = {
+    readPromptPolicy: () =>
+      options.readRuntimeSettings?.().promptPolicy ??
+      options.settings.promptPolicy ??
+      {},
+    readCompletionBudgetSetting: () =>
+      options.readRuntimeSettings?.().maxOutputTokens ??
+      options.settings.maxOutputTokens,
+    readPromptCachingPolicy: () =>
+      options.readRuntimeSettings?.().promptCaching ??
+      options.settings.promptCaching,
+    readToolExecutionPolicy: () => {
+      const policy =
+        options.readRuntimeSettings?.().toolExecutionPolicy ??
+        options.settings.toolExecutionPolicy;
+      if (policy === undefined)
+        throw new Error('Runtime requires explicit tool execution policy');
+      return policy;
+    },
+    readToolGovernance: () => {
+      const policy =
+        options.readRuntimeSettings?.().tools ?? options.settings.tools;
+      return buildToolGovernance({
+        getEphemeralSettings: () => ({
+          'tools.allowed': policy?.allowed,
+          'tools.disabled': policy?.disabled,
+        }),
+      });
+    },
+    readStreamTimeoutPolicy: () =>
+      options.readRuntimeSettings?.().streamTimeoutPolicy ??
+      options.settings.streamTimeoutPolicy ??
+      {},
+    showCitations: () =>
+      options.readRuntimeSettings?.().showCitations ??
+      options.settings.showCitations ??
+      false,
+    readTokenUsageLogLevel: () =>
+      options.readRuntimeSettings?.().tokenUsageLogLevel ??
+      options.settings.tokenUsageLogLevel ??
+      DEFAULT_TOKEN_USAGE_LOG_LEVEL,
+    prepareProviderInvocation: options.prepareProviderInvocation,
     state: options.state,
     history,
     ephemerals,
     telemetry: options.telemetry,
+    requestDiagnostics: options.requestDiagnostics,
     provider: options.provider,
     tools: options.tools,
     providerRuntime,
+    promptEstimator: options.promptEstimator,
     ...(options.mediaStore === undefined
       ? {}
       : { mediaStore: options.mediaStore }),

@@ -1,8 +1,14 @@
+import {
+  prepareAgentPreflight,
+  captureAgentPreflightHostInput,
+} from '@vybestack/llxprt-code-agents';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import { Config, coreEvents, CoreEvent } from '@vybestack/llxprt-code-core';
 
 /**
  * Behavioral tests for the pure helper functions extracted into cliSandbox.ts
@@ -32,8 +38,8 @@ import { start_sandbox } from './utils/sandbox.js';
 import {
   auditLog,
   resetAuditLogStateForTesting,
+  CredentialAuthority,
 } from '@vybestack/llxprt-code-providers/auth.js';
-import { coreEvents, CoreEvent } from '@vybestack/llxprt-code-core';
 import { initializeOutputListenersAndFlush } from './session/outputListeners.js';
 import {
   registerSyncCleanup,
@@ -44,7 +50,11 @@ void vi.mock('./utils/sandbox.js', () => ({
   start_sandbox: vi.fn(async () => 7),
 }));
 void vi.mock('./config/config.js', () => ({
-  loadCliConfig: vi.fn(async () => ({})),
+  loadCliConfig: vi.fn(async () => ({
+    getTargetDir: () => process.cwd(),
+    getConfiguredIncludeDirectories: () => [],
+    isTrustedFolder: () => true,
+  })),
 }));
 
 function restoreEnvironmentVariable(
@@ -231,17 +241,26 @@ describe('CLI sandbox', () => {
     argv: SandboxHopOptions['argv'] = {} as SandboxHopOptions['argv'],
   ): SandboxHopOptions {
     return {
-      config: {
-        getSandbox: () => ({ command: 'docker', image: 'test-image' }),
-        getDebugMode: () => false,
-        isInteractive: () => interactive,
-      } as SandboxHopOptions['config'],
+      config: new Config({
+        targetDir: process.cwd(),
+        cwd: process.cwd(),
+        sessionId: 'sandbox-hop-fixture',
+        debugMode: false,
+        model: 'test-model',
+        interactive,
+        sandbox: { command: 'docker', image: 'test-image' },
+      }),
       settings: {
         merged: { ui: { autoConfigureMaxOldSpaceSize: false } },
+        user: { settings: {} },
       } as SandboxHopOptions['settings'],
       argv,
       workspaceRoot: '/tmp/ws',
-      runtimeSettingsService: {} as SandboxHopOptions['runtimeSettingsService'],
+      prepareSandboxPreflight: () =>
+        prepareAgentPreflight(
+          captureAgentPreflightHostInput({ runtimeId: 'sandbox-hop-fixture' }),
+          new CredentialAuthority(),
+        ),
       initialAuthFailed: false,
       readStdin: async () => '',
       hasPipedInput: false,

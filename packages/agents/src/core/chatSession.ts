@@ -1,3 +1,25 @@
+import type { ProviderFileLifecycle } from '@vybestack/llxprt-code-providers';
+import {
+  ChatHistoryAdmissions,
+  appendGenerationHistory,
+} from './generation-history.js';
+import type { RuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import type { ProviderRetryOperations } from '@vybestack/llxprt-code-core/runtime/contracts/ProviderRetryOperations.js';
+import {
+  chatResolvedBaseUrl,
+  buildChatProviderRuntime,
+  tryReadActiveProvider,
+  supportsChatCompletion,
+  completedToolResponseIds,
+  cleanupChatSessionProviderFiles,
+  initialProviderBaseUrl,
+  resolveProviderBaseUrl,
+  completedToolResponses,
+  logChatInitialization,
+  lookupProviderByName,
+  resolveExplicitAuxiliaryProvider,
+  type ProviderLookupDeps,
+} from './chatSessionProviderRuntime.js';
 /**
  * @license
  * Copyright 2025 Google LLC
@@ -6,17 +28,36 @@
 
 // ChatSession — thin coordinator that wires up the decomposed modules.
 
-import { createTokenUsageLogger } from './TokenUsageLogger.js';
+import type { AgentHistoryAdmission as SessionHistoryAdmission } from '@vybestack/llxprt-code-core/core/clientContract.js';
+import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
+import { triggerPreCompressHook } from '@vybestack/llxprt-code-core/core/lifecycleHookTriggers.js';
+import type { StructuredError } from '@vybestack/llxprt-code-core/core/turn.js';
+import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import type {
+  AgentMessageInput,
   ModelGenerationSettings,
   ModelOutput,
-  AgentMessageInput,
   ToolDeclaration,
 } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import type { ToolGroupArray } from './streamRequestHelpers.js';
-import type { ContentBlock } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { StructuredError } from '@vybestack/llxprt-code-core/core/turn.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
+import type { ToolRegistryView } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
+import type { AgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
+import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
+import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import { NoActiveProviderError } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
+import type {
+  ProviderFileBindingStore,
+  ProviderRequestCollaborators,
+} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import { createHistoryProviderFileBindingStore } from '@vybestack/llxprt-code-core/services/history/provider-file-binding.js';
+import type { RequestMediaResolutionService } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
 import type { StreamLivenessEvent } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
+import { installHistoryDensityTracking } from './chatHistoryDensity.js';
+import type { LogicalSend } from './logicalSend.js';
+import type { CompletedToolCall } from './coreToolScheduler.js';
+import { createTokenUsageLogger } from './TokenUsageLogger.js';
 
 /**
  * Neutral generation config carried by ChatSession. Extends the neutral
@@ -37,7 +78,7 @@ export interface ChatSessionConfig extends ModelGenerationSettings {
    */
   onStreamLiveness?: (event: StreamLivenessEvent) => void;
   providerRequestContext?: Record<string, unknown>;
-  tools?: ToolGroupArray;
+  tools?: ToolDeclaration[];
   toolConfig?: unknown;
   /**
    * Caller-supplied re-renderer carried onto provider options so a router
@@ -58,68 +99,70 @@ export interface ChatSessionConfig extends ModelGenerationSettings {
  * @requirement:REQ-005.5c
  */
 export interface SendMessageParams {
+  invocation?: RuntimeInvocationContext;
+  historyPrefix?: readonly IContent[];
+  modelParameters?: AdmittedModelParameters;
   message: AgentMessageInput;
   config?: ChatSessionConfig;
+  hookOwner?: AgentChatRecordingExecution['hookOwner'];
+  recordingExecution?: AgentChatRecordingExecution;
+  /** The logical request this send is an attempt of, when a turn resends it. */
+  logicalSend?: LogicalSend;
 }
-import type { CompletedToolCall } from './coreToolScheduler.js';
-import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { RuntimeProvider as IProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { PromptEnvelopeEstimate } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
-import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import type { AgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
-import type {
-  AgentRuntimeContext,
-  AgentRuntimeProviderAdapter,
-  ToolRegistryView,
-} from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import { cleanupProviderFilesForSession } from '@vybestack/llxprt-code-providers';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { triggerPreCompressHook } from '@vybestack/llxprt-code-core/core/lifecycleHookTriggers.js';
-import { PreCompressTrigger } from '@vybestack/llxprt-code-core/hooks/types.js';
-import type { ContentGenerator } from '@vybestack/llxprt-code-core/core/contentGenerator.js';
-import type { MediaAdmissionContext } from '@vybestack/llxprt-code-core/storage/media-admission-service.js';
 
 // Decomposed modules
+import type { AgentChatRecordingExecution } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import { CompressionHandler } from '../compression/CompressionHandler.js';
+import {
+  beginSemanticMediaPurge,
+  createSemanticMediaPurgeSession,
+  semanticPurgeRuntime,
+} from './chatSessionMediaLifecycle.js';
+import { createCompressionHookTrigger } from './compressionHookWiring.js';
+import {
+  COMPRESSION_PROFILE_PURPOSE,
+  resolveCompressionProvider,
+  type AuxiliaryProfilePurpose,
+} from './CompressionProfileResolver.js';
 import { ConversationManager } from './ConversationManager.js';
-import { TurnProcessor } from './TurnProcessor.js';
-import { StreamProcessor } from './StreamProcessor.js';
 import { DirectMessageProcessor } from './DirectMessageProcessor.js';
-import type { SemanticMediaPurgeSession } from './semanticMediaPurgeSession.js';
-import { createSemanticMediaPurgeSession } from './chatSessionMediaLifecycle.js';
-import type { TokenUsageLogger } from './TokenUsageLogger.js';
-import { ANTHROPIC_DEFAULT_BASE_URL } from '@vybestack/llxprt-code-providers';
+import {
+  rebindChatSessionPorts,
+  type ChatSessionPorts,
+} from './chatSessionPorts.js';
 import {
   convertPartListUnionToIContent,
   validateHistory,
 } from './MessageConverter.js';
-import { splitPartsByRole } from './agenticLoop/loopHelpers.js';
-import { resolveCompressionProvider } from './CompressionProfileResolver.js';
-import type { CompressionProfileResolverContext } from './CompressionProfileResolver.js';
+import type { SemanticMediaPurgeSession } from './semanticMediaPurgeSession.js';
+import { StreamProcessor } from './StreamProcessor.js';
+import type { TokenUsageLogger } from './TokenUsageLogger.js';
+import { TurnProcessor } from './TurnProcessor.js';
+import {
+  createRefusalRecovery,
+  HistoryRefusalReviewer,
+  refusalReviewPurpose,
+  type RefusalRecovery,
+} from '../refusal/index.js';
 
 // Re-exports — consumers import from './chatSession.js'
-export { StreamEventType } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
-export type { StreamEvent } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
 export {
-  InvalidStreamError,
   EmptyStreamError,
+  InvalidStreamError,
   isSchemaDepthError,
+  StreamEventType,
 } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
+export type { StreamEvent } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
 export {
   aggregateTextWithSpacing,
   isValidNonThoughtTextPart,
 } from './MessageConverter.js';
 
-import type { StreamEvent } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
-import type {
-  CompressionContext,
-  CompressionProviderResult,
-} from '@vybestack/llxprt-code-core/core/compression/types.js';
-import { CompressionProfileNotFoundError } from '@vybestack/llxprt-code-core/core/compression/types.js';
-import type { PerformCompressionResult } from './turn.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import { resolveModelForSystemPrompt } from './systemPromptModel.js';
+import type { StreamEvent } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
+import type { CompressionProviderResult } from '@vybestack/llxprt-code-core/core/compression/types.js';
+import { resolveSystemPromptForTurn } from './systemPromptModel.js';
+import type { PerformCompressionResult } from './turn.js';
 
 /**
  * Assembles the complete system prompt for a turn, given the freshly-resolved
@@ -201,15 +244,10 @@ export class AgentExecutionBlockedError extends Error {
  * Delegates to focused modules: CompressionHandler, ConversationManager,
  * TurnProcessor, StreamProcessor, DirectMessageProcessor.
  */
-interface SessionHistoryAdmission {
-  readonly history: readonly IContent[];
-  readonly release: () => Promise<void>;
-}
-
 export class ChatSession {
   private logger = new DebugLogger('llxprt:gemini:chat');
   private readonly runtimeState: AgentRuntimeState;
-  private readonly historyService: HistoryService;
+  private historyService: HistoryService;
   private readonly generationConfig: ChatSessionConfig;
 
   // Composed modules
@@ -217,33 +255,41 @@ export class ChatSession {
   private readonly conversationManager: ConversationManager;
   private readonly turnProcessor: TurnProcessor;
   private readonly streamProcessor: StreamProcessor;
-  private readonly directMessageProcessor: DirectMessageProcessor;
+  private readonly directProcessor: DirectMessageProcessor;
   private readonly tokenUsageLogger: TokenUsageLogger;
-  private readonly semanticMediaPurge: SemanticMediaPurgeSession;
+  private semanticMediaPurge: SemanticMediaPurgeSession;
   private readonly compressionLoadBalancerRoundRobinIndexes = new Map<
     string,
     number
   >();
-  private readonly systemPromptAssembler?: SystemPromptAssembler;
   /** Serializes per-turn system-prompt resolution against send hand-off. */
   private systemPromptTurnChain: Promise<void> = Promise.resolve();
   private setHistoryAdmission?: SessionHistoryAdmission;
-  private retainedHistoryAdmissions: readonly SessionHistoryAdmission[] = [];
-  private historyAdmissionSequence = 0;
+  private readonly historyAdmissions = new ChatHistoryAdmissions();
+  private removeDensityWrapper?: () => void;
 
   constructor(
-    private readonly runtimeContext: AgentRuntimeContext,
-    contentGenerator: ContentGenerator,
+    private ports: ChatSessionPorts,
+    private readonly config: Config | undefined,
+    private readonly mediaResolver: RequestMediaResolutionService | undefined,
+    private readonly requestMediaBudgetBytes: number | undefined,
+    private providerFileBindings: ProviderFileBindingStore | undefined,
+    private readonly providerFileLifecycle: ProviderFileLifecycle | undefined,
+    tryBucketFailover: ProviderRetryOperations['tryBucketFailover'],
+    readCurrentBucket: ProviderRetryOperations['readCurrentBucket'],
+    _contentGenerator: ContentGenerator,
     generationConfig: ChatSessionConfig = {},
     initialHistory: readonly IContent[] = [],
     triggerCompressionHook: typeof triggerPreCompressHook = triggerPreCompressHook,
-    systemPromptAssembler?: SystemPromptAssembler,
+    private readonly systemPromptAssembler?: SystemPromptAssembler,
   ) {
-    this.runtimeState = this.runtimeContext.state;
-    this.historyService = this.runtimeContext.history;
+    this.runtimeState = this.ports.runtime.state;
+    this.historyService = this.ports.runtime.history;
     this.generationConfig = generationConfig;
-    this.semanticMediaPurge = this._createSemanticMediaPurgeSession();
-    this.systemPromptAssembler = systemPromptAssembler;
+    this.semanticMediaPurge = createSemanticMediaPurgeSession(
+      () => this.ports.runtime.ephemerals.semanticMediaPurge(),
+      this.historyService,
+    );
     // Carry the assembler onto the generation config so the three send seams
     // (TurnProcessor/StreamProcessor/DirectMessageProcessor) thread it onto
     // the provider options alongside systemInstruction. A router provider
@@ -251,7 +297,6 @@ export class ChatSession {
     if (systemPromptAssembler !== undefined) {
       this.generationConfig.systemPromptAssembler = systemPromptAssembler;
     }
-    void contentGenerator;
 
     // Wire density-dirty tracking on historyService.add
     this._installDensityWrapper();
@@ -259,119 +304,164 @@ export class ChatSession {
     validateHistory(initialHistory);
 
     const model = this.runtimeState.model;
-    this.logger.debug('ChatSession initialized:', {
-      model,
-      initialHistoryLength: initialHistory.length,
-      hasHistoryService: true,
-      hasRuntimeState: true,
-    });
+    logChatInitialization(this.logger, model, initialHistory.length);
 
     // Create composed modules
-    const providerResolver = (ctx: string) =>
-      this.resolveProviderForRuntime(ctx);
-    const providerRuntimeBuilder = (s: string, m?: Record<string, unknown>) =>
-      this.buildProviderRuntime(s, m);
-    const resolveBaseUrl = (p: IProvider) => this.resolveProviderBaseUrl(p);
+    const resolveBaseUrl = (p: IProvider) =>
+      resolveProviderBaseUrl(p, this.runtimeState.baseUrl);
 
-    this.compressionHandler = new CompressionHandler(
-      this.runtimeContext,
-      this.historyService,
-      this.generationConfig,
-      this.resolveCompressionProvider.bind(this),
-      async (context: CompressionContext) => {
-        const config = this.runtimeContext.providerRuntime.config;
-        if (config) {
-          await triggerCompressionHook(
-            config,
-            context.trigger === 'auto'
-              ? PreCompressTrigger.Auto
-              : PreCompressTrigger.Manual,
-          );
-        }
-      },
-    );
+    this.compressionHandler = this.createCompression(triggerCompressionHook);
 
-    this.tokenUsageLogger = createTokenUsageLogger(this.runtimeContext);
+    this.tokenUsageLogger = this.createTokenUsageLogger();
     this.compressionHandler.tokenUsageLogger = this.tokenUsageLogger;
 
     // Resolve the Anthropic default base URL at construction time so that
     // streaming turns from native Anthropic are stamped with an explicit
     // endpoint. Load balancer endpoints are resolved per-request in
     // resolveProviderBaseUrl (see TurnProcessor._commitSendResult).
-    const initialBaseUrl =
-      this.runtimeState.baseUrl ??
-      (this.runtimeState.provider === 'anthropic'
-        ? ANTHROPIC_DEFAULT_BASE_URL
-        : undefined);
+    const initialBaseUrl = initialProviderBaseUrl(
+      this.runtimeState.provider,
+      this.runtimeState.baseUrl,
+    );
 
     this.conversationManager = new ConversationManager(
       this.historyService,
-      this.runtimeContext,
+      this.ports.conversation,
       initialBaseUrl,
     );
 
     this.conversationManager.importInitialHistory(initialHistory, model);
 
     this.streamProcessor = new StreamProcessor(
-      this.runtimeContext,
+      this.ports.stream,
+      this.config,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      tryBucketFailover,
+      readCurrentBucket,
       this.conversationManager,
       this.compressionHandler,
-      providerResolver,
-      providerRuntimeBuilder,
+      this.resolveProviderForRuntime.bind(this),
+      this.buildProviderRuntime.bind(this),
       this.historyService,
       this.generationConfig,
     );
 
-    const { turnProcessor, directMessageProcessor } =
-      this._buildMessageProcessors(
-        this.runtimeContext,
-        providerResolver,
-        providerRuntimeBuilder,
-        resolveBaseUrl,
-      );
-    this.turnProcessor = turnProcessor;
-    this.directMessageProcessor = directMessageProcessor;
-  }
-
-  private _createSemanticMediaPurgeSession(): SemanticMediaPurgeSession {
-    return createSemanticMediaPurgeSession(
-      this.runtimeContext,
-      this.historyService,
-    );
-  }
-
-  private _buildMessageProcessors(
-    view: AgentRuntimeContext,
-    providerResolver: (ctx: string) => IProvider,
-    providerRuntimeBuilder: (
-      s: string,
-      m?: Record<string, unknown>,
-    ) => ProviderRuntimeContext,
-    resolveBaseUrl: (p: IProvider) => string | undefined,
-  ): {
-    turnProcessor: TurnProcessor;
-    directMessageProcessor: DirectMessageProcessor;
-  } {
-    const turnProcessor = new TurnProcessor(
-      view,
+    this.turnProcessor = new TurnProcessor(
+      this.ports.turn,
+      this.config,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
       this.compressionHandler,
-      providerResolver,
-      providerRuntimeBuilder,
+      (contextLabel) => this.resolveProviderForRuntime(contextLabel),
+      (source, extras) => this.buildProviderRuntime(source, extras),
       this.generationConfig,
       this.historyService,
       this.streamProcessor,
       resolveBaseUrl,
+      this.createRefusalRecovery(),
     );
+    this.directProcessor = this.createDirectMessageProcessor();
+  }
 
-    const directMessageProcessor = new DirectMessageProcessor(
-      view,
-      providerResolver,
-      providerRuntimeBuilder,
+  /** Refusal recovery whose reviewer reads this session's live history. */
+  private createRefusalRecovery(): RefusalRecovery {
+    const reviewer = new HistoryRefusalReviewer({
+      history: () => this.historyService,
+      runtimeState: this.runtimeState,
+      config: () => this.getConfig(),
+      compressionProfile: () =>
+        this.ports.compression.ephemerals.compressionProfile(),
+      resolveProvider: (profile, setting) =>
+        this.resolveAuxiliaryProvider(profile, refusalReviewPurpose(setting)),
+      usageLogger: () =>
+        this.compressionHandler.tokenUsageLogger ?? this.tokenUsageLogger,
+    });
+    return createRefusalRecovery(this.ports.turn.ephemerals.refusal, reviewer);
+  }
+
+  private createTokenUsageLogger(): TokenUsageLogger {
+    return createTokenUsageLogger(
+      () => this.ports.runtime.readTokenUsageLogLevel(),
+      this.ports.runtime.state.sessionId,
+      this.config,
+    );
+  }
+
+  private createDirectMessageProcessor(): DirectMessageProcessor {
+    return new DirectMessageProcessor(
+      this.ports.direct,
+      this.config,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      (contextLabel) => this.resolveProviderForRuntime(contextLabel),
+      (source, extras) => this.buildProviderRuntime(source, extras),
       this.generationConfig,
       this.historyService,
     );
+  }
 
-    return { turnProcessor, directMessageProcessor };
+  takeHistoryAdmissions(): readonly SessionHistoryAdmission[] {
+    const admissions = this.historyAdmissions.all;
+    this.historyAdmissions.all = [];
+    this.setHistoryAdmission = undefined;
+    return admissions;
+  }
+
+  prepareHistoryRebind(
+    history: HistoryService,
+    previousChat?: Pick<ChatSession, 'takeHistoryAdmissions'>,
+  ): () => void {
+    const providerFileBindings = createHistoryProviderFileBindingStore(history);
+    const ports = rebindChatSessionPorts(this.ports, history);
+    const semanticMediaPurge = createSemanticMediaPurgeSession(
+      () => ports.runtime.ephemerals.semanticMediaPurge(),
+      history,
+    );
+    return () => {
+      this.historyAdmissions.all = [
+        ...this.historyAdmissions.all,
+        ...(previousChat?.takeHistoryAdmissions() ?? []),
+      ];
+      this.removeDensityWrapper?.();
+      this.removeDensityWrapper = undefined;
+      this.ports = ports;
+      this.historyService = history;
+      this.providerFileBindings = providerFileBindings;
+      this.compressionHandler.rebindHistory(
+        ports.compression,
+        providerFileBindings,
+      );
+      this.conversationManager.rebindHistory(ports.conversation);
+      this.streamProcessor.rebindHistory(ports.stream, providerFileBindings);
+      this.turnProcessor.rebindHistory(ports.turn, providerFileBindings);
+      this.directProcessor.rebindHistory(ports.direct, providerFileBindings);
+      this.semanticMediaPurge = semanticMediaPurge;
+      this._installDensityWrapper();
+    };
+  }
+
+  private createCompression(
+    triggerCompressionHook: typeof triggerPreCompressHook,
+  ): CompressionHandler {
+    return new CompressionHandler(
+      this.ports.compression,
+      this.config,
+      this.historyService,
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      this.generationConfig,
+      this.resolveCompressionProvider.bind(this),
+      createCompressionHookTrigger(triggerCompressionHook),
+    );
   }
 
   // ── Density wrapper ──────────────────────────────────────────────
@@ -379,64 +469,35 @@ export class ChatSession {
   private static readonly DENSITY_WRAPPED = Symbol('densityWrapped');
 
   private _installDensityWrapper(): void {
-    if (typeof this.historyService.add !== 'function') return;
-    const hs = this.historyService as unknown as Record<symbol, unknown>;
-    if (hs[ChatSession.DENSITY_WRAPPED] === true) return;
-    const originalAdd = this.historyService.add.bind(this.historyService);
-    this.historyService.add = (...args: Parameters<typeof originalAdd>) => {
-      const result = originalAdd(...args);
-      this.compressionHandler.markDensityDirty();
-      return result;
-    };
-    hs[ChatSession.DENSITY_WRAPPED] = true;
+    this.removeDensityWrapper = installHistoryDensityTracking(
+      this.historyService,
+      () => this.compressionHandler.markDensityDirty(),
+      ChatSession.DENSITY_WRAPPED,
+    );
   }
 
   // ── Provider resolution (stays on coordinator) ───────────────────
 
-  private getActiveProvider(): IProvider | undefined {
-    try {
-      return this.runtimeContext.provider.getActiveProvider();
-    } catch {
-      return undefined;
-    }
-  }
+  private getActiveProvider = (): IProvider | undefined =>
+    tryReadActiveProvider(() =>
+      this.ports.runtime.provider.getActiveProvider(),
+    );
 
-  private lookupProviderByName(
-    adapter: AgentRuntimeProviderAdapter,
-    desiredProviderName: string,
-    compressionProfileName: string,
-  ): IProvider | undefined {
-    if (typeof adapter.getProviderByName !== 'function') {
-      return undefined;
-    }
-    try {
-      const candidate = adapter.getProviderByName(desiredProviderName);
-      if (candidate !== undefined) {
-        const active = this.getActiveProvider();
-        if (active !== undefined && active.name !== desiredProviderName) {
-          this.logger.debug(
-            () =>
-              `[ChatSession] selected provider '${desiredProviderName}' via getProviderByName (active remains '${active.name}') [${compressionProfileName}]`,
-          );
-        }
-        return candidate;
-      }
-    } catch (error) {
-      this.logger.debug(
-        () =>
-          `[ChatSession] provider lookup skipped (${compressionProfileName}): ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    return undefined;
+  private get providerLookup(): ProviderLookupDeps {
+    return {
+      adapter: this.ports.runtime.provider,
+      active: this.getActiveProvider,
+      logger: this.logger,
+    };
   }
 
   resolveProviderForRuntime(compressionProfileName: string): IProvider {
     const desiredProviderName = this.runtimeState.provider.trim();
-    const adapter = this.runtimeContext.provider;
+    const adapter = this.ports.runtime.provider;
 
     if (desiredProviderName) {
-      const candidate = this.lookupProviderByName(
-        adapter,
+      const candidate = lookupProviderByName(
+        this.providerLookup,
         desiredProviderName,
         compressionProfileName,
       );
@@ -447,7 +508,7 @@ export class ChatSession {
 
     let provider = this.getActiveProvider();
     if (!provider) {
-      throw new Error('No active provider configured');
+      throw new NoActiveProviderError('No active provider configured');
     }
 
     if (desiredProviderName && provider.name !== desiredProviderName) {
@@ -470,152 +531,78 @@ export class ChatSession {
     return provider;
   }
 
-  private resolveExplicitCompressionProvider(
-    profileName: string,
-    providerName: string,
-    lookupProviderName: string = providerName,
-  ): IProvider {
-    const adapter = this.runtimeContext.provider;
-    const lookupResult = this.lookupProviderByName(
-      adapter,
-      lookupProviderName,
-      `compression.profile:${profileName}`,
-    );
-    if (lookupResult) {
-      return lookupResult;
-    }
-
-    const activeProvider = this.getActiveProvider();
-    if (
-      activeProvider?.name === providerName ||
-      activeProvider?.name === lookupProviderName
-    ) {
-      return activeProvider;
-    }
-
-    throw new CompressionProfileNotFoundError(
-      profileName,
-      `provider '${lookupProviderName}' is not available for compression.profile: provider lookup by name is required when it is not already active`,
-    );
-  }
-
   providerSupportsIContent(provider: IProvider | undefined): boolean {
-    if (!provider) return false;
-    return (
-      typeof (provider as { generateChatCompletion?: unknown })
-        .generateChatCompletion === 'function'
-    );
+    return supportsChatCompletion(provider);
   }
 
-  // ── Compression profile resolution (delegated to CompressionProfileResolver) ──
+  // ── Auxiliary profile resolution (delegated to CompressionProfileResolver) ──
 
-  private getCompressionProfileResolverContext(): CompressionProfileResolverContext {
-    return {
-      providerRuntime: this.runtimeContext.providerRuntime,
-      runtimeState: this.runtimeState,
-      resolveExplicitCompressionProvider:
-        this.resolveExplicitCompressionProvider.bind(this),
-      roundRobinIndexes: this.compressionLoadBalancerRoundRobinIndexes,
-    };
-  }
-
-  private async resolveCompressionProvider(
+  private resolveCompressionProvider(
     profileName: string | undefined,
   ): Promise<CompressionProviderResult> {
-    return resolveCompressionProvider(
-      this.getCompressionProfileResolverContext(),
+    return this.resolveAuxiliaryProvider(
       profileName,
-      () =>
-        this.resolveProviderForRuntime(
-          'ChatSession.resolveCompressionProvider.default',
-        ),
+      COMPRESSION_PROFILE_PURPOSE,
     );
   }
 
-  private resolveProviderBaseUrl(provider: IProvider): string | undefined {
-    // Load balancers: use the last-selected sub-profile's base URL so that
-    // turns are stamped with the actual endpoint that generated them. This
-    // enables cross-endpoint thinking-block stripping when a load balancer
-    // rotates between Anthropic-compatible endpoints (e.g. z.ai and native
-    // Anthropic).
-    const lbProvider = provider as unknown as {
-      getLastSelectedBaseUrl?: () => string | undefined;
-    };
-    if (typeof lbProvider.getLastSelectedBaseUrl === 'function') {
-      const lbBaseUrl = lbProvider.getLastSelectedBaseUrl();
-      if (lbBaseUrl) return lbBaseUrl;
-    }
-    // Native Anthropic without an explicit base URL defaults to
-    // api.anthropic.com. Stamping turns with this default ensures they are
-    // distinguishable from z.ai turns and can be stripped when switching.
-    if (provider.name === 'anthropic') {
-      return this.runtimeState.baseUrl ?? ANTHROPIC_DEFAULT_BASE_URL;
-    }
-    return this.runtimeState.baseUrl;
+  /**
+   * Resolves a saved profile into an isolated provider for compression or
+   * refusal review. The foreground session never loads the profile.
+   */
+  private async resolveAuxiliaryProvider(
+    profileName: string | undefined,
+    purpose: AuxiliaryProfilePurpose,
+  ): Promise<CompressionProviderResult> {
+    return resolveCompressionProvider(
+      {
+        purpose,
+        profileDefinitions: this.ports.runtime.profileDefinitions,
+        providerRuntime: this.ports.runtime.providerRuntime,
+        prepareProviderInvocation: this.ports.runtime.prepareProviderInvocation,
+        runtimeState: this.runtimeState,
+        readProviderKeys: () => this.ports.runtime.provider.getProviderKeys(),
+        resolveExplicitCompressionProvider: (profile, provider) =>
+          resolveExplicitAuxiliaryProvider(
+            this.providerLookup,
+            purpose,
+            profile,
+            provider,
+          ),
+        roundRobinIndexes: this.compressionLoadBalancerRoundRobinIndexes,
+      },
+      profileName,
+      () => this.resolveProviderForRuntime(`${purpose.source}.default`),
+      this.mediaResolver,
+      this.requestMediaBudgetBytes,
+      this.providerFileBindings,
+      this.providerFileLifecycle,
+      this.getConfig(),
+    );
   }
 
   private buildProviderRuntime(
     source: string,
     metadata: Record<string, unknown> = {},
-  ): ProviderRuntimeContext {
-    const baseRuntime = this.runtimeContext.providerRuntime;
-    const runtimeId = baseRuntime.runtimeId ?? this.runtimeState.runtimeId;
-
-    return {
-      ...baseRuntime,
-      runtimeId,
-      metadata: {
-        ...(baseRuntime.metadata ?? {}),
-        source,
-        ...metadata,
-      },
-    };
+  ): ProviderRequestCollaborators {
+    return buildChatProviderRuntime(
+      this.ports.runtime.providerRuntime,
+      this.runtimeState.runtimeId,
+      source,
+      metadata,
+    );
   }
 
   // ── Public API — thin delegation ─────────────────────────────────
 
-  private _requiresObservedSemanticPurgeCacheWrite(
-    provider: IProvider,
-  ): boolean {
-    const promptCaching =
-      this.runtimeContext.providerRuntime.settingsService.get('prompt-caching');
-    const validPromptCachingValues = new Set<unknown>([
-      undefined,
-      'off',
-      '5m',
-      '1h',
-      '24h',
-    ]);
-    if (!validPromptCachingValues.has(promptCaching)) {
-      throw new Error(
-        `Invalid prompt-caching setting for semantic media purge: ${String(promptCaching)}`,
-      );
-    }
-    return (
-      provider.getMediaTransportCapabilities?.().explicitCacheBreakpoints ===
-        true &&
-      promptCaching !== undefined &&
-      promptCaching !== 'off'
-    );
-  }
-
-  private _beginSemanticMediaPurge(): ReturnType<
-    SemanticMediaPurgeSession['begin']
-  > {
-    if (!this.semanticMediaPurge.isEnabled()) return Promise.resolve(undefined);
-    const active = this.runtimeContext.provider.getActiveProvider();
-    const desiredName = this.runtimeState.provider;
-    const provider =
-      active.name === desiredName
-        ? active
-        : this.runtimeContext.provider.getProviderByName?.(desiredName);
-    if (provider === undefined) {
-      throw new Error(
-        `Provider '${desiredName}' is unavailable for semantic media purge`,
-      );
-    }
-    return this.semanticMediaPurge.begin(
-      this._requiresObservedSemanticPurgeCacheWrite(provider),
+  private _beginSemanticMediaPurge(
+    execution?: AgentChatRecordingExecution,
+  ): ReturnType<SemanticMediaPurgeSession['begin']> {
+    return beginSemanticMediaPurge(
+      this.semanticMediaPurge,
+      semanticPurgeRuntime(this.ports.runtime),
+      this.runtimeState.provider,
+      execution,
     );
   }
 
@@ -627,24 +614,16 @@ export class ChatSession {
    * `body.model` on the wire even after a mid-session `/model` change
    * (issue #3136). No-op when no assembler was injected.
    */
-  private async _resolveSystemPromptForTurn(): Promise<void> {
-    if (!this.systemPromptAssembler) {
-      return;
-    }
-    const config = this.runtimeContext.providerRuntime.config;
-    const model = config
-      ? resolveModelForSystemPrompt(config)
-      : this.runtimeState.model;
-    const systemInstruction = await this.systemPromptAssembler.assemble({
-      provider: this.runtimeState.provider,
+  private async _resolveSystemPromptForTurn(model: string): Promise<void> {
+    await resolveSystemPromptForTurn(
+      this.systemPromptAssembler,
+      this.runtimeState.provider,
       model,
-    });
-    this.generationConfig.systemInstruction = systemInstruction;
-    const tokens = await this.historyService.estimateTokensForText(
-      systemInstruction,
-      model,
+      this.historyService,
+      (instruction) => {
+        this.generationConfig.systemInstruction = instruction;
+      },
     );
-    this.historyService.setBaseTokenOffset(tokens);
   }
 
   /**
@@ -662,6 +641,7 @@ export class ChatSession {
    */
   private async _withResolvedSystemPrompt<T>(
     send: () => Promise<T>,
+    parameters: AdmittedModelParameters | undefined,
   ): Promise<T> {
     // Only the RESOLUTION is serialized, never the send. Concurrent sends are
     // intended behavior (see chatSession.runtime.timeout.test.ts: "two
@@ -672,7 +652,9 @@ export class ChatSession {
     // (generationConfig.systemInstruction + base token offset) atomic, so two
     // turns cannot resolve interleaved and produce a torn prompt.
     const resolved = this.systemPromptTurnChain.then(() =>
-      this._resolveSystemPromptForTurn(),
+      this._resolveSystemPromptForTurn(
+        parameters?.route?.model ?? this.runtimeState.model,
+      ),
     );
     // Keep the chain alive after a failed resolution; a rejection must not
     // permanently wedge every later send.
@@ -687,31 +669,58 @@ export class ChatSession {
   async sendMessage(
     params: SendMessageParams,
     prompt_id: string,
+    execution:
+      | AgentChatRecordingExecution
+      | undefined = params.recordingExecution,
   ): Promise<ModelOutput> {
-    return this._withResolvedSystemPrompt(() =>
-      this.turnProcessor.sendMessage(params, prompt_id, () =>
-        this._beginSemanticMediaPurge(),
-      ),
+    return this._withResolvedSystemPrompt(
+      () =>
+        this.turnProcessor.sendMessage(
+          { ...params, recordingExecution: execution },
+          prompt_id,
+          () => this._beginSemanticMediaPurge(execution),
+        ),
+      params.modelParameters,
     );
   }
 
   async sendMessageStream(
     params: SendMessageParams,
     prompt_id: string,
+    execution?: AgentChatRecordingExecution,
   ): Promise<AsyncGenerator<StreamEvent>> {
-    return this._withResolvedSystemPrompt(() =>
-      this.turnProcessor.sendMessageStream(params, prompt_id, () =>
-        this._beginSemanticMediaPurge(),
-      ),
+    return this._withResolvedSystemPrompt(
+      () =>
+        this.turnProcessor.sendMessageStream(
+          { ...params, recordingExecution: execution },
+          prompt_id,
+          () => this._beginSemanticMediaPurge(execution),
+        ),
+      params.modelParameters,
     );
   }
 
   async generateDirectMessage(
     params: SendMessageParams,
     prompt_id: string,
+    execution?: AgentChatRecordingExecution,
   ): Promise<ModelOutput> {
-    return this._withResolvedSystemPrompt(() =>
-      this.directMessageProcessor.generateDirectMessage(params, prompt_id),
+    return this._withResolvedSystemPrompt(
+      () =>
+        this.directProcessor.generateDirectMessage(
+          {
+            ...params,
+            config: {
+              ...params.config,
+              systemInstruction:
+                params.config?.systemInstruction ??
+                this.generationConfig.systemInstruction,
+            },
+          },
+          prompt_id,
+          execution,
+        ),
+      params.modelParameters,
     );
   }
 
@@ -728,11 +737,11 @@ export class ChatSession {
   }
 
   getToolsView(): ToolRegistryView {
-    return this.runtimeContext.tools;
+    return this.ports.runtime.tools;
   }
 
   setTools(tools: ToolDeclaration[]): void {
-    this.generationConfig.tools = [{ functionDeclarations: tools }];
+    this.generationConfig.tools = tools;
   }
 
   clearTools(): void {
@@ -743,56 +752,28 @@ export class ChatSession {
     return this.conversationManager.getHistory(curated);
   }
 
-  private async admitSetHistory(
+  private admitSetHistory(
     history: readonly IContent[],
   ): Promise<SessionHistoryAdmission | undefined> {
-    const mediaAdmission = this.runtimeContext.mediaAdmission;
-    const hasLocalMedia = history.some((content) =>
-      content.blocks.some(
-        (block) =>
-          block.type === 'media' &&
-          (block.encoding === 'base64' || block.encoding === 'reference'),
-      ),
+    return this.historyAdmissions.admit(
+      history,
+      this.ports.runtime.mediaAdmission,
     );
-    if (mediaAdmission === undefined || !hasLocalMedia) return undefined;
-    this.historyAdmissionSequence += 1;
-    const context: MediaAdmissionContext = {
-      turnId: `set-history:${this.historyAdmissionSequence}`,
-      source: `set-history:${this.historyAdmissionSequence}`,
-    };
-    const admitted = await mediaAdmission.admitContents(history, context);
-    const ownership: SessionHistoryAdmission = {
-      history: admitted,
-      release: () => mediaAdmission.releaseContents(admitted, context),
-    };
-    this.retainedHistoryAdmissions = [
-      ...this.retainedHistoryAdmissions,
-      ownership,
-    ];
-    return ownership;
   }
 
-  private async releaseSessionHistoryAdmissions(
+  private releaseSessionHistoryAdmissions(
     admissions: readonly SessionHistoryAdmission[],
   ): Promise<readonly unknown[]> {
-    const failures: unknown[] = [];
-    for (const admission of admissions) {
-      try {
-        await admission.release();
-        this.retainedHistoryAdmissions = this.retainedHistoryAdmissions.filter(
-          (candidate) => candidate !== admission,
-        );
-      } catch (error: unknown) {
-        failures.push(error);
-      }
-    }
-    return failures;
+    return this.historyAdmissions.release(admissions);
   }
 
   async clearHistory(): Promise<void> {
-    await cleanupProviderFilesForSession(this.runtimeState.runtimeId);
+    await cleanupChatSessionProviderFiles(
+      this.providerFileLifecycle,
+      this.runtimeState.runtimeId,
+    );
     const releaseFailures = await this.releaseSessionHistoryAdmissions(
-      this.retainedHistoryAdmissions,
+      this.historyAdmissions.all,
     );
     if (releaseFailures.length > 0) {
       throw new AggregateError(
@@ -802,14 +783,38 @@ export class ChatSession {
     }
     this.setHistoryAdmission = undefined;
     this.conversationManager.clearHistory();
+    this.streamProcessor.resetRefusalContextBaseline();
+  }
+
+  dispose(): void {
+    this.streamProcessor.dispose();
   }
 
   addHistory(content: IContent): void {
     this.conversationManager.addHistory(content);
   }
 
+  async appendGeneration(
+    input: readonly IContent[],
+    response: ModelOutput,
+    model: string,
+    signal: AbortSignal,
+    historyOrigin?: object,
+  ): Promise<void> {
+    return appendGenerationHistory(
+      this.historyService,
+      (contents) => this.admitSetHistory(contents),
+      (admissions) => this.releaseSessionHistoryAdmissions(admissions),
+      input,
+      response,
+      model,
+      signal,
+      historyOrigin,
+    );
+  }
+
   async admitAndAddHistory(content: IContent): Promise<void> {
-    const mediaAdmission = this.runtimeContext.mediaAdmission;
+    const mediaAdmission = this.ports.runtime.mediaAdmission;
     const admitted =
       mediaAdmission === undefined
         ? content
@@ -822,14 +827,17 @@ export class ChatSession {
   }
 
   async verifyHistoryMedia(history: readonly IContent[]): Promise<void> {
-    await this.runtimeContext.mediaAdmission?.verifyHistory(history);
+    await this.ports.runtime.mediaAdmission?.verifyHistory(history);
   }
 
-  async setHistory(history: readonly IContent[]): Promise<void> {
+  async setHistory(
+    history: readonly IContent[],
+    historyOrigin?: object,
+  ): Promise<void> {
     const ownership = await this.admitSetHistory(history);
     const admitted = ownership?.history ?? history;
     try {
-      await this.conversationManager.setHistory(admitted);
+      await this.conversationManager.setHistory(admitted, historyOrigin);
     } catch (error: unknown) {
       if (ownership === undefined) throw error;
       const cleanupFailures = await this.releaseSessionHistoryAdmissions([
@@ -866,7 +874,7 @@ export class ChatSession {
 
   async performCompression(
     prompt_id: string,
-    options?: { bypassCooldown?: boolean; trigger?: 'manual' | 'auto' },
+    options?: Parameters<CompressionHandler['performCompression']>[1],
   ): Promise<PerformCompressionResult> {
     return this.compressionHandler.performCompression(prompt_id, options);
   }
@@ -914,24 +922,7 @@ export class ChatSession {
     _model: string,
     toolCalls: CompletedToolCall[],
   ): void {
-    const allBlocks = toolCalls.flatMap((toolCall): ContentBlock[] => {
-      // Defensive for deserialized/test-cast tool responses that bypass the
-      // static ToolCallResponseInfo contract.
-      const response = toolCall.response as
-        | { responseParts?: unknown }
-        | undefined;
-      const responseParts = response?.responseParts;
-      if (!Array.isArray(responseParts)) {
-        this.logger.warn(
-          () =>
-            `recordCompletedToolCalls: skipping tool call '${toolCall.request.callId}' because responseParts is not an array`,
-        );
-        return [];
-      }
-      return responseParts as ContentBlock[];
-    });
-    const { functionResponses } = splitPartsByRole(allBlocks);
-
+    const functionResponses = completedToolResponses(toolCalls, this.logger);
     // Only persist the tool-response side eagerly. The assistant tool_call is
     // already recorded by the preceding model stream, and any non-tool-response
     // continuation text can be recorded by the normal next-turn finalization
@@ -943,11 +934,7 @@ export class ChatSession {
         speaker: 'tool',
         blocks: functionResponses,
       });
-      const responseCallIds = functionResponses
-        .map((response) =>
-          response.type === 'tool_response' ? response.callId : undefined,
-        )
-        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      const responseCallIds = completedToolResponseIds(functionResponses);
       this.turnProcessor.markToolResponsesRecorded(responseCallIds);
       this.streamProcessor.markToolResponsesRecorded(responseCallIds);
     }
@@ -993,10 +980,19 @@ export class ChatSession {
   async enforceContextWindow(
     pendingTokens: number,
     promptId: string,
+    transcriptPathProvider?: () => string | undefined,
+    historyOrigin?: object,
+    hookOwner?: AgentChatRecordingExecution['hookOwner'],
+    modelParameters?: AdmittedModelParameters,
   ): Promise<void> {
     return this.compressionHandler.enforceContextWindow(
       pendingTokens,
       promptId,
+      undefined,
+      transcriptPathProvider,
+      historyOrigin,
+      hookOwner,
+      modelParameters,
     );
   }
 
@@ -1012,7 +1008,7 @@ export class ChatSession {
    * through Config.getContentGeneratorConfig().providerManager (issue #2815).
    */
   getContextLimit(): number {
-    return this.runtimeContext.ephemerals.contextLimit();
+    return this.ports.runtime.ephemerals.contextLimit();
   }
 
   /**
@@ -1022,25 +1018,29 @@ export class ChatSession {
    * Returns undefined when no endpoint is resolvable. Used for error
    * reporting so failures name the actual endpoint (@issue #2231); note that
    * provider resolution follows the same path a send would (including an
-   * enforced active-provider switch), and resolution failures must never
-   * mask the error being reported.
+   * enforced active-provider switch). Only the absence of an active provider
+   * yields undefined; any other resolution failure propagates to the caller.
    */
   getResolvedBaseUrl(): string | undefined {
-    try {
-      const provider = this.resolveProviderForRuntime(
-        'ChatSession.getResolvedBaseUrl',
-      );
-      return this.resolveProviderBaseUrl(provider);
-    } catch {
-      return undefined;
-    }
+    return chatResolvedBaseUrl(
+      () => this.resolveProviderForRuntime('ChatSession.getResolvedBaseUrl'),
+      this.runtimeState.baseUrl,
+    );
   }
 
   /**
    * Returns the Config instance from the provider runtime.
    * Used by Turn and other consumers to access ephemeral settings.
    */
+  getStreamTimeoutPolicy() {
+    return this.ports.runtime.readStreamTimeoutPolicy();
+  }
+
+  shouldShowCitations(): boolean {
+    return this.ports.runtime.showCitations();
+  }
+
   getConfig(): Config | undefined {
-    return this.runtimeContext.providerRuntime.config;
+    return this.config;
   }
 }

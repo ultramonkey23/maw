@@ -47,6 +47,29 @@ function createStatRow(
   return row;
 }
 
+function buildRefusalRows(activeModels: ActiveModelEntry[]): StatRowData[] {
+  if (!activeModels.some(([, m]) => m.api.totalRefusals > 0)) return [];
+  return [
+    createStatRow(activeModels, 'Refusals', (m) => (
+      <Text
+        color={
+          m.api.totalRefusals > 0 ? theme.status.warning : theme.text.primary
+        }
+      >
+        {m.api.totalRefusals.toLocaleString()}
+      </Text>
+    )),
+    createStatRow(activeModels, 'Refusals by category', (m) => {
+      const categories = m.api.refusalsByCategory ?? [];
+      return categories.length === 0
+        ? '—'
+        : categories
+            .map(({ category, count }) => `${category ?? 'unknown'}: ${count}`)
+            .join(', ');
+    }),
+  ];
+}
+
 function buildApiSectionRows(activeModels: ActiveModelEntry[]): StatRowData[] {
   return [
     { metric: 'API', isSection: true },
@@ -65,6 +88,7 @@ function buildApiSectionRows(activeModels: ActiveModelEntry[]): StatRowData[] {
         </Text>
       );
     }),
+    ...buildRefusalRows(activeModels),
     createStatRow(activeModels, 'Avg Latency', (m) =>
       formatDuration(calculateAverageLatency(m)),
     ),

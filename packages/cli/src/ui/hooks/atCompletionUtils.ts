@@ -7,13 +7,13 @@
 import * as fs from 'fs/promises';
 import type { Dirent } from 'fs';
 import * as path from 'path';
-import { glob } from 'glob';
 import {
   escapePath,
   unescapePath,
   SHELL_SPECIAL_CHARS,
+  type WorkspaceSearchOperations,
+  type WorkspaceIgnoreOperations,
 } from '@vybestack/llxprt-code-core';
-import type { FileDiscoveryService } from '@vybestack/llxprt-code-storage';
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
 import type { ParsedAtPath } from './slashCompletionTypes.js';
 
@@ -56,7 +56,7 @@ function shouldIgnoreDotfile(entryName: string, searchPrefix: string): boolean {
  */
 function shouldIgnoreByDiscovery(
   entryPathFromRoot: string,
-  fileDiscovery: FileDiscoveryService | null,
+  fileDiscovery: Pick<WorkspaceIgnoreOperations, 'shouldIgnoreFile'> | null,
   filterOptions: {
     respectGitIgnore?: boolean;
     respectLlxprtIgnore?: boolean;
@@ -86,7 +86,7 @@ function createSuggestion(
 export async function findFilesRecursively(
   startDir: string,
   searchPrefix: string,
-  fileDiscovery: FileDiscoveryService | null,
+  fileDiscovery: Pick<WorkspaceIgnoreOperations, 'shouldIgnoreFile'> | null,
   filterOptions: {
     respectGitIgnore?: boolean;
     respectLlxprtIgnore?: boolean;
@@ -108,7 +108,13 @@ export async function findFilesRecursively(
 
     for (const entry of entries) {
       if (foundSuggestions.length >= maxResults) break;
-      const entryPathRelative = path.join(currentRelativePath, entry.name);
+      // Suggestion labels and values are always '/'-separated (the sort,
+      // directory detection and ignore matching all assume it), whatever the
+      // host separator is.
+      const entryPathRelative = path.posix.join(
+        currentRelativePath,
+        entry.name,
+      );
 
       const shouldProcessEntry =
         !shouldIgnoreDotfile(entry.name, searchPrefix) &&
@@ -147,7 +153,7 @@ interface RecursiveEntryParams {
   lowerSearchPrefix: string;
   startDir: string;
   searchPrefix: string;
-  fileDiscovery: FileDiscoveryService | null;
+  fileDiscovery: Pick<WorkspaceIgnoreOperations, 'shouldIgnoreFile'> | null;
   filterOptions: {
     respectGitIgnore?: boolean;
     respectLlxprtIgnore?: boolean;
@@ -207,11 +213,20 @@ function shouldRecurseIntoEntry(
 }
 
 /**
+ * Suggestion labels are '/'-separated whatever the host separator is. Splits on
+ * the host separator only, so a backslash that is part of a POSIX file name is
+ * kept.
+ */
+function toPosixLabel(relativePath: string): string {
+  return relativePath.split(path.sep).join('/');
+}
+
+/**
  * Finds files using glob pattern.
  */
 export async function findFilesWithGlob(
   searchPrefix: string,
-  fileDiscoveryService: FileDiscoveryService,
+  search: WorkspaceSearchOperations['search'],
   filterOptions: {
     respectGitIgnore?: boolean;
     respectLlxprtIgnore?: boolean;
@@ -220,21 +235,24 @@ export async function findFilesWithGlob(
   cwd: string,
   maxResults = 50,
 ): Promise<Suggestion[]> {
-  const globPattern = `**/${searchPrefix}*`;
-  const files = await glob(globPattern, {
-    cwd: searchDir,
-    dot: searchPrefix.startsWith('.'),
-    nocase: true,
+  const files = await search(searchDir, `**/${searchPrefix}*`, {
+    ...filterOptions,
+    maxResults,
   });
 
   const suggestions: Suggestion[] = files
     .filter(
       (file) =>
-        fileDiscoveryService.shouldIgnoreFile(file, filterOptions) !== true,
+        path
+          .basename(file)
+          .toLowerCase()
+          .startsWith(searchPrefix.toLowerCase()) &&
+        (searchPrefix.startsWith('.') ||
+          !file.split('/').some((part) => part.startsWith('.'))),
     )
     .map((file: string) => {
       const absolutePath = path.resolve(searchDir, file);
-      const label = path.relative(cwd, absolutePath);
+      const label = toPosixLabel(path.relative(cwd, absolutePath));
       return {
         label,
         value: escapePath(label),
@@ -272,7 +290,8 @@ export function mapEntriesToSuggestions(
 ): Suggestion[] {
   return entries.map((entry) => {
     const absolutePath = path.resolve(baseDirAbsolute, entry.name);
-    const label = cwd === dir ? entry.name : path.relative(cwd, absolutePath);
+    const label =
+      cwd === dir ? entry.name : toPosixLabel(path.relative(cwd, absolutePath));
     const suggestionLabel = entry.isDirectory() === true ? label + '/' : label;
     return {
       label: suggestionLabel,

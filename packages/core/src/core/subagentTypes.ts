@@ -10,76 +10,10 @@
  * other subagent modules depend on this, but it depends on none of them.
  *
  * Extracted from subagent.ts as part of Issue #1581.
- *
- * @plan PLAN-20260610-ISSUE1592.P03
- * SubagentSchedulerFactory type relocated here from core/subagentScheduler.ts
- * (which moves to agents) so that core config stayers can import it without
- * depending on agents.
  */
 
 import type { ToolDeclaration } from '../llm-types/toolDeclaration.js';
-import type {
-  AgentRuntimeContext,
-  ReadonlySettingsSnapshot,
-} from '../runtime/AgentRuntimeContext.js';
-import type { AgentRuntimeLoaderResult } from '../runtime/AgentRuntimeLoader.js';
-import type { ToolRegistry } from '@vybestack/llxprt-code-tools';
-import type { MessageBus } from '../confirmation-bus/message-bus.js';
-import type { Config } from '../config/config.js';
-import type { ToolCallRequestInfo } from './turn.js';
-import type {
-  CompletedToolCall,
-  OutputUpdateHandler,
-  ToolCallsUpdateHandler,
-} from './toolSchedulerContract.js';
-
-/**
- * Handle returned by a subagent scheduler factory.
- * Allows scheduling tool calls and optionally disposing of the scheduler.
- */
-export interface SubagentSchedulerHandle {
-  schedule(
-    request: ToolCallRequestInfo | ToolCallRequestInfo[],
-    signal: AbortSignal,
-  ): Promise<void> | void;
-  dispose?: () => void;
-}
-
-/**
- * @plan PLAN-20260610-ISSUE1592.P03
- * Relocated from core/subagentScheduler.ts (which moves to agents).
- * Core config stayers import this type from here.
- *
- * The factory may return synchronously or asynchronously — the runtime call site
- * wraps the result in Promise.resolve() to normalize both shapes.
- */
-export type SubagentSchedulerFactory = (args: {
-  schedulerConfig: Config;
-  onAllToolCallsComplete: (calls: CompletedToolCall[]) => Promise<void>;
-  outputUpdateHandler: OutputUpdateHandler;
-  onToolCallsUpdate?: ToolCallsUpdateHandler;
-}) => SubagentSchedulerHandle | Promise<SubagentSchedulerHandle>;
-
-/**
- * Capability interface for hosts that accept an interactive subagent scheduler
- * factory. `Config` implements this; CLI test doubles may not.
- */
-export interface InteractiveSubagentSchedulerHost {
-  setInteractiveSubagentSchedulerFactory(
-    factory: SubagentSchedulerFactory | undefined,
-  ): void;
-}
-
-/** Type guard: does the host accept an interactive subagent scheduler factory? */
-export function hasInteractiveSubagentScheduler(
-  host: unknown,
-): host is InteractiveSubagentSchedulerHost {
-  return (
-    typeof (host as Partial<InteractiveSubagentSchedulerHost>)
-      .setInteractiveSubagentSchedulerFactory === 'function'
-  );
-}
-
+import type { AgentRuntimeContext } from '../runtime/AgentRuntimeContext.js';
 /**
  * Describes the possible termination modes for a subagent.
  * This enum provides a clear indication of why a subagent's execution might have ended.
@@ -105,6 +39,12 @@ export enum SubagentTerminateMode {
    * Indicates that the subagent's execution terminated because it exceeded the aggregate output token budget.
    */
   MAX_OUTPUT = 'MAX_OUTPUT',
+  /**
+   * Indicates that the subagent's model ended its attempt with a refusal
+   * (canonical finish reason `refusal`). A refusal is not a crash and not a
+   * goal: the run stops without running tools or the goal check.
+   */
+  REFUSAL = 'REFUSAL',
 }
 
 /**
@@ -180,16 +120,6 @@ export interface OutputConfig {
    * The subagent is prompted to generate these values before terminating.
    */
   outputs: Record<string, string>;
-}
-
-export interface SubAgentRuntimeOverrides {
-  settingsSnapshot?: ReadonlySettingsSnapshot;
-  toolRegistry?: ToolRegistry;
-  environmentContextLoader?: (
-    runtime: AgentRuntimeContext,
-  ) => Promise<Array<{ text?: string }>>;
-  runtimeBundle?: AgentRuntimeLoaderResult;
-  messageBus?: MessageBus;
 }
 
 export type EnvironmentContextLoader = (

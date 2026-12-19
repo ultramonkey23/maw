@@ -1,7 +1,35 @@
+import { ProviderReadFixture } from '../../../../agents/src/api/__tests__/helpers/provider-read-fixture.js';
+import {
+  createBarrier,
+  createDeferred,
+  delay,
+} from './runtime-isolation-gates.js';
+import {
+  assembleProfileApplication,
+  assembleProviderSwitch,
+  switchActiveProvider,
+} from '@vybestack/llxprt-code-agents';
+import { AcquisitionRelease } from '@vybestack/llxprt-code-core/lifecycle/acquisition-release.js';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import {
+  ProviderFileLifecycle,
+  ProviderManager,
+} from '@vybestack/llxprt-code-providers';
+import type { OAuthManager } from '@vybestack/llxprt-code-providers/auth.js';
+import { useOwnedCredentials as installOwnedCredentials } from '../../../../agents/src/api/__tests__/helpers/owned-credential-fixture.js';
+import { assembleModelSelection } from '../../../../agents/src/api/model-selection.js';
+import {
+  acquirePreferredOAuth,
+  acquirePreferredProviderManager,
+} from '../../../../agents/src/api/__tests__/helpers/provider-acquisition.js';
+import { buildRuntimeProfileSnapshot } from '../../../../agents/src/api/profileSnapshot.js';
+const credentials = installOwnedCredentials();
 /**
  * @plan PLAN-20251018-STATELESSPROVIDER2.P14
  * @requirement REQ-SP2-003
  */
+import { installDefinitionRuntimeFixture } from '../../__tests__/definition-runtime-fixture.js';
+const definitionFixture = installDefinitionRuntimeFixture();
 
 /**
  * @plan:PLAN-20260603-ISSUE1584.P12
@@ -9,69 +37,37 @@
  * @pseudocode consumer-migration.md lines 10-15
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { SettingsService, type Profile } from '@vybestack/llxprt-code-settings';
-import { Config } from '@vybestack/llxprt-code-core';
+import { Config, MessageBus } from '@vybestack/llxprt-code-core';
 import type { IProvider } from '@vybestack/llxprt-code-providers';
+import { SettingsService, type Profile } from '@vybestack/llxprt-code-settings';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { setActiveModelParam } from '../../../../agents/src/api/model-parameters.js';
 import {
-  activateIsolatedRuntimeContext,
-  applyProfileSnapshot,
-  buildRuntimeProfileSnapshot,
-  createIsolatedRuntimeContext,
-  configureCliStatelessHardening,
   setActiveModel,
-  setActiveModelParam,
-  setEphemeralSetting,
-  switchActiveProvider,
   updateActiveProviderApiKey,
   updateActiveProviderBaseUrl,
-  resetCliProviderInfrastructure,
-  getCliStatelessHardeningOverride,
-} from '@vybestack/llxprt-code-providers/runtime.js';
-import {
-  runWithRuntimeScope,
-  type IsolatedRuntimeContextHandle,
-} from '@vybestack/llxprt-code-providers/runtime/runtimeContextFactory.js';
+} from '../../../../agents/src/api/providerMutations.js';
+import { createProviderSessionOwner } from '../../integration-tests/__tests__/session-client-owner-fixture.js';
 import {
   cleanupTempDirectory,
   createTempDirectory,
 } from '../../integration-tests/test-utils.js';
-import { testRegex } from '../../__tests__/regex.js';
 
-interface RuntimeFixture {
+interface RuntimeData {
   id: string;
   profileName: string;
   primaryProvider: string;
   secondaryProvider: string;
   primaryModel: string;
   secondaryModel: string;
-  tempDir: string;
-  handle: IsolatedRuntimeContextHandle;
 }
-
-const runtimeFixtures: RuntimeFixture[] = [];
-
+const releases: Array<() => Promise<void>> = [];
 describe('CLI runtime isolation', () => {
-  beforeEach(() => {
-    resetCliProviderInfrastructure();
-  });
-
   afterEach(async () => {
-    resetCliProviderInfrastructure();
-    while (runtimeFixtures.length > 0) {
-      const fixture = runtimeFixtures.pop();
-      if (!fixture) {
-        continue;
-      }
-      try {
-        await fixture.handle.cleanup();
-      } finally {
-        await cleanupTempDirectory(fixture.tempDir);
-      }
-    }
+    for (const close of releases.splice(0).reverse()) await close();
   });
   it('isolates concurrent runtime activations across sessions @plan:PLAN-20251018-STATELESSPROVIDER2.P14 @requirement:REQ-SP2-003 @pseudocode cli-runtime-isolation.md lines 1-3', async () => {
-    const runtimeA = await bootstrapRuntimeFixture({
+    await openFirst({
       id: 'runtime-a',
       profileName: 'profile-a',
       primaryProvider: 'primary',
@@ -79,7 +75,7 @@ describe('CLI runtime isolation', () => {
       primaryModel: 'alpha-primary',
       secondaryModel: 'alpha-secondary',
     });
-    const runtimeB = await bootstrapRuntimeFixture({
+    await openSecond({
       id: 'runtime-b',
       profileName: 'profile-b',
       primaryProvider: 'primary',
@@ -91,36 +87,45 @@ describe('CLI runtime isolation', () => {
     const barrier = createBarrier(2);
 
     await Promise.all([
-      runWithRuntime(runtimeA, barrier, async () => {
-        await setActiveModel('alpha-primary-updated');
+      runWithFirst(barrier, async () => {
+        await setActiveModel(
+          'alpha-primary-updated',
+          assembleModelSelection(firstOwner),
+          firstSettings,
+          firstManager.getActiveProvider(),
+        );
       }),
-      runWithRuntime(
-        runtimeB,
+      runWithSecond(
         barrier,
         async () => {
-          await setActiveModel('beta-primary-updated');
+          await setActiveModel(
+            'beta-primary-updated',
+            assembleModelSelection(secondOwner),
+            secondSettings,
+            secondManager.getActiveProvider(),
+          );
         },
         { delayBeforeActivationMs: 5 },
       ),
     ]);
 
     expect(
-      runtimeA.handle.settingsService.getProviderSettings(
-        runtimeA.primaryProvider,
-      ).model,
+      firstSettings.getProviderSettings(firstData.primaryProvider).model,
     ).toBe('alpha-primary-updated');
-    expect(runtimeA.handle.config.getModel()).toBe('alpha-primary-updated');
+    expect(
+      firstSettings.getProviderSettings(firstData.primaryProvider).model,
+    ).toBe('alpha-primary-updated');
 
     expect(
-      runtimeB.handle.settingsService.getProviderSettings(
-        runtimeB.primaryProvider,
-      ).model,
+      secondSettings.getProviderSettings(secondData.primaryProvider).model,
     ).toBe('beta-primary-updated');
-    expect(runtimeB.handle.config.getModel()).toBe('beta-primary-updated');
+    expect(
+      secondSettings.getProviderSettings(secondData.primaryProvider).model,
+    ).toBe('beta-primary-updated');
   });
 
   it('scopes command mutations to active runtime contexts @plan:PLAN-20251018-STATELESSPROVIDER2.P14 @requirement:REQ-SP2-003 @pseudocode cli-runtime-isolation.md lines 4-10', async () => {
-    const runtimeA = await bootstrapRuntimeFixture({
+    await openFirst({
       id: 'runtime-a',
       profileName: 'profile-a',
       primaryProvider: 'primary',
@@ -128,7 +133,7 @@ describe('CLI runtime isolation', () => {
       primaryModel: 'alpha-primary',
       secondaryModel: 'alpha-secondary-default',
     });
-    const runtimeB = await bootstrapRuntimeFixture({
+    await openSecond({
       id: 'runtime-b',
       profileName: 'profile-b',
       primaryProvider: 'primary',
@@ -140,13 +145,33 @@ describe('CLI runtime isolation', () => {
     const barrier = createBarrier(2);
 
     await Promise.all([
-      runWithRuntime(runtimeA, barrier, async () => {
-        await switchActiveProvider(runtimeA.secondaryProvider);
-        await setActiveModel('alpha-secondary-tuned');
-        setActiveModelParam('temperature', 0.2);
+      runWithFirst(barrier, async () => {
+        await switchActiveProvider(
+          firstData.secondaryProvider,
+          {},
+          firstConfig,
+          firstSettings,
+          firstManager,
+          firstOAuth,
+          undefined,
+          () => firstClient.clients.refreshAuth(),
+          firstOwner,
+        );
+        await setActiveModel(
+          'alpha-secondary-tuned',
+          assembleModelSelection(firstOwner),
+          firstSettings,
+          firstManager.getActiveProvider(),
+        );
+        setActiveModelParam(
+          'temperature',
+          0.2,
+          firstSettings,
+          firstManager.getActiveProviderName(),
+        );
         const profile: Profile = {
           version: 1,
-          provider: runtimeA.secondaryProvider,
+          provider: firstData.secondaryProvider,
           model: 'alpha-profile-model',
           modelParams: { temperature: 0.6 },
           ephemeralSettings: {
@@ -154,30 +179,79 @@ describe('CLI runtime isolation', () => {
             'auth-key': 'alpha-profile-key',
           },
         };
-        await applyProfileSnapshot(profile, {
-          profileName: runtimeA.profileName,
-        });
-        await updateActiveProviderBaseUrl('https://alpha.isolated.example.com');
-        await updateActiveProviderApiKey('alpha-updated-key');
-        setEphemeralSetting(
+        await assembleProfileApplication(
+          firstSettings,
+          firstManager,
+          firstOAuth,
+          assembleProviderSwitch(
+            firstConfig,
+            firstSettings,
+            firstManager,
+            firstOAuth,
+            () => 'cli-interactive',
+            () => firstClient.clients.refreshAuth(),
+
+            firstOwner,
+          ),
+          firstOwner,
+          definitionFixture().profileDefinitions,
+        ).applySnapshot(profile, { profileName: firstData.profileName });
+        await updateActiveProviderBaseUrl(
+          'https://alpha.isolated.example.com',
+          {
+            setEphemeralSetting: (key, value) =>
+              firstOwner.writeUserParameter(key, value),
+          },
+          firstSettings,
+          firstManager.getActiveProviderName() ?? '',
+        );
+        await updateActiveProviderApiKey(
+          'alpha-updated-key',
+          {
+            setEphemeralSetting: (key, value) =>
+              firstOwner.writeUserParameter(key, value),
+          },
+          firstSettings,
+          firstManager.getActiveProvider(),
+        );
+        firstOwner.writeUserParameter(
           'auth-keyfile',
-          `${runtimeA.tempDir}/alpha-keyfile`,
+          `${firstTempDir}/alpha-keyfile`,
         );
         // Set custom-headers AFTER profile load to ensure it persists
-        setEphemeralSetting('custom-headers', {
-          'x-runtime': runtimeA.id,
+        firstOwner.writeUserParameter('custom-headers', {
+          'x-runtime': firstData.id,
         });
       }),
-      runWithRuntime(
-        runtimeB,
+      runWithSecond(
         barrier,
         async () => {
-          await switchActiveProvider(runtimeB.secondaryProvider);
-          await setActiveModel('beta-secondary-tuned');
-          setActiveModelParam('temperature', 0.9);
+          await switchActiveProvider(
+            secondData.secondaryProvider,
+            {},
+            secondConfig,
+            secondSettings,
+            secondManager,
+            secondOAuth,
+            undefined,
+            () => secondClient.clients.refreshAuth(),
+            secondOwner,
+          );
+          await setActiveModel(
+            'beta-secondary-tuned',
+            assembleModelSelection(secondOwner),
+            secondSettings,
+            secondManager.getActiveProvider(),
+          );
+          setActiveModelParam(
+            'temperature',
+            0.9,
+            secondSettings,
+            secondManager.getActiveProviderName(),
+          );
           const profile: Profile = {
             version: 1,
-            provider: runtimeB.secondaryProvider,
+            provider: secondData.secondaryProvider,
             model: 'beta-profile-model',
             modelParams: { temperature: 0.4 },
             ephemeralSettings: {
@@ -185,72 +259,92 @@ describe('CLI runtime isolation', () => {
               'auth-key': 'beta-profile-key',
             },
           };
-          await applyProfileSnapshot(profile, {
-            profileName: runtimeB.profileName,
-          });
+          await assembleProfileApplication(
+            secondSettings,
+            secondManager,
+            secondOAuth,
+            assembleProviderSwitch(
+              secondConfig,
+              secondSettings,
+              secondManager,
+              secondOAuth,
+              () => 'cli-interactive',
+              () => secondClient.clients.refreshAuth(),
+
+              secondOwner,
+            ),
+            secondOwner,
+            definitionFixture().profileDefinitions,
+          ).applySnapshot(profile, { profileName: secondData.profileName });
           await updateActiveProviderBaseUrl(
             'https://beta.isolated.example.com',
+            {
+              setEphemeralSetting: (key, value) =>
+                secondOwner.writeUserParameter(key, value),
+            },
+            secondSettings,
+            secondManager.getActiveProviderName() ?? '',
           );
-          await updateActiveProviderApiKey('beta-updated-key');
-          setEphemeralSetting(
+          await updateActiveProviderApiKey(
+            'beta-updated-key',
+            {
+              setEphemeralSetting: (key, value) =>
+                secondOwner.writeUserParameter(key, value),
+            },
+            secondSettings,
+            secondManager.getActiveProvider(),
+          );
+          secondOwner.writeUserParameter(
             'auth-keyfile',
-            `${runtimeB.tempDir}/beta-keyfile`,
+            `${secondTempDir}/beta-keyfile`,
           );
           // Set custom-headers AFTER profile load to ensure it persists
-          setEphemeralSetting('custom-headers', {
-            'x-runtime': runtimeB.id,
+          secondOwner.writeUserParameter('custom-headers', {
+            'x-runtime': secondData.id,
           });
         },
         { delayBeforeActivationMs: 5 },
       ),
     ]);
 
-    const aSecondarySettings =
-      runtimeA.handle.settingsService.getProviderSettings(
-        runtimeA.secondaryProvider,
-      );
-    expect(runtimeA.handle.config.getProvider()).toBe(
-      runtimeA.secondaryProvider,
+    const aSecondarySettings = firstSettings.getProviderSettings(
+      firstData.secondaryProvider,
     );
-    expect(runtimeA.handle.config.getModel()).toBe('alpha-profile-model');
-    expect(runtimeA.handle.config.getEphemeralSetting('base-url')).toBe(
+    expect(firstOwner.readSelectedProvider()).toBe(firstData.secondaryProvider);
+    expect(firstOwner.readSelectedModel()).toBe('alpha-profile-model');
+    expect(firstOwner.readNamedParameter('base-url')).toBe(
       'https://alpha.isolated.example.com',
     );
-    expect(runtimeA.handle.config.getEphemeralSetting('auth-key')).toBe(
-      'alpha-updated-key',
+    expect(firstOwner.readNamedParameter('auth-key')).toBe('alpha-updated-key');
+    expect(firstOwner.readNamedParameter('auth-keyfile')).toBe(
+      `${firstTempDir}/alpha-keyfile`,
     );
-    expect(runtimeA.handle.config.getEphemeralSetting('auth-keyfile')).toBe(
-      `${runtimeA.tempDir}/alpha-keyfile`,
-    );
-    expect(
-      runtimeA.handle.config.getEphemeralSetting('custom-headers'),
-    ).toStrictEqual({ 'x-runtime': runtimeA.id });
+    expect(firstOwner.readNamedParameter('custom-headers')).toStrictEqual({
+      'x-runtime': firstData.id,
+    });
     expect(aSecondarySettings.temperature).toBe(0.6);
     expect(aSecondarySettings['auth-key']).toBe('alpha-updated-key');
     expect(aSecondarySettings['base-url']).toBe(
       'https://alpha.isolated.example.com',
     );
 
-    const bSecondarySettings =
-      runtimeB.handle.settingsService.getProviderSettings(
-        runtimeB.secondaryProvider,
-      );
-    expect(runtimeB.handle.config.getProvider()).toBe(
-      runtimeB.secondaryProvider,
+    const bSecondarySettings = secondSettings.getProviderSettings(
+      secondData.secondaryProvider,
     );
-    expect(runtimeB.handle.config.getModel()).toBe('beta-profile-model');
-    expect(runtimeB.handle.config.getEphemeralSetting('base-url')).toBe(
+    expect(secondOwner.readSelectedProvider()).toBe(
+      secondData.secondaryProvider,
+    );
+    expect(secondOwner.readSelectedModel()).toBe('beta-profile-model');
+    expect(secondOwner.readNamedParameter('base-url')).toBe(
       'https://beta.isolated.example.com',
     );
-    expect(runtimeB.handle.config.getEphemeralSetting('auth-key')).toBe(
-      'beta-updated-key',
+    expect(secondOwner.readNamedParameter('auth-key')).toBe('beta-updated-key');
+    expect(secondOwner.readNamedParameter('auth-keyfile')).toBe(
+      `${secondTempDir}/beta-keyfile`,
     );
-    expect(runtimeB.handle.config.getEphemeralSetting('auth-keyfile')).toBe(
-      `${runtimeB.tempDir}/beta-keyfile`,
-    );
-    expect(
-      runtimeB.handle.config.getEphemeralSetting('custom-headers'),
-    ).toStrictEqual({ 'x-runtime': runtimeB.id });
+    expect(secondOwner.readNamedParameter('custom-headers')).toStrictEqual({
+      'x-runtime': secondData.id,
+    });
     expect(bSecondarySettings.temperature).toBe(0.4);
     expect(bSecondarySettings['auth-key']).toBe('beta-updated-key');
     expect(bSecondarySettings['base-url']).toBe(
@@ -259,7 +353,7 @@ describe('CLI runtime isolation', () => {
   });
 
   it('does not resurrect cleared auth and base-url state in runtime snapshots @plan:PLAN-20251018-STATELESSPROVIDER2.P14 @requirement:REQ-SP2-003', async () => {
-    const runtime = await bootstrapRuntimeFixture({
+    await openFirst({
       id: 'runtime-clear-state',
       profileName: 'profile-clear-state',
       primaryProvider: 'primary',
@@ -268,41 +362,75 @@ describe('CLI runtime isolation', () => {
       secondaryModel: 'secondary-model',
     });
 
-    await activateIsolatedRuntimeContext(runtime.handle, {
-      runtimeId: runtime.handle.runtimeId,
+    await activateFirst({
+      runtimeId: firstData.id,
       metadata: {
-        profileName: runtime.profileName,
-        source: `runtime-isolation-test:${runtime.id}`,
+        profileName: firstData.profileName,
+        source: `runtime-isolation-test:${firstData.id}`,
       },
     });
 
-    await updateActiveProviderApiKey('runtime-clear-secret');
-    await updateActiveProviderBaseUrl('https://runtime-clear.example.com/v1');
+    await updateActiveProviderApiKey(
+      'runtime-clear-secret',
+      {
+        setEphemeralSetting: (key, value) =>
+          firstOwner.writeUserParameter(key, value),
+      },
+      firstSettings,
+      firstManager.getActiveProvider(),
+    );
+    await updateActiveProviderBaseUrl(
+      'https://runtime-clear.example.com/v1',
+      {
+        setEphemeralSetting: (key, value) =>
+          firstOwner.writeUserParameter(key, value),
+      },
+      firstSettings,
+      firstManager.getActiveProviderName() ?? '',
+    );
 
-    expect(runtime.handle.config.getEphemeralSetting('auth-key')).toBe(
+    expect(firstOwner.readNamedParameter('auth-key')).toBe(
       'runtime-clear-secret',
     );
-    expect(runtime.handle.config.getEphemeralSetting('base-url')).toBe(
+    expect(firstOwner.readNamedParameter('base-url')).toBe(
       'https://runtime-clear.example.com/v1',
     );
 
-    await updateActiveProviderApiKey(null);
-    await updateActiveProviderBaseUrl('NONE');
+    await updateActiveProviderApiKey(
+      null,
+      {
+        setEphemeralSetting: (key, value) =>
+          firstOwner.writeUserParameter(key, value),
+      },
+      firstSettings,
+      firstManager.getActiveProvider(),
+    );
+    await updateActiveProviderBaseUrl(
+      'NONE',
+      {
+        setEphemeralSetting: (key, value) =>
+          firstOwner.writeUserParameter(key, value),
+      },
+      firstSettings,
+      firstManager.getActiveProviderName() ?? '',
+    );
 
-    expect(
-      runtime.handle.config.getEphemeralSetting('auth-key'),
-    ).toBeUndefined();
-    expect(
-      runtime.handle.config.getEphemeralSetting('auth-keyfile'),
-    ).toBeUndefined();
-    expect(
-      runtime.handle.config.getEphemeralSetting('auth-key-name'),
-    ).toBeUndefined();
-    expect(
-      runtime.handle.config.getEphemeralSetting('base-url'),
-    ).toBeUndefined();
+    expect(firstOwner.readNamedParameter('auth-key')).toBeUndefined();
+    expect(firstOwner.readNamedParameter('auth-keyfile')).toBeUndefined();
+    expect(firstOwner.readNamedParameter('auth-key-name')).toBeUndefined();
+    expect(firstOwner.readNamedParameter('base-url')).toBeUndefined();
 
-    const runtimeSnapshot = buildRuntimeProfileSnapshot();
+    const selectedModel = firstOwner.readSelectedModel();
+    if (selectedModel === undefined)
+      throw new Error('Runtime fixture has no selected model');
+    const runtimeSnapshot = buildRuntimeProfileSnapshot({
+      providerName: firstOwner.readSelectedProvider() ?? '',
+      modelName: selectedModel,
+      providerSettings: firstSettings.getProviderSettings(
+        firstOwner.readSelectedProvider() ?? '',
+      ),
+      ephemeralSettings: firstOwner.captureNamedParameters(),
+    });
     expect(runtimeSnapshot.ephemeralSettings['auth-key']).toBeUndefined();
     expect(runtimeSnapshot.ephemeralSettings['auth-keyfile']).toBeUndefined();
     expect(runtimeSnapshot.ephemeralSettings['auth-key-name']).toBeUndefined();
@@ -310,7 +438,7 @@ describe('CLI runtime isolation', () => {
   });
 
   it('keeps other runtimes stable when disposing one in flight @plan:PLAN-20251018-STATELESSPROVIDER2.P14 @requirement:REQ-SP2-003 @pseudocode cli-runtime-isolation.md lines 2-3', async () => {
-    const runtimeA = await bootstrapRuntimeFixture({
+    await openFirst({
       id: 'runtime-a',
       profileName: 'profile-a',
       primaryProvider: 'primary',
@@ -318,7 +446,7 @@ describe('CLI runtime isolation', () => {
       primaryModel: 'alpha-primary',
       secondaryModel: 'alpha-secondary',
     });
-    const runtimeB = await bootstrapRuntimeFixture({
+    await openSecond({
       id: 'runtime-b',
       profileName: 'profile-b',
       primaryProvider: 'primary',
@@ -331,232 +459,85 @@ describe('CLI runtime isolation', () => {
     const cleanupSignal = createDeferred<void>();
 
     const taskA = (async () => {
-      await runWithRuntime(
-        runtimeA,
+      await runWithFirst(
         barrier,
         async () => {
           await cleanupSignal.promise;
-          await setActiveModel('alpha-primary-post-dispose');
+          await setActiveModel(
+            'alpha-primary-post-dispose',
+            assembleModelSelection(firstOwner),
+            firstSettings,
+            firstManager.getActiveProvider(),
+          );
         },
         { delayBeforeActivationMs: 0 },
       );
-      return runtimeA.handle.config.getModel();
+      return firstSettings.getProviderSettings(firstData.primaryProvider).model;
     })();
 
     const taskB = (async () => {
-      await runWithRuntime(
-        runtimeB,
+      await runWithSecond(
         barrier,
         async () => {
-          await setActiveModel('beta-primary-post-dispose');
-          await runtimeB.handle.cleanup();
+          await setActiveModel(
+            'beta-primary-post-dispose',
+            assembleModelSelection(secondOwner),
+            secondSettings,
+            secondManager.getActiveProvider(),
+          );
+          await secondRelease.close();
           cleanupSignal.resolve();
         },
         { delayBeforeActivationMs: 5 },
       );
-      return runtimeB.handle.config.getModel();
+      return secondSettings.getProviderSettings(secondData.primaryProvider)
+        .model;
     })();
 
     await expect(taskB).resolves.toBe('beta-primary-post-dispose');
     await expect(taskA).resolves.toBe('alpha-primary-post-dispose');
   });
 
-  it('enforces runtime guard when stateless hardening is active @plan:PLAN-20251023-STATELESS-HARDENING.P07 @requirement:REQ-SP4-005 @pseudocode provider-runtime-handling.md lines 10-16', async () => {
-    const previousPreference = getCliStatelessHardeningOverride();
-    configureCliStatelessHardening('strict');
-    resetCliProviderInfrastructure();
-
-    try {
-      await expect(setActiveModel('stateless-model')).rejects.toThrow(
-        testRegex(
-          'No active runtime[\\s\\S]*MissingProviderRuntimeError[\\s\\S]*REQ-SP4-004',
-          'i',
-        ),
-      );
-    } finally {
-      configureCliStatelessHardening(previousPreference);
-    }
+  it('enforces runtime guard for ownerless provider queries @plan:PLAN-20251023-STATELESS-HARDENING.P07 @requirement:REQ-SP4-005 @pseudocode provider-runtime-handling.md lines 10-16', () => {
+    expect(() => Reflect.construct(ProviderReadFixture, [])).toThrow(
+      'Provider reads require an explicit session owner',
+    );
   });
 
-  it('enforces explicit SettingsService when stateless hardening enabled @plan:PLAN-20251023-STATELESS-HARDENING.P08 @requirement:REQ-SP4-004', async () => {
-    const previousPreference = getCliStatelessHardeningOverride();
-    configureCliStatelessHardening('strict');
-
-    try {
-      resetCliProviderInfrastructure();
-
-      const { getCliRuntimeContext } = await import(
-        '@vybestack/llxprt-code-providers/runtime.js'
-      );
-
-      // Try to get context with stateless mode enabled but no runtime registered
-      // This simulates missing SettingsService scenario
-      expect(() => getCliRuntimeContext()).toThrow(
-        testRegex(
-          'No active runtime[\\s\\S]*MissingProviderRuntimeError[\\s\\S]*REQ-SP4-004',
-          'i',
-        ),
-      );
-    } finally {
-      configureCliStatelessHardening(previousPreference);
-      resetCliProviderInfrastructure();
-    }
+  it('enforces explicit SettingsService for ownerless settings queries @plan:PLAN-20251023-STATELESS-HARDENING.P08 @requirement:REQ-SP4-004', () => {
+    expect(() => Reflect.construct(ProviderReadFixture, [])).toThrow(
+      'Provider reads require an explicit session owner',
+    );
   });
 
-  it('enforces explicit runtime registration when stateless hardening enabled @plan:PLAN-20251023-STATELESS-HARDENING.P08 @requirement:REQ-SP4-004', async () => {
-    const previousPreference = getCliStatelessHardeningOverride();
-    configureCliStatelessHardening('strict');
-    resetCliProviderInfrastructure();
+  it('prepares a stateless invocation from the explicit runtime context', async () => {
+    await openFirst({
+      id: 'runtime-stateless-ready',
+      profileName: 'profile-ready',
+      primaryProvider: 'primary',
+      secondaryProvider: 'secondary',
+      primaryModel: 'ready-model',
+      secondaryModel: 'ready-model-2',
+    });
 
-    try {
-      const { getCliRuntimeContext } = await import(
-        '@vybestack/llxprt-code-providers/runtime.js'
-      );
+    await activateFirst({
+      runtimeId: firstData.id,
+      metadata: {
+        source: 'test-ensure-ready',
+        statelessHardening: 'strict',
+      },
+    });
 
-      // Try to get context without any runtime registration
-      expect(() => getCliRuntimeContext()).toThrow(
-        testRegex(
-          'No active runtime[\\s\\S]*MissingProviderRuntimeError[\\s\\S]*REQ-SP4-004',
-          'i',
-        ),
-      );
-    } finally {
-      configureCliStatelessHardening(previousPreference);
-    }
+    const prepare = firstManager.prepareStatelessProviderInvocation;
+    expect(() => prepare.call(firstManager)).not.toThrow();
   });
 
-  it('ensureStatelessProviderReady normalizes and pushes runtime context @plan:PLAN-20251023-STATELESS-HARDENING.P08 @requirement:REQ-SP4-004 @requirement:REQ-SP4-005', async () => {
-    const previousPreference = getCliStatelessHardeningOverride();
-    configureCliStatelessHardening('strict');
-    resetCliProviderInfrastructure();
-
-    try {
-      const runtimeA = await bootstrapRuntimeFixture({
-        id: 'runtime-stateless-ready',
-        profileName: 'profile-ready',
-        primaryProvider: 'primary',
-        secondaryProvider: 'secondary',
-        primaryModel: 'ready-model',
-        secondaryModel: 'ready-model-2',
-      });
-
-      await activateIsolatedRuntimeContext(runtimeA.handle, {
-        runtimeId: runtimeA.id,
-        metadata: {
-          source: 'test-ensure-ready',
-        },
-      });
-
-      const { ensureStatelessProviderReady } = await import(
-        '@vybestack/llxprt-code-providers/runtime.js'
-      );
-
-      // Should not throw - runtime properly registered
-      expect(() => ensureStatelessProviderReady()).not.toThrow();
-
-      // Verify prepareStatelessProviderInvocation was called
-      // (We can't directly verify this without exposing internals, but we can verify it doesn't throw)
-    } finally {
-      configureCliStatelessHardening(previousPreference);
-    }
-  });
-
-  it('ensureStatelessProviderReady throws when services missing @plan:PLAN-20251023-STATELESS-HARDENING.P08 @requirement:REQ-SP4-004', async () => {
-    const previousPreference = getCliStatelessHardeningOverride();
-    configureCliStatelessHardening('strict');
-
-    try {
-      resetCliProviderInfrastructure();
-
-      const { ensureStatelessProviderReady } = await import(
-        '@vybestack/llxprt-code-providers/runtime.js'
-      );
-
-      // Try to ensure ready with no runtime registered - should throw
-      expect(() => ensureStatelessProviderReady()).toThrow(
-        testRegex(
-          'No active runtime[\\s\\S]*MissingProviderRuntimeError[\\s\\S]*REQ-SP4-004',
-          'i',
-        ),
-      );
-    } finally {
-      configureCliStatelessHardening(previousPreference);
-      resetCliProviderInfrastructure();
-    }
+  it('rejects ownerless provider queries without consulting process preference', () => {
+    expect(() => Reflect.construct(ProviderReadFixture, [])).toThrow(
+      'Provider reads require an explicit session owner',
+    );
   });
 });
-
-async function bootstrapRuntimeFixture(options: {
-  id: string;
-  profileName: string;
-  primaryProvider: string;
-  secondaryProvider: string;
-  primaryModel: string;
-  secondaryModel: string;
-}): Promise<RuntimeFixture> {
-  const tempDir = await createTempDirectory();
-  const handle = createIsolatedRuntimeContext({
-    runtimeId: options.id,
-    // The caller supplies the Config (issue #3222): providers no longer
-    // constructs one for isolated runtimes.
-    config: new Config({
-      sessionId: options.id,
-      targetDir: tempDir,
-      cwd: tempDir,
-      model: options.primaryModel,
-      debugMode: false,
-      settingsService: new SettingsService(),
-    }),
-    metadata: {
-      profileName: options.profileName,
-    },
-    prepare: async ({ providerManager, settingsService, config }) => {
-      providerManager.registerProvider(
-        createStubProvider(options.primaryProvider, options.primaryModel),
-      );
-      providerManager.registerProvider(
-        createStubProvider(options.secondaryProvider, options.secondaryModel),
-      );
-      void providerManager.setActiveProvider(options.primaryProvider);
-      settingsService.set('activeProvider', options.primaryProvider);
-      settingsService.setCurrentProfileName(options.profileName);
-      settingsService.setProviderSetting(
-        options.primaryProvider,
-        'model',
-        options.primaryModel,
-      );
-      settingsService.setProviderSetting(
-        options.primaryProvider,
-        'base-url',
-        `https://${options.id}.primary.example.com`,
-      );
-      settingsService.setProviderSetting(
-        options.primaryProvider,
-        'auth-key',
-        `${options.id}-initial-key`,
-      );
-      config.setProvider(options.primaryProvider);
-      config.setModel(options.primaryModel);
-      config.setEphemeralSetting(
-        'base-url',
-        `https://${options.id}.primary.example.com`,
-      );
-      config.setEphemeralSetting('auth-key', `${options.id}-initial-key`);
-      config.setEphemeralSetting(
-        'auth-keyfile',
-        `${tempDir}/${options.id}-initial.key`,
-      );
-    },
-  });
-
-  const fixture: RuntimeFixture = {
-    ...options,
-    tempDir,
-    handle,
-  };
-  runtimeFixtures.push(fixture);
-  return fixture;
-}
 
 function createStubProvider(
   name: string,
@@ -590,39 +571,104 @@ function createStubProvider(
   };
 }
 
-function createBarrier(expected: number): () => Promise<void> {
-  let count = 0;
-  const waiters: Array<() => void> = [];
-  return () =>
-    new Promise<void>((resolve) => {
-      count += 1;
-      waiters.push(resolve);
-      if (count === expected) {
-        for (const release of waiters) {
-          release();
-        }
-      }
-    });
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+let firstData: RuntimeData;
+let firstTempDir: string;
+let firstConfig: Config;
+let firstSettings: SettingsService;
+let firstOwner: SessionSettingsOwner;
+let firstManager: ProviderManager;
+let firstOAuth: OAuthManager;
+let firstClient: Awaited<
+  ReturnType<typeof createProviderSessionOwner>
+>['sessionClient'];
+let firstRelease: AcquisitionRelease;
+async function openFirst(data: RuntimeData): Promise<void> {
+  firstData = data;
+  firstTempDir = await createTempDirectory();
+  firstConfig = new Config({
+    sessionId: data.id,
+    targetDir: firstTempDir,
+    cwd: firstTempDir,
+    model: data.primaryModel,
+    debugMode: false,
+    initialSettings: {},
   });
-}
-
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
+  firstSettings = new SettingsService();
+  firstOwner = new SessionSettingsOwner(firstSettings);
+  firstOwner.bindTelemetry(firstConfig);
+  firstRelease = new AcquisitionRelease();
+  releases.push(async () => {
+    await firstRelease.close();
+    await firstConfig.dispose();
+    await cleanupTempDirectory(firstTempDir);
   });
-  return { promise, resolve, reject };
+  firstRelease.acquire('settings', () => firstOwner.dispose());
+  const files = new ProviderFileLifecycle({
+    maxFiles: 100,
+    maxBytes: 512 * 1024 * 1024,
+  });
+  firstManager = acquirePreferredProviderManager(
+    firstConfig,
+    firstSettings,
+    firstOwner,
+    files,
+    data.id,
+    credentials().authority,
+    firstRelease,
+  );
+  firstManager.registerProvider(
+    createStubProvider(data.primaryProvider, data.primaryModel),
+  );
+  firstManager.registerProvider(
+    createStubProvider(data.secondaryProvider, data.secondaryModel),
+  );
+  const bus = new MessageBus();
+  firstRelease.acquire('bus', () => bus.cancelPendingConfirmations());
+  firstOAuth = acquirePreferredOAuth(
+    undefined,
+    bus,
+    firstConfig,
+    firstSettings,
+    firstManager,
+    data.id,
+    undefined,
+    credentials().authority,
+    firstRelease,
+    undefined,
+  );
+  await activateFirst();
+  firstClient = (
+    await createProviderSessionOwner(
+      firstConfig,
+      firstManager,
+      firstSettings,
+      firstOAuth,
+      firstOwner,
+    )
+  ).sessionClient;
 }
-
-async function runWithRuntime<T>(
-  fixture: RuntimeFixture,
+async function activateFirst(
+  input: { runtimeId?: string; metadata?: Record<string, unknown> } = {},
+): Promise<void> {
+  firstManager.setRuntimeContext(
+    {
+      runtimeId: input.runtimeId ?? firstData.id,
+      runtimeKind: 'cli-interactive',
+      metadata: { profileName: firstData.profileName, ...input.metadata },
+    },
+    firstOwner,
+    firstSettings,
+    firstConfig,
+  );
+  prepareSelection(
+    firstData,
+    firstTempDir,
+    firstSettings,
+    firstOwner,
+    firstManager,
+  );
+}
+async function runWithFirst<T>(
   barrier: () => Promise<void>,
   action: () => Promise<T>,
   options: { delayBeforeActivationMs?: number } = {},
@@ -630,22 +676,163 @@ async function runWithRuntime<T>(
   if (
     options.delayBeforeActivationMs !== undefined &&
     options.delayBeforeActivationMs !== 0
-  ) {
+  )
     await delay(options.delayBeforeActivationMs);
-  }
-  const metadata = {
-    profileName: fixture.profileName,
-    source: `runtime-isolation-test:${fixture.id}`,
-  };
-  return runWithRuntimeScope(
-    { runtimeId: fixture.handle.runtimeId, metadata },
-    async () => {
-      await activateIsolatedRuntimeContext(fixture.handle, {
-        runtimeId: fixture.handle.runtimeId,
-        metadata,
-      });
-      await barrier();
-      return action();
+  await activateFirst({
+    metadata: {
+      profileName: firstData.profileName,
+      source: `runtime-isolation-test:${firstData.id}`,
     },
+  });
+  await barrier();
+  return action();
+}
+
+let secondData: RuntimeData;
+let secondTempDir: string;
+let secondConfig: Config;
+let secondSettings: SettingsService;
+let secondOwner: SessionSettingsOwner;
+let secondManager: ProviderManager;
+let secondOAuth: OAuthManager;
+let secondClient: Awaited<
+  ReturnType<typeof createProviderSessionOwner>
+>['sessionClient'];
+let secondRelease: AcquisitionRelease;
+async function openSecond(data: RuntimeData): Promise<void> {
+  secondData = data;
+  secondTempDir = await createTempDirectory();
+  secondConfig = new Config({
+    sessionId: data.id,
+    targetDir: secondTempDir,
+    cwd: secondTempDir,
+    model: data.primaryModel,
+    debugMode: false,
+    initialSettings: {},
+  });
+  secondSettings = new SettingsService();
+  secondOwner = new SessionSettingsOwner(secondSettings);
+  secondOwner.bindTelemetry(secondConfig);
+  secondRelease = new AcquisitionRelease();
+  releases.push(async () => {
+    await secondRelease.close();
+    await secondConfig.dispose();
+    await cleanupTempDirectory(secondTempDir);
+  });
+  secondRelease.acquire('settings', () => secondOwner.dispose());
+  const files = new ProviderFileLifecycle({
+    maxFiles: 100,
+    maxBytes: 512 * 1024 * 1024,
+  });
+  secondManager = acquirePreferredProviderManager(
+    secondConfig,
+    secondSettings,
+    secondOwner,
+    files,
+    data.id,
+    credentials().authority,
+    secondRelease,
+  );
+  secondManager.registerProvider(
+    createStubProvider(data.primaryProvider, data.primaryModel),
+  );
+  secondManager.registerProvider(
+    createStubProvider(data.secondaryProvider, data.secondaryModel),
+  );
+  const bus = new MessageBus();
+  secondRelease.acquire('bus', () => bus.cancelPendingConfirmations());
+  secondOAuth = acquirePreferredOAuth(
+    undefined,
+    bus,
+    secondConfig,
+    secondSettings,
+    secondManager,
+    data.id,
+    undefined,
+    credentials().authority,
+    secondRelease,
+    undefined,
+  );
+  await activateSecond();
+  secondClient = (
+    await createProviderSessionOwner(
+      secondConfig,
+      secondManager,
+      secondSettings,
+      secondOAuth,
+      secondOwner,
+    )
+  ).sessionClient;
+}
+async function activateSecond(
+  input: { runtimeId?: string; metadata?: Record<string, unknown> } = {},
+): Promise<void> {
+  secondManager.setRuntimeContext(
+    {
+      runtimeId: input.runtimeId ?? secondData.id,
+      runtimeKind: 'cli-interactive',
+      metadata: { profileName: secondData.profileName, ...input.metadata },
+    },
+    secondOwner,
+    secondSettings,
+    secondConfig,
+  );
+  prepareSelection(
+    secondData,
+    secondTempDir,
+    secondSettings,
+    secondOwner,
+    secondManager,
+  );
+}
+async function runWithSecond<T>(
+  barrier: () => Promise<void>,
+  action: () => Promise<T>,
+  options: { delayBeforeActivationMs?: number } = {},
+): Promise<T> {
+  if (
+    options.delayBeforeActivationMs !== undefined &&
+    options.delayBeforeActivationMs !== 0
+  )
+    await delay(options.delayBeforeActivationMs);
+  await activateSecond({
+    metadata: {
+      profileName: secondData.profileName,
+      source: `runtime-isolation-test:${secondData.id}`,
+    },
+  });
+  await barrier();
+  return action();
+}
+
+function prepareSelection(
+  data: RuntimeData,
+  directory: string,
+  settings: SettingsService,
+  owner: SessionSettingsOwner,
+  manager: ProviderManager,
+): void {
+  manager.setActiveProvider(data.primaryProvider);
+  settings.set('activeProvider', data.primaryProvider);
+  settings.setCurrentProfileName(data.profileName);
+  settings.setProviderSetting(data.primaryProvider, 'model', data.primaryModel);
+  settings.setProviderSetting(
+    data.primaryProvider,
+    'base-url',
+    `https://${data.id}.primary.example.com`,
+  );
+  settings.setProviderSetting(
+    data.primaryProvider,
+    'auth-key',
+    `${data.id}-initial-key`,
+  );
+  owner.writeUserParameter(
+    'base-url',
+    `https://${data.id}.primary.example.com`,
+  );
+  owner.writeUserParameter('auth-key', `${data.id}-initial-key`);
+  owner.writeUserParameter(
+    'auth-keyfile',
+    `${directory}/${data.id}-initial.key`,
   );
 }

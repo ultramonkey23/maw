@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import type { AuthLockLease } from '../token-store.js';
 import { KeyringTokenStore } from '../keyring-token-store.js';
 import { buildOwnerMetadata } from '../lock-owner.js';
 import type { IDebugLogger, ISecureStore } from '../interfaces/index.js';
@@ -325,43 +326,80 @@ describe('KeyringTokenStore advisory lock behavior', () => {
     expect(Date.now() - start).toBeGreaterThanOrEqual(100);
   });
 
-  it('bounds a stalled auth-lock waiter callback by the acquisition deadline', async () => {
+  it('settles a stalled waiter at its deadline after owner metadata setup', async () => {
     const lockFile = path.join(lockDir, 'codex-auth.lock');
     await fs.mkdir(lockDir, { recursive: true });
-    await fs.writeFile(
-      lockFile,
-      JSON.stringify({
-        version: 1,
-        ownerToken: 'live-owner',
-        pid: process.pid,
-        hostname: os.hostname(),
-        startTimeMs: Date.now() - process.uptime() * 1000,
-      }),
-      { mode: 0o600 },
-    );
-    const store = createStore();
-    const start = Date.now();
+    const liveOwner = JSON.stringify({
+      version: 1,
+      ownerToken: 'live-owner',
+      pid: process.pid,
+      hostname: os.hostname(),
+      startTimeMs: Date.now() - process.uptime() * 1000,
+    });
+    await fs.writeFile(lockFile, liveOwner, { mode: 0o600 });
 
-    const acquired = await store.acquireAuthLock('codex', {
+    let callbackEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      callbackEntered = resolve;
+    });
+    let finishCallback!: (value: boolean) => void;
+    const callback = new Promise<boolean>((resolve) => {
+      finishCallback = resolve;
+    });
+    let deadlineClockStart = 0;
+    const store = createStore(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      return buildOwnerMetadata(Date.now() - process.uptime() * 1000);
+    });
+    let acquisitionSettled = false;
+    const acquisition = store.acquireAuthLock('codex', {
       waitMs: 100,
-      onWait: () => new Promise<boolean>(() => undefined),
+      onWait: () => {
+        deadlineClockStart = Date.now() - 2;
+        vi.useFakeTimers({ now: deadlineClockStart });
+        callbackEntered();
+        return callback;
+      },
     });
 
-    expect(acquired).toBe(false);
-    expect(Date.now() - start).toBeLessThan(500);
+    void acquisition.then(
+      () => {
+        acquisitionSettled = true;
+      },
+      () => {
+        acquisitionSettled = true;
+      },
+    );
+
+    try {
+      await entered;
+      vi.advanceTimersByTime(99);
+      expect(acquisitionSettled).toBe(false);
+      vi.advanceTimersByTime(1);
+      vi.runAllTimers();
+      await Promise.resolve();
+      vi.runAllTimers();
+      expect(Date.now() - deadlineClockStart).toBeLessThanOrEqual(110);
+      await expect(acquisition).resolves.toBe(false);
+      expect(await fs.readFile(lockFile, 'utf8')).toBe(liveOwner);
+    } finally {
+      finishCallback(true);
+      vi.useRealTimers();
+    }
   });
 
   it('keeps auth and refresh lock namespaces independent', async () => {
     const storeA = createStore();
     const storeB = createStore();
 
-    expect(await storeA.acquireAuthLock('codex', { waitMs: 500 })).toBe(true);
+    const lease = await storeA.acquireAuthLock('codex', { waitMs: 500 });
+    if (lease === false) throw new Error('Expected auth lease');
     expect(await storeB.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
       true,
     );
 
     await storeB.releaseRefreshLock('codex');
-    await storeA.releaseAuthLock('codex');
+    await lease.release();
   });
 
   it('hands off a token through a real store while waiting on another owner', async () => {
@@ -376,7 +414,8 @@ describe('KeyringTokenStore advisory lock behavior', () => {
       lockDir,
       logger: createNoOpLogger(),
     });
-    expect(await storeA.acquireAuthLock('codex', { waitMs: 500 })).toBe(true);
+    const lease = await storeA.acquireAuthLock('codex', { waitMs: 500 });
+    if (lease === false) throw new Error('Expected auth lease');
     const waiter = storeB.acquireAuthLock('codex', {
       waitMs: 1_000,
       onWait: async () => (await storeB.getToken('codex', 'work')) !== null,
@@ -395,7 +434,7 @@ describe('KeyringTokenStore advisory lock behavior', () => {
     expect((await storeB.getToken('codex', 'work'))?.access_token).toBe(
       'handoff-token',
     );
-    await storeA.releaseAuthLock('codex');
+    await lease.release();
   });
 
   it('does not expose a fixed lock pathname when atomic publication fails', async () => {
@@ -417,6 +456,129 @@ describe('KeyringTokenStore advisory lock behavior', () => {
     }
   });
 
+  it('keeps polling when Windows reports a delete-pending lock as EPERM', async () => {
+    const store = createStore();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const link = vi
+      .spyOn(fs, 'link')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('operation not permitted'), { code: 'EPERM' }),
+      );
+
+    try {
+      await expect(
+        store.acquireRefreshLock('codex', { waitMs: 1000 }),
+      ).resolves.toBe(true);
+      await store.releaseRefreshLock('codex');
+    } finally {
+      link.mockRestore();
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  describe('Windows release contention', () => {
+    let platform: PropertyDescriptor | undefined;
+
+    beforeEach(() => {
+      platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+    });
+
+    afterEach(() => {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    });
+
+    function contentionError(code: string): Error {
+      return Object.assign(new Error('delete pending'), { code });
+    }
+
+    it('releases the lock when reading it first hits a delete-pending EPERM', async () => {
+      const store = createStore();
+      const lockFile = path.join(lockDir, 'codex-refresh.lock');
+      expect(await store.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
+        true,
+      );
+      const read = vi
+        .spyOn(fs, 'readFile')
+        .mockRejectedValueOnce(contentionError('EPERM'));
+
+      try {
+        await store.releaseRefreshLock('codex');
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally {
+        read.mockRestore();
+      }
+      await expect(fs.stat(lockFile)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await store.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
+        true,
+      );
+      await store.releaseRefreshLock('codex');
+    });
+
+    it('releases the lock when unlinking it first hits EBUSY', async () => {
+      const store = createStore();
+      const lockFile = path.join(lockDir, 'codex-refresh.lock');
+      expect(await store.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
+        true,
+      );
+      const unlink = vi
+        .spyOn(fs, 'unlink')
+        .mockRejectedValueOnce(contentionError('EBUSY'));
+
+      try {
+        await store.releaseRefreshLock('codex');
+        expect(unlink).toHaveBeenCalledTimes(2);
+      } finally {
+        unlink.mockRestore();
+      }
+      await expect(fs.stat(lockFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('treats a lock that vanishes while delete-pending as released', async () => {
+      const store = createStore();
+      expect(await store.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
+        true,
+      );
+      const read = vi
+        .spyOn(fs, 'readFile')
+        .mockRejectedValueOnce(contentionError('EACCES'))
+        .mockRejectedValueOnce(
+          Object.assign(new Error('gone'), { code: 'ENOENT' }),
+        );
+
+      try {
+        await expect(
+          store.releaseRefreshLock('codex'),
+        ).resolves.toBeUndefined();
+      } finally {
+        read.mockRestore();
+      }
+      await fs.unlink(path.join(lockDir, 'codex-refresh.lock'));
+    });
+
+    it('surfaces persistent contention instead of hiding it, and still clears ownership', async () => {
+      const store = createStore();
+      expect(await store.acquireRefreshLock('codex', { waitMs: 500 })).toBe(
+        true,
+      );
+      const read = vi
+        .spyOn(fs, 'readFile')
+        .mockRejectedValue(contentionError('EPERM'));
+
+      try {
+        await expect(store.releaseRefreshLock('codex')).rejects.toMatchObject({
+          code: 'EPERM',
+        });
+      } finally {
+        read.mockRestore();
+      }
+      // Ownership was cleared so a later release is a harmless no-op.
+      await expect(store.releaseRefreshLock('codex')).resolves.toBeUndefined();
+      await fs.unlink(path.join(lockDir, 'codex-refresh.lock'));
+    });
+  });
+
   describe.skipIf(!['darwin', 'linux', 'freebsd'].includes(process.platform))(
     'OS-observed subprocess owner identity',
     () => {
@@ -430,8 +592,13 @@ describe('KeyringTokenStore advisory lock behavior', () => {
             lockType: 'auth',
             acquire: (store: KeyringTokenStore, waitMs: number) =>
               store.acquireAuthLock('subprocess', { waitMs }),
-            release: (store: KeyringTokenStore) =>
-              store.releaseAuthLock('subprocess'),
+            release: (
+              _store: KeyringTokenStore,
+              acquired: AuthLockLease | boolean,
+            ) =>
+              typeof acquired === 'object'
+                ? acquired.release()
+                : Promise.resolve(),
           },
           {
             lockType: 'refresh',
@@ -451,8 +618,11 @@ describe('KeyringTokenStore advisory lock behavior', () => {
             readonly acquire: (
               store: KeyringTokenStore,
               waitMs: number,
-            ) => Promise<boolean>;
-            readonly release: (store: KeyringTokenStore) => Promise<void>;
+            ) => Promise<AuthLockLease | boolean>;
+            readonly release: (
+              store: KeyringTokenStore,
+              acquired: AuthLockLease | boolean,
+            ) => Promise<void>;
           }) => {
             const lockFile = path.join(lockDir, `subprocess-${lockType}.lock`);
             await fs.mkdir(lockDir, { recursive: true });
@@ -483,8 +653,9 @@ describe('KeyringTokenStore advisory lock behavior', () => {
             } finally {
               await stopChild(child);
             }
-            expect(await acquire(store, 1_000)).toBe(true);
-            await release(store);
+            const acquired = await acquire(store, 1_000);
+            expect(acquired).toBeTruthy();
+            await release(store, acquired);
           },
         );
       });

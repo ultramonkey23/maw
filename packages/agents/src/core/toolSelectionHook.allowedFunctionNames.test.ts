@@ -5,18 +5,15 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import type { ToolChoice } from '@vybestack/llxprt-code-core/llm-types/toolDeclaration.js';
+import type {
+  ToolChoice,
+  ToolDeclaration,
+} from '@vybestack/llxprt-code-core/llm-types/toolDeclaration.js';
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
+import { BeforeToolSelectionHookOutput } from '@vybestack/llxprt-code-core/hooks/types.js';
 import { DirectMessageProcessor } from './DirectMessageProcessor.js';
 import { StreamProcessor } from './StreamProcessor.js';
 import { TurnProcessor } from './TurnProcessor.js';
-
-type ToolGroupArray = Array<{
-  functionDeclarations: Array<{
-    name: string;
-    description?: string;
-    parametersJsonSchema?: unknown;
-  }>;
-}>;
 
 type V2ToolSelectionRequest = {
   model: string;
@@ -32,54 +29,48 @@ type ProcessorVariant = {
   name: string;
   applyToolSelectionHook: (
     toolChoice: ToolChoice | undefined,
-    toolsFromConfig: ToolGroupArray,
+    toolsFromConfig: ToolDeclaration[],
   ) => Promise<{
-    tools: ToolGroupArray;
+    tools: ToolDeclaration[];
     firedRequest?: V2ToolSelectionRequest;
   }>;
 };
 
 const STUB_MODEL = 'stub-model';
 
-function createHookConfig(
+function createHookExecution(
   toolChoice: ToolChoice | undefined,
   firedRequest: { request?: V2ToolSelectionRequest },
-): {
-  getEnableHooks: () => boolean;
-  getHookSystem: () => object;
-} {
+): HookExecutionOwner {
   return {
-    getEnableHooks: () => true,
-    getHookSystem: () => ({
-      initialize: async () => undefined,
-      fireBeforeToolSelectionEvent: async (request: V2ToolSelectionRequest) => {
-        firedRequest.request = request;
-        return {
-          applyToolChoiceModifications: () => ({
-            tools: [],
-            ...(toolChoice !== undefined ? { toolChoice } : {}),
-          }),
-        };
-      },
-    }),
+    sessionId: () => 'tool-selection',
+    transcriptPath: () => undefined,
+    beforeToolSelection: async (request) => {
+      firedRequest.request = {
+        ...request,
+        contents: request.contents,
+        tools: request.tools ?? [],
+      };
+      return new BeforeToolSelectionHookOutput({
+        hookSpecificOutput: { toolChoice },
+      });
+    },
   };
 }
 
-function createTools(): ToolGroupArray {
+function createTools(): ToolDeclaration[] {
   return [
-    {
-      functionDeclarations: [
-        { name: 'alpha', description: 'alpha tool' },
-        { name: 'beta', description: 'beta tool' },
-      ],
-    },
-    {
-      functionDeclarations: [{ name: 'gamma', description: 'gamma tool' }],
-    },
+    { name: 'alpha', description: 'alpha tool', parametersJsonSchema: {} },
+    { name: 'beta', description: 'beta tool', parametersJsonSchema: {} },
+    { name: 'gamma', description: 'gamma tool', parametersJsonSchema: {} },
   ];
 }
 
-/** Real `_applyToolSelectionHook` on a prototype-only processor stub. */
+/**
+ * Real `_applyToolSelectionHook` on a prototype-only processor stub. Every
+ * processor reads its model from its own runtime port, so the stub injects the
+ * one member the hook path touches.
+ */
 function makeVariant(
   name: string,
   ProcessorClass:
@@ -91,17 +82,17 @@ function makeVariant(
     name,
     applyToolSelectionHook: async (toolChoice, toolsFromConfig) => {
       const processor = Object.create(ProcessorClass.prototype) as unknown as {
-        runtimeContext: { state: { model: string } };
+        ports: { state: { model: string } };
         _applyToolSelectionHook: (
-          configForHooks: unknown,
-          tools: ToolGroupArray,
-        ) => Promise<{ tools: ToolGroupArray }>;
+          tools: ToolDeclaration[],
+          owner: HookExecutionOwner,
+        ) => Promise<{ tools: ToolDeclaration[] }>;
       };
-      processor.runtimeContext = { state: { model: STUB_MODEL } };
+      processor.ports = { state: { model: STUB_MODEL } };
       const firedRequest: { request?: V2ToolSelectionRequest } = {};
       const result = await processor._applyToolSelectionHook(
-        createHookConfig(toolChoice, firedRequest),
         toolsFromConfig,
+        createHookExecution(toolChoice, firedRequest),
       );
       return { tools: result.tools, firedRequest: firedRequest.request };
     },
@@ -212,12 +203,8 @@ describe.each(variants)(
       );
 
       expect(result.tools).toStrictEqual([
-        {
-          functionDeclarations: [{ name: 'beta', description: 'beta tool' }],
-        },
-        {
-          functionDeclarations: [{ name: 'gamma', description: 'gamma tool' }],
-        },
+        { name: 'beta', description: 'beta tool', parametersJsonSchema: {} },
+        { name: 'gamma', description: 'gamma tool', parametersJsonSchema: {} },
       ]);
     });
 
@@ -230,9 +217,7 @@ describe.each(variants)(
       );
 
       expect(result.tools).toStrictEqual([
-        {
-          functionDeclarations: [{ name: 'beta', description: 'beta tool' }],
-        },
+        { name: 'beta', description: 'beta tool', parametersJsonSchema: {} },
       ]);
     });
 
@@ -245,9 +230,7 @@ describe.each(variants)(
       );
 
       expect(result.tools).toStrictEqual([
-        {
-          functionDeclarations: [{ name: 'beta', description: 'beta tool' }],
-        },
+        { name: 'beta', description: 'beta tool', parametersJsonSchema: {} },
       ]);
     });
 
@@ -266,37 +249,3 @@ describe.each(variants)(
     });
   },
 );
-
-describe('DirectMessageProcessor BeforeToolSelection runtime-cast tool groups', () => {
-  it('treats absent or non-array functionDeclarations as empty when filtering', async () => {
-    const toolsFromConfig = [
-      { functionDeclarations: [{ name: 'alpha', description: 'alpha tool' }] },
-      {} as unknown as ToolGroupArray[number],
-      {
-        functionDeclarations: 'not-an-array',
-      } as unknown as ToolGroupArray[number],
-    ];
-
-    const result = await directVariant.applyToolSelectionHook(
-      { mode: 'auto', allowedToolNames: ['alpha'] },
-      toolsFromConfig,
-    );
-
-    expect(result.tools).toStrictEqual([
-      { functionDeclarations: [{ name: 'alpha', description: 'alpha tool' }] },
-    ]);
-  });
-});
-
-describe('TurnProcessor BeforeToolSelection runtime-cast tool groups', () => {
-  it('treats a tool group lacking functionDeclarations as empty when filtering', async () => {
-    const toolsFromConfig = [{} as unknown as ToolGroupArray[number]];
-
-    const result = await turnVariant.applyToolSelectionHook(
-      { mode: 'auto', allowedToolNames: ['alpha'] },
-      toolsFromConfig,
-    );
-
-    expect(result.tools).toStrictEqual([]);
-  });
-});

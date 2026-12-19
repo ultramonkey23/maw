@@ -1,9 +1,3 @@
-/**
- * @license
- * Copyright 2025 Vybestack LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-
 import {
   type Config,
   ExitCodes,
@@ -12,6 +6,12 @@ import {
   StreamJsonFormatter,
   JsonStreamEventType,
 } from '@vybestack/llxprt-code-core';
+/**
+ * @license
+ * Copyright 2025 Vybestack LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import { debugLogger } from '@vybestack/llxprt-code-telemetry';
 
 export const UNCONFIGURED_PROVIDER_MESSAGE =
@@ -23,12 +23,13 @@ export const UNCONFIGURED_PROVIDER_MESSAGE =
 
 /**
  * Pure read: returns true when a provider is actively configured on the
- * provider manager (the single source of truth for active-provider state).
+ * owner whose bound predicate is supplied by the caller.
  * Does NOT call process.exit, mutate state, or consult bare API-key env vars.
  */
-export function isProviderConfigured(config: Config): boolean {
-  const manager = config.getProviderManager();
-  return manager?.hasActiveProvider() ?? false;
+export function isProviderConfigured(
+  hasActiveProvider: (() => boolean) | undefined,
+): boolean {
+  return hasActiveProvider?.() ?? false;
 }
 
 /**
@@ -73,7 +74,7 @@ export function reportUnconfiguredProviderError(
  * Gate the non-interactive path when no provider is configured.
  *
  * When `config.isInteractive()` is false (non-interactive / piped mode) and
- * the provider manager has no active provider, this reports the actionable
+ * the bound predicate reports no active provider, this reports the actionable
  * shared {@link UNCONFIGURED_PROVIDER_MESSAGE}, runs cleanup, and exits with
  * {@link ExitCodes.FATAL_CONFIG_ERROR} (52).
  *
@@ -86,10 +87,11 @@ export function reportUnconfiguredProviderError(
  *   does not resolve — it exits the process.
  */
 export async function guardUnconfiguredProvider(
-  config: Config,
+  config: Pick<Config, 'getOutputFormat' | 'isInteractive'>,
   runCleanup: () => Promise<void>,
+  hasActiveProvider: (() => boolean) | undefined,
 ): Promise<void> {
-  if (isProviderConfigured(config)) {
+  if (isProviderConfigured(hasActiveProvider)) {
     return;
   }
   if (typeof config.isInteractive === 'function' && config.isInteractive()) {

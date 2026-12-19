@@ -6,6 +6,11 @@
  */
 
 export { SettingsService } from './settings/SettingsService.js';
+export { captureSettingsSnapshot } from './settings/settings-snapshot-input.js';
+export type {
+  SettingsStateSnapshot,
+  SessionOverrideReads,
+} from './settings/SettingsService.js';
 export type { SettingsServiceInit } from './settings/SettingsService.js';
 // SessionSettingsOverlay is intentionally NOT exported: it is an internal
 // implementation detail owned by SettingsService.
@@ -41,9 +46,17 @@ export {
 export {
   assertCanonicalSettingKey,
   LEGACY_SETTING_KEY_MIGRATIONS,
+  legacySettingCanonicalKey,
   migrateLegacySettingKeys,
 } from './settings/legacyKeyMigration.js';
 export { isStrictNumericString } from './settings/numericString.js';
+export {
+  DEFAULT_TOKEN_USAGE_LOG_LEVEL,
+  TOKEN_USAGE_LOG_LEVELS,
+  normalizeTokenUsageLogLevel,
+  resolveTokenUsageLogLevel,
+  type TokenUsageLogLevel,
+} from './settings/tokenUsageLogLevel.js';
 export type {
   ValidationResult,
   SettingSpec,
@@ -51,7 +64,11 @@ export type {
   DirectSettingSpec,
 } from './settings/settingsRegistry.js';
 
-export { ProfileManager } from './profiles/ProfileManager.js';
+export {
+  ProfileManager,
+  ProfileNotFoundError,
+  applyProfileSettings,
+} from './profiles/ProfileManager.js';
 // Cohesive public profile-lock and write API. Internal lock handle/path/read/
 // temp/delete helpers are NOT re-exported. Consumers that need canonical
 // profile repair use repairCanonicalProfiles (settings-owned cohesive API).

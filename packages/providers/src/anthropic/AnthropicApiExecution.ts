@@ -1,3 +1,4 @@
+import { hasHeaderName } from './AnthropicProviderInternals.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -12,14 +13,25 @@
  */
 
 import type Anthropic from '@anthropic-ai/sdk';
-import type { DumpMode } from '../utils/dumpContext.js';
-import { withBoundedJsonHttpBody } from '../utils/boundedJsonBody.js';
+import { enforcesPreservedThinkingPrefixCheck } from './AnthropicModelData.js';
+import type { DumpMode, DumpAttemptCorrelation } from '../utils/dumpContext.js';
+import type { DumpAttemptContext } from '../utils/dumpAttemptContext.js';
+import { mapStopReason } from './finishReasonMapping.js';
+import {
+  BoundedJsonBody,
+  BoundedJsonEnvelopeOverflowError,
+  DEFAULT_HTTP_JSON_ENVELOPE_BYTES,
+  DEFAULT_STREAMING_JSON_CHUNK_BYTES,
+  withBoundedJsonHttpBody,
+} from '../utils/boundedJsonBody.js';
+import { RequestBodyByteOverflowError } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
 import {
   shouldDumpSDKContext,
   dumpSDKRequestContext,
   dumpSDKResponseContext,
   wrapStreamWithDump,
   wrapStreamWithSDKErrorDump,
+  wrapStreamWithOutcomeDump,
   bestEffortDump,
   dumpSDKErrorRequestResponse,
   type RequestDumpMetadata,
@@ -31,9 +43,42 @@ import {
   formatRateLimitSummary,
 } from './AnthropicRateLimitHandler.js';
 
-/**
- * Merge beta headers, ensuring no duplicates
- */
+export const CLAUDE_CLI_USER_AGENT = 'claude-cli/2.1.293 (external, cli)';
+
+/** Adds binding controls only when a request uses preserved-thinking validation. */
+export function mergePreservedThinkingBetaHeader(
+  headers: Record<string, string>,
+  model: string,
+  thinking: unknown,
+): void {
+  const carriesBinding =
+    typeof thinking === 'object' &&
+    thinking !== null &&
+    'block_binding' in thinking;
+  if (enforcesPreservedThinkingPrefixCheck(model) && carriesBinding) {
+    headers['anthropic-beta'] = mergeBetaHeaders(
+      headers['anthropic-beta'],
+      'thinking-binding-controls-2026-08-01',
+    );
+  }
+}
+
+/** Builds request headers and adds the binding beta only for eligible models. */
+export function buildAnthropicRequestHeaders(params: {
+  baseHeaders: Record<string, string>;
+  isOAuth: boolean;
+  wantCaching: boolean;
+  ttl: '5m' | '1h';
+  cacheLogger: { debug: (fn: () => string) => void };
+  model: string;
+  thinking: unknown;
+}): Record<string, string> {
+  const headers = buildAnthropicCustomHeaders(params);
+  mergePreservedThinkingBetaHeader(headers, params.model, params.thinking);
+  return headers;
+}
+
+/** Merge beta headers, ensuring no duplicates. */
 export function mergeBetaHeaders(
   existing: string | undefined,
   addition: string,
@@ -75,9 +120,8 @@ export function buildAnthropicCustomHeaders(params: {
     customHeaders = {
       ...customHeaders,
       'anthropic-beta': betaWithThinking,
-      // Fable 5.1 and other subscription models reject clients below
-      // claude-cli 2.1.255; 2.1.257 is the released version that includes it.
-      'User-Agent': 'claude-cli/2.1.257 (external, cli)',
+      // Claude subscription endpoints require at least 2.1.280 (#3834).
+      'User-Agent': CLAUDE_CLI_USER_AGENT,
     };
   }
 
@@ -99,6 +143,39 @@ export function buildAnthropicCustomHeaders(params: {
   return customHeaders;
 }
 
+function toRequestBodyOverflow(error: unknown): unknown {
+  return error instanceof BoundedJsonEnvelopeOverflowError
+    ? new RequestBodyByteOverflowError(
+        error.byteLength,
+        error.maxEnvelopeBytes,
+        { cause: error },
+      )
+    : error;
+}
+
+/**
+ * Exact-body guard for a finalized Messages request: measures the serialized
+ * JSON through the bounded serialization plan (no whole-body string) and
+ * throws the shared typed overflow error when it exceeds `limitBytes`.
+ * Used both at token projection time, so byte pressure reaches compression
+ * before any send, and again at send time.
+ */
+export async function assertAnthropicRequestBodyWithinLimit(
+  requestBody: Record<string, unknown>,
+  limitBytes: number,
+): Promise<void> {
+  let body: BoundedJsonBody;
+  try {
+    body = new BoundedJsonBody(requestBody, {
+      maxChunkBytes: DEFAULT_STREAMING_JSON_CHUNK_BYTES,
+      maxEnvelopeBytes: Math.min(limitBytes, DEFAULT_HTTP_JSON_ENVELOPE_BYTES),
+    });
+  } catch (error) {
+    throw toRequestBodyOverflow(error);
+  }
+  await body.dispose();
+}
+
 /**
  * Create API call closure with response headers
  */
@@ -107,29 +184,45 @@ export function createAnthropicApiCall(
   requestBody: Record<string, unknown>,
   customHeaders: Record<string, string>,
   signal?: AbortSignal,
+  maxRequestBodyBytes: number = DEFAULT_HTTP_JSON_ENVELOPE_BYTES,
 ): () => Promise<{
   data: Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>;
   response: Response | undefined;
 }> {
-  return async () =>
-    withBoundedJsonHttpBody(requestBody, async (body) => {
-      const headers = {
-        ...customHeaders,
-        'content-type': 'application/json',
-        'content-length': String(body.byteLength),
-      };
-      return client
-        .post<Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>>(
-          '/v1/messages',
-          {
-            body: body.stream,
-            headers,
-            stream: requestBody['stream'] === true,
-            ...(signal === undefined ? {} : { signal }),
-          },
-        )
-        .withResponse();
-    });
+  const limits = {
+    maxChunkBytes: DEFAULT_STREAMING_JSON_CHUNK_BYTES,
+    maxEnvelopeBytes: Math.min(
+      maxRequestBodyBytes,
+      DEFAULT_HTTP_JSON_ENVELOPE_BYTES,
+    ),
+  };
+  return async () => {
+    try {
+      return await withBoundedJsonHttpBody(
+        requestBody,
+        async (body) => {
+          const headers = {
+            ...customHeaders,
+            'content-type': 'application/json',
+            'content-length': String(body.byteLength),
+          };
+          return client
+            .post<
+              Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>
+            >('/v1/messages', {
+              body: body.stream,
+              headers,
+              stream: requestBody['stream'] === true,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            .withResponse();
+        },
+        limits,
+      );
+    } catch (error) {
+      throw toRequestBodyOverflow(error);
+    }
+  };
 }
 
 /**
@@ -144,6 +237,8 @@ export interface ApiExecutionParams {
   baseURL: string;
   requestBody: Record<string, unknown>;
   streamingEnabled: boolean;
+  attemptContext?: DumpAttemptContext;
+  retentionLimits?: { readonly maxBytes: number; readonly maxAgeDays: number };
   headers?: Record<string, string>;
   rateLimitLogger: { debug: (fn: () => string) => void };
 }
@@ -154,6 +249,7 @@ export interface ApiExecutionParams {
 export interface ApiExecutionResult {
   response: Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>;
   responseHeaders: Headers | undefined;
+  requestId: string | null;
   rateLimitInfo?: AnthropicRateLimitInfo;
 }
 
@@ -164,10 +260,27 @@ export interface ApiExecutionResult {
  */
 function anthropicDumpMetadata(
   params: ApiExecutionParams,
+  outcome?: string,
 ): RequestDumpMetadata {
+  const attempt = params.attemptContext;
+  const retentionLimits = attempt?.retentionLimits ?? params.retentionLimits;
+  const correlation: DumpAttemptCorrelation | undefined =
+    attempt === undefined && retentionLimits === undefined
+      ? undefined
+      : {
+          promptId: attempt?.promptId ?? null,
+          attemptIndex: attempt?.attemptIndex ?? null,
+          runtimeId: attempt?.runtimeId ?? null,
+          ...(attempt === undefined
+            ? {}
+            : { retentionCoordinator: attempt.retentionCoordinator }),
+          ...(retentionLimits === undefined ? {} : { retentionLimits }),
+          ...(outcome === undefined ? {} : { outcome }),
+        };
   return {
     headers: params.headers,
     transport: { type: 'http' },
+    ...(correlation === undefined ? {} : { correlation }),
   };
 }
 
@@ -192,6 +305,94 @@ async function dumpAnthropicRequest(
     params.rateLimitLogger,
   );
   return reqResult?.baseId;
+}
+
+function isAnthropicMessageResponse(
+  response: Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>,
+): response is Anthropic.Message {
+  return !(Symbol.asyncIterator in response);
+}
+
+function mapAnthropicDumpOutcome(
+  value: unknown,
+): 'refusal' | 'success' | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  let rawReason: unknown;
+  if ('type' in value && value.type === 'message_delta' && 'delta' in value) {
+    const delta = value.delta;
+    if (
+      typeof delta !== 'object' ||
+      delta === null ||
+      !('stop_reason' in delta)
+    ) {
+      return undefined;
+    }
+    rawReason = delta.stop_reason;
+  } else if ('stop_reason' in value) {
+    rawReason = value.stop_reason;
+  }
+  if (typeof rawReason !== 'string') return undefined;
+  const finishReason = mapStopReason(rawReason).finishReason;
+  if (finishReason === 'refusal') return 'refusal';
+  if (
+    finishReason === 'stop' ||
+    finishReason === 'tool_calls' ||
+    finishReason === 'max_tokens'
+  ) {
+    return 'success';
+  }
+  return undefined;
+}
+
+async function dumpAnthropicOutcome(
+  params: ApiExecutionParams,
+  response: Anthropic.Message,
+  outcome: 'refusal' | 'paired-success',
+): Promise<void> {
+  const attempt = params.attemptContext;
+  const correlation: DumpAttemptCorrelation = {
+    promptId: attempt?.promptId ?? null,
+    attemptIndex: attempt?.attemptIndex ?? null,
+    runtimeId: attempt?.runtimeId ?? null,
+    ...(attempt === undefined
+      ? {}
+      : { retentionCoordinator: attempt.retentionCoordinator }),
+    ...(attempt?.retentionLimits === undefined
+      ? {}
+      : { retentionLimits: attempt.retentionLimits }),
+    outcome,
+  };
+  const metadata = anthropicDumpMetadata(params, outcome);
+  const request = await bestEffortDump(
+    'outcome-request',
+    'anthropic',
+    () =>
+      dumpSDKRequestContext(
+        'anthropic',
+        '/v1/messages',
+        params.requestBody,
+        params.baseURL,
+        { ...metadata, correlation },
+        true,
+      ),
+    params.rateLimitLogger,
+  );
+  if (request === undefined) return;
+  const responseResult = await bestEffortDump(
+    'outcome-response',
+    'anthropic',
+    () =>
+      dumpSDKResponseContext(
+        request.baseId,
+        'anthropic',
+        response,
+        false,
+        correlation,
+      ),
+    params.rateLimitLogger,
+  );
+  if (responseResult !== undefined)
+    attempt?.recordDump(outcome, request.baseId);
 }
 
 async function dumpAnthropicApiError(
@@ -227,6 +428,44 @@ async function dumpAnthropicApiError(
   );
 }
 
+function wrapAnthropicErrorStream(
+  params: ApiExecutionParams,
+  response: AsyncIterable<Anthropic.MessageStreamEvent>,
+): AsyncIterable<Anthropic.MessageStreamEvent> {
+  const attempt = params.attemptContext;
+  const errorWrapped = wrapStreamWithSDKErrorDump(
+    response,
+    'anthropic',
+    '/v1/messages',
+    params.requestBody,
+    params.baseURL,
+    dumpSDKRequestContext,
+    dumpSDKResponseContext,
+    anthropicDumpMetadata(params),
+  );
+  return wrapStreamWithOutcomeDump(
+    errorWrapped,
+    'anthropic',
+    '/v1/messages',
+    params.requestBody,
+    params.baseURL,
+    {
+      ...anthropicDumpMetadata(params),
+      correlation: {
+        promptId: attempt?.promptId ?? null,
+        attemptIndex: attempt?.attemptIndex ?? null,
+        runtimeId: attempt?.runtimeId ?? null,
+        ...(attempt?.retentionLimits === undefined
+          ? {}
+          : { retentionLimits: attempt.retentionLimits }),
+      },
+    },
+    attempt?.pairedSuccess ?? false,
+    mapAnthropicDumpOutcome,
+    (outcome, baseId) => attempt?.recordDump(outcome, baseId),
+  );
+}
+
 async function handleAnthropicSuccessDump(
   params: ApiExecutionParams,
   response: Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>,
@@ -241,27 +480,41 @@ async function handleAnthropicSuccessDump(
         requestBaseId,
         'anthropic',
         dumpSDKResponseContext,
+        anthropicDumpMetadata(params).correlation,
       );
     }
     await bestEffortDump(
       'response',
       'anthropic',
-      () => dumpSDKResponseContext(requestBaseId, 'anthropic', response, false),
+      () =>
+        dumpSDKResponseContext(
+          requestBaseId,
+          'anthropic',
+          response,
+          false,
+          anthropicDumpMetadata(params).correlation,
+        ),
       params.rateLimitLogger,
     );
     return response;
   }
-  if (params.streamingEnabled && shouldDumpError) {
-    return wrapStreamWithSDKErrorDump(
-      response as AsyncIterable<Anthropic.MessageStreamEvent>,
-      'anthropic',
-      '/v1/messages',
-      params.requestBody,
-      params.baseURL,
-      dumpSDKRequestContext,
-      dumpSDKResponseContext,
-      anthropicDumpMetadata(params),
-    );
+  if (shouldDumpError) {
+    if (params.streamingEnabled)
+      return wrapAnthropicErrorStream(
+        params,
+        response as AsyncIterable<Anthropic.MessageStreamEvent>,
+      );
+    const outcome = mapAnthropicDumpOutcome(response);
+    if (isAnthropicMessageResponse(response) && outcome === 'refusal') {
+      await dumpAnthropicOutcome(params, response, 'refusal');
+    }
+    if (
+      isAnthropicMessageResponse(response) &&
+      outcome === 'success' &&
+      params.attemptContext?.pairedSuccess === true
+    ) {
+      await dumpAnthropicOutcome(params, response, 'paired-success');
+    }
   }
   return response;
 }
@@ -308,9 +561,14 @@ export async function executeAnthropicApiCall(
       shouldDumpError,
       requestBaseId,
     );
+    const responseInfo = extractAnthropicRateLimitInfo(
+      result.response,
+      params.rateLimitLogger,
+    );
     return {
       response,
-      ...extractAnthropicRateLimitInfo(result.response, params.rateLimitLogger),
+      ...responseInfo,
+      requestId: responseInfo.responseHeaders?.get('request-id') ?? null,
     };
   } catch (error) {
     if (shouldDumpError) {
@@ -318,4 +576,24 @@ export async function executeAnthropicApiCall(
     }
     throw error;
   }
+}
+
+/** #3159: the SDK generates the credential header (x-api-key for an API key,
+ * Authorization: Bearer for OAuth). Record the NAME in dump metadata;
+ * shared redaction replaces the value with [REDACTED]. A caller-supplied
+ * credential header always wins over the synthesized one.
+ */
+export function withCredentialHeader(
+  headers: Record<string, string> | undefined,
+  isOAuth: boolean,
+  authToken: string,
+): Record<string, string> | undefined {
+  const name = isOAuth ? 'Authorization' : 'x-api-key';
+  if (headers !== undefined && hasHeaderName(headers, name)) {
+    return headers;
+  }
+  const value = isOAuth ? `Bearer ${authToken}` : authToken;
+  return headers === undefined
+    ? { [name]: value }
+    : { ...headers, [name]: value };
 }

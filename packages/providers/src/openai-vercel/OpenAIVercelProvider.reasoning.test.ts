@@ -10,12 +10,18 @@
  * IMPORTANT: Tests public API behavior ONLY (generateChatCompletion).
  * Does NOT test private methods or implementation details (RULES.md lines 102-107).
  */
+
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import { describe, it, expect, beforeEach, vi } from 'bun:test';
 import { OpenAIVercelProvider } from './OpenAIVercelProvider.js';
 import type {
   ThinkingBlock,
   IContent,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 /**
  * Mock the Vercel AI SDK to control streaming responses
@@ -130,37 +136,22 @@ describe('OpenAIVercelProvider reasoning support @issue:722', () => {
     settingsMap: Record<string, unknown>,
     contents: IContent[] = [],
     streaming: boolean = true,
-  ): import('../BaseProvider.js').GenerateChatOptions => {
-    const mockSettings = {
-      get: (key: string) => settingsMap[key],
-      getProviderSettings: () => ({}),
-      getAllGlobalSettings: () => ({}),
-    };
-
-    const mockConfig = {
-      getToolFormat: () => 'auto',
-      getAuthTokenPrecedence: () => ['constructor', 'settings', 'environment'],
-    };
-
-    const mockRuntime = {
-      config: mockConfig,
-    };
-
-    return {
-      contents,
-      settings:
-        mockSettings as unknown as import('@vybestack/llxprt-code-settings').SettingsService,
-      runtime:
-        mockRuntime as unknown as import('@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js').ProviderRuntimeContext,
-      resolved: {
-        model: 'gpt-4o',
-        authToken: 'test-token',
-        streaming,
-      },
-      systemInstruction: 'test system prompt',
-      metadata: {},
-    };
-  };
+  ): import('../BaseProvider.js').GenerateChatOptions => ({
+    contents,
+    invocation: createRuntimeInvocationContext({
+      fetch: requestFetch,
+      runtimeId: 'vercel-reasoning',
+      providerName: 'openaivercel',
+      ephemeralsSnapshot: settingsMap,
+    }),
+    resolved: {
+      model: 'gpt-4o',
+      authToken: 'test-token',
+      streaming,
+    },
+    systemInstruction: 'test system prompt',
+    metadata: {},
+  });
 
   /**
    * Helper to create IContent with thinking block

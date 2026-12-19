@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -9,10 +11,10 @@
 import type { CanonicalFinishReason } from '@vybestack/llxprt-code-core/llm-types/finishReasons.js';
 import type { GenerateChatOptions } from '../IProvider.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import type { SettingsService } from '@vybestack/llxprt-code-settings';
+import type { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { vi } from 'bun:test';
 
 const TOKEN_USAGE = {
   promptTokens: 100,
@@ -125,28 +127,22 @@ export class StubRedactor {
 }
 
 export const createConfigStub = (loggingEnabled = false): Config =>
-  ({
-    getConversationLoggingEnabled: () => loggingEnabled,
-    getConversationLogPath: () => '/tmp/test',
-    getRedactionConfig: () => ({
-      redactApiKeys: false,
-      redactCredentials: false,
-      redactFilePaths: false,
-      redactUrls: false,
-      redactEmails: false,
-      redactPersonalInfo: false,
-    }),
-    getProviderManager: () => ({
-      accumulateSessionTokens: vi.fn(),
-    }),
-  }) as unknown as Config;
+  new Config({
+    sessionId: 'wrapper-test',
+    targetDir: process.cwd(),
+    cwd: process.cwd(),
+    model: 'stub-model',
+    debugMode: false,
+    telemetry: { enabled: false, logConversations: loggingEnabled },
+  });
 
-export const createRuntimeContext = (
-  settings: SettingsService,
-  config: Config,
-): ProviderRuntimeContext => ({
+export const createRuntimeContext = (): ProviderRuntimeContext => ({
   runtimeId: 'test-runtime',
-  settingsService: settings,
-  config,
+
   metadata: { source: 'LoggingProviderWrapper.test-helpers' },
 });
+
+export const createSettingsOwner = (
+  settings: SettingsService,
+  config: Config,
+): SessionSettingsOwner => fixtureOwnersBorrowedSettings(config, settings);

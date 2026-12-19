@@ -1,8 +1,21 @@
+import { createSubagentScope } from './__tests__/helpers/create-subagent-scope.js';
+import { CoreToolRegistryHostAdapter } from '@vybestack/llxprt-code-core/tools-adapters/CoreToolRegistryHostAdapter.js';
+import { afterAll } from 'bun:test';
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
+import { createChatPolicyFixture } from './__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+
+import { emptyInstructionReads } from '@vybestack/llxprt-code-test-utils/core/instructions.js';
+
+import { installTestWorkspacePaths } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const fixturePaths = installTestWorkspacePaths({
+  targetDir: process.cwd(),
+  isTrusted: () => true,
+});
 
 /**
  * Issue #3535 — a subagent whose tool dispatch hits a fatal tool error
@@ -20,18 +33,16 @@
  * which is how the structured tool_response pairing is verified.
  */
 
-import { SettingsService } from '@vybestack/llxprt-code-settings';
-import { beforeEach, describe, expect, it, vi } from 'bun:test';
+import { ApprovalMode } from '@vybestack/llxprt-code-core/config/configTypes.js';
+import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
+import { toModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
+import { GemmaToolCallParser } from '@vybestack/llxprt-code-core/parsers/TextToolCallParser.js';
+import { PolicyEngine } from '@vybestack/llxprt-code-core/policy/policy-engine.js';
 import type {
   ContentBlock,
   IContent,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import { toModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
-import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import { GemmaToolCallParser } from '@vybestack/llxprt-code-core/parsers/TextToolCallParser.js';
-import { PolicyEngine } from '@vybestack/llxprt-code-core/policy/policy-engine.js';
-import { ApprovalMode } from '@vybestack/llxprt-code-core/config/configTypes.js';
-import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 import { CoreMessageBusAdapter } from '@vybestack/llxprt-code-core/tools-adapters/CoreMessageBusAdapter.js';
 import { ToolRegistry } from '@vybestack/llxprt-code-tools/tools/tool-registry.js';
 import {
@@ -40,8 +51,40 @@ import {
   Kind,
   type ToolResult,
 } from '@vybestack/llxprt-code-tools/tools/tools.js';
+import { beforeEach, describe, expect, it, vi } from 'bun:test';
 
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import {
+  ContextState,
+  SubagentTerminateMode,
+  type OutputConfig,
+  type OutputObject,
+} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import type {
+  AgentRuntimeProviderAdapter,
+  ReadonlySettingsSnapshot,
+} from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
+import type { RuntimeModel } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeModel.js';
+import type { RuntimeProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
+import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
+import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
 import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
+import { assembleSchedulerOwner } from '../session/assembleSchedulerOwner.js';
+import {
+  createStatelessRuntimeBundle,
+  defaultModelConfig,
+  defaultRunConfig,
+  scopeInputs,
+} from './__tests__/subagent-test-helpers.js';
+import { ChatSession, StreamEventType } from './chatSession.js';
+import { executeToolCall } from './nonInteractiveToolExecutor.js';
+import type { ExecutionLoopContext } from './subagentExecution.js';
+import { executeNonInteractiveRun } from './subagentNonInteractive.js';
+import { getScopeLocalFuncDefs } from './subagentRuntimeSetup.js';
+import {
+  classifyToolCompletions,
+  processFunctionCalls,
+} from './subagentToolProcessing.js';
 
 class RuntimeDisabledTool extends BaseDeclarativeTool<
   Record<string, unknown>,
@@ -122,34 +165,6 @@ class UppercaseToolInvocation extends BaseToolInvocation<
     };
   }
 }
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { RuntimeProvider } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProvider.js';
-import type { RuntimeModel } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeModel.js';
-import type { RuntimeGenerateChatOptions } from '@vybestack/llxprt-code-core/runtime/contracts/RuntimeProviderChat.js';
-import type { AgentRuntimeProviderAdapter } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import {
-  ContextState,
-  SubagentTerminateMode,
-  type OutputConfig,
-  type OutputObject,
-} from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import { ChatSession, StreamEventType } from './chatSession.js';
-import { executeNonInteractiveRun } from './subagentNonInteractive.js';
-import type { ExecutionLoopContext } from './subagentExecution.js';
-import {
-  getScopeLocalFuncDefs,
-  createToolExecutionConfig,
-} from './subagentRuntimeSetup.js';
-import { createSchedulerRegistryDelegate } from './__tests__/scheduler-registry-test-helpers.js';
-import { CoreToolScheduler } from './coreToolScheduler.js';
-import { SubAgentScope } from './subagent.js';
-import { classifyToolCompletions } from './subagentToolProcessing.js';
-import {
-  createStatelessRuntimeBundle,
-  defaultModelConfig,
-  defaultRunConfig,
-} from './__tests__/subagent-test-helpers.js';
 
 const { readTodos, TodoStoreMock } = (() => {
   const readTodos = vi.fn(async () => []);
@@ -174,76 +189,43 @@ const OUTPUT_CONFIG: OutputConfig = {
 // reused session label.
 let sessionCounter = 0;
 
-function createEmptyRegistryConfig(): Config {
+function createEmptyRegistryConfig() {
   const policyEngine = new PolicyEngine({});
   policyEngine.setApprovalMode(ApprovalMode.YOLO);
   const messageBus = new MessageBus(policyEngine, false);
   const messageBusAdapter = new CoreMessageBusAdapter(messageBus);
-  // Issue #2616: prompt assembly reads settings via config.getSettingsService().
-  // An empty service reproduces the old ambient-absent defaults.
-  const settingsService = new SettingsService();
-  const toolRegistry = new ToolRegistry(
-    {
-      getEphemeralSettings: () => ({}),
-      getCoreTools: () => [],
-      getExcludeTools: () => [],
-    },
-    messageBusAdapter,
-    new SettingsService(),
-  );
-  const sessionId = `issue-3535-session-${sessionCounter++}`;
-  const fixture = {
-    getSessionId: () => sessionId,
-    getUsageStatisticsEnabled: () => false,
-    getDebugMode: () => false,
-    getApprovalMode: () => ApprovalMode.YOLO,
-    getEphemeralSettings: () => ({}),
-    getEphemeralSetting: () => undefined,
-    getAllowedTools: () => [],
-    getExcludeTools: () => [],
-    getContentGeneratorConfig: () => ({ model: 'test-model' }),
-    getModel: () => 'test-model',
-    getToolRegistry: () => toolRegistry,
-    getMessageBus: () => messageBus,
-    getPolicyEngine: () => policyEngine,
-    getTelemetryLogPromptsEnabled: () => false,
-    getImagePayloadBudgetBytes: () => 50_000,
-    isInteractive: () => false,
-    // Prompt-assembly path (createChatObject → buildSystemInstruction →
-    // resolvePromptMemory). JIT is disabled, so user memory is the empty
-    // fixture and the JIT lookup short-circuits.
-    isJitContextEnabled: () => false,
-    getUserMemory: () => undefined,
-    getGlobalMemory: () => undefined,
-    getCoreMemory: () => undefined,
-    getJitMemoryForPath: async () => undefined,
-    getMcpInstructions: () => undefined,
-    getWorkingDir: () => process.cwd(),
-    getSettingsService: () => settingsService,
-    // Forward the options object verbatim, mirroring production
-    // (packages/agents/src/api/runtimeFactories.ts). The factory previously
-    // cherry-picked constructor args and DROPPED onAllToolCallsComplete /
-    // onToolCallsUpdate / outputUpdateHandler, so a scheduler born in a fresh
-    // session never fired onAllToolCallsComplete (test deadlock, issue #3535).
-    getToolSchedulerFactory:
-      () => (options: ConstructorParameters<typeof CoreToolScheduler>[0]) =>
-        new CoreToolScheduler(options),
-  };
-  const delegate = createSchedulerRegistryDelegate({
-    config: fixture as unknown as Config,
-    messageBus,
-    toolRegistry,
-    createScheduler: async (schedulerOptions) =>
-      fixture.getToolSchedulerFactory()({
-        config: fixture as unknown as Config,
-        messageBus,
-        toolRegistry,
-        toolContextInteractiveMode: schedulerOptions.interactiveMode ?? true,
-        getPreferredEditor: () => undefined,
-        onEditorClose: () => {},
-      }),
+  const config = new Config({
+    sessionId: `issue-3535-session-${sessionCounter++}`,
+    model: 'test-model',
+    targetDir: process.cwd(),
+    cwd: process.cwd(),
+    debugMode: false,
+    approvalMode: ApprovalMode.YOLO,
+    imagePayloadBudgetBytes: 50000,
   });
-  return { ...fixture, ...delegate } as unknown as Config;
+  const root = createSessionSettingsFixture(config);
+  const toolRegistry = new ToolRegistry(
+    new CoreToolRegistryHostAdapter(config),
+    messageBusAdapter,
+    () => root.settingsOwner.readRegistryPolicy(config.getExcludeTools() ?? []),
+  );
+
+  return {
+    messageBus,
+    config,
+    executor: {
+      telemetry: root.settingsOwner.telemetry,
+      getSessionId: () => config.getSessionId(),
+      getTelemetryLogPromptsEnabled: () =>
+        config.getTelemetryLogPromptsEnabled(),
+      getExcludeTools: () => config.getExcludeTools(),
+      getToolRegistry: () => toolRegistry,
+      readExecutionPolicy: () => root.settingsOwner.readToolExecutionPolicy(),
+      readGovernance: () =>
+        root.settingsOwner.readToolGovernance(config.getExcludeTools() ?? []),
+    },
+    toolRegistry,
+  };
 }
 
 function toolCallBlock(
@@ -283,7 +265,8 @@ async function runDirectNonInteractive(
   readonly requestCount: number;
   readonly requestContents: readonly IContent[][];
 }> {
-  const config = createEmptyRegistryConfig();
+  const { config, executor, messageBus, toolRegistry } =
+    createEmptyRegistryConfig();
   const baseBundle = createStatelessRuntimeBundle();
   const output: OutputObject = {
     terminate_reason: SubagentTerminateMode.ERROR,
@@ -296,12 +279,16 @@ async function runDirectNonInteractive(
     runConfig: defaultRunConfig,
     outputConfig: options.outputConfig,
     textToolParser: new GemmaToolCallParser(),
-    toolsView: baseBundle.runtimeContext.tools,
+    resolveToolName: (name) =>
+      name && baseBundle.runtimeContext.tools.getToolMetadata(name)
+        ? name
+        : null,
     logger,
   };
   let requestCount = 0;
   const requestContents: IContent[][] = [];
   const chat = {
+    ...createChatPolicyFixture(),
     // `message` is the block list of the turn being sent (the non-interactive
     // runner passes currentMessages[0].blocks, which may be empty).
     sendMessageStream: async (params: {
@@ -327,25 +314,69 @@ async function runDirectNonInteractive(
   } as unknown as ChatSession;
 
   await executeNonInteractiveRun(
-    chat,
     [...getScopeLocalFuncDefs(options.outputConfig)],
     new AbortController(),
     [{ speaker: 'human', blocks: [{ type: 'text', text: 'start' }] }],
     Date.now(),
-    execCtx,
+    {
+      ...execCtx,
+      resolveToolName: (name) =>
+        name && baseBundle.runtimeContext.tools.getToolMetadata(name)
+          ? name
+          : null,
+    },
     {
       output,
       subagentId: 'direct-issue3535-agent',
       name: 'direct-issue3535-agent',
-      runtimeContext: baseBundle.runtimeContext,
+      sessionId: config.getSessionId(),
       logger,
-      config,
       runConfig: defaultRunConfig,
       outputConfig: options.outputConfig,
-      toolExecutorContext: config,
-      messageBus: (
-        config as unknown as { getMessageBus: () => MessageBus }
-      ).getMessageBus(),
+      streamTimeoutPolicy: chat.getStreamTimeoutPolicy(),
+      imagePayloadBudgetBytes: config.getImagePayloadBudgetBytes(),
+      streamModel: (message, tools, signal, promptId, modelParameters) =>
+        chat.sendMessageStream(
+          {
+            message,
+            modelParameters,
+            hookOwner: undefined,
+            config: { abortSignal: signal, tools },
+          },
+          promptId,
+        ),
+      executeToolCalls: (calls, controller, promptId, allowedToolNames) =>
+        processFunctionCalls(
+          calls,
+          controller,
+          promptId,
+          {
+            output,
+            outputConfig: options.outputConfig,
+            subagentId: 'direct-issue3535-agent',
+            logger,
+            imagePayloadBudgetBytes: config.getImagePayloadBudgetBytes(),
+            executeToolCall: (request, signal) =>
+              executeToolCall(
+                (callbacks) =>
+                  assembleSchedulerOwner('direct-issue3535-agent', {
+                    telemetry: executor.telemetry,
+                    config,
+                    messageBus,
+                    toolRegistry,
+                    readApprovalMode: () => config.getApprovalMode(),
+                    getToolGovernance: () => executor.readGovernance(),
+                    readExecutionPolicy: () => executor.readExecutionPolicy(),
+                    toolContextInteractiveMode: false,
+                    ...callbacks,
+                  }),
+                request,
+                signal,
+              ),
+          },
+          allowedToolNames,
+        ),
+      readTodoCompletionPrompt: async () => null,
     },
     () => undefined,
   );
@@ -404,13 +435,16 @@ function findToolResponsesByCallId(
     );
 }
 
-async function runInteractiveDirect(responses: readonly IContent[]): Promise<{
+async function runInteractiveDirect(
+  responses: readonly IContent[],
+  settingsSnapshot?: ReadonlySettingsSnapshot,
+): Promise<{
   readonly output: OutputObject;
   readonly requestContents: readonly IContent[][];
 }> {
-  const config = createEmptyRegistryConfig();
-  config.getToolRegistry().registerTool(new UppercaseTool());
-  config.getToolRegistry().registerTool(new RuntimeDisabledTool());
+  const { config, toolRegistry, messageBus } = createEmptyRegistryConfig();
+  toolRegistry.registerTool(new UppercaseTool());
+  toolRegistry.registerTool(new RuntimeDisabledTool());
   const requests: RuntimeGenerateChatOptions[] = [];
   const provider = runtimeProviderFor(responses, requests);
   // The ChatSession resolves its provider via adapter.getActiveProvider()
@@ -432,32 +466,26 @@ async function runInteractiveDirect(responses: readonly IContent[]): Promise<{
   const bundle = createStatelessRuntimeBundle({
     history: new HistoryService(),
     providerAdapter,
-  });
-  const toolRegistry = config.getToolRegistry();
-  const toolExecutorContext = createToolExecutionConfig(
-    bundle,
     toolRegistry,
-    config,
-    (config as unknown as { getMessageBus: () => MessageBus }).getMessageBus(),
-  );
-  const scope = new (SubAgentScope as unknown as new (
-    ...args: unknown[]
-  ) => SubAgentScope)(
-    'interactive-issue3535-agent',
-    bundle.runtimeContext,
-    defaultModelConfig,
-    defaultRunConfig,
-    { systemPrompt: 'Do the task.' },
-    undefined,
-    toolExecutorContext,
-    async () => [],
-    config,
-    (config as unknown as { getMessageBus: () => MessageBus }).getMessageBus(),
-    undefined,
-    OUTPUT_CONFIG,
-    undefined,
-    undefined,
-    {},
+  });
+  const scope = await createSubagentScope(
+    {
+      name: 'interactive-issue3535-agent',
+      prompt: { systemPrompt: 'Do the task.' },
+      model: defaultModelConfig,
+      run: defaultRunConfig,
+      toolConfig: undefined,
+      outputConfig: OUTPUT_CONFIG,
+    },
+    ...scopeInputs(config, {
+      runtimeBundle: bundle,
+      environmentContextLoader: async () => [],
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
+      messageBus,
+      settingsSnapshot,
+    }),
   );
   await scope.runInteractive(new ContextState());
   return {
@@ -489,6 +517,25 @@ describe('issue 3535 fatal-tool-error termination semantics', () => {
         [],
       ),
     ).toStrictEqual({ recovered: true, fatalCall: undefined });
+  });
+
+  it('applies the tool governance carried by the child settings snapshot', async () => {
+    const { requestContents } = await runInteractiveDirect(
+      [
+        toolCallBlock('uppercase', { text: 'governed' }, 'governed-call'),
+        stopped(),
+      ],
+      { tools: { disabled: ['uppercase'] } },
+    );
+
+    expect(
+      findToolResponsesByCallId(requestContents[1], 'governed-call'),
+    ).toMatchObject([
+      {
+        type: 'tool_response',
+        error: 'Tool "uppercase" is disabled in the current profile.',
+      },
+    ]);
   });
 
   it('recovers after a deduplicated fatal pair followed by a distinct successful call', async () => {
@@ -771,5 +818,11 @@ describe('issue 3535 fatal-tool-error termination semantics', () => {
     expect(output.emitted_vars).toStrictEqual({ alpha: 'A', beta: 'B' });
     expect(output.unrecovered_fatal_tool_error).toBeUndefined();
     expect(output.terminate_reason).toBe(SubagentTerminateMode.GOAL);
+  });
+});
+
+describe('module isolation', () => {
+  afterAll(() => {
+    void vi.mock('@vybestack/llxprt-code-tools', () => toolsModule);
   });
 });

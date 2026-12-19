@@ -82,11 +82,10 @@ function observePersistenceSave(
 }
 
 describe('MediaLifecycleMetrics', () => {
-  it('converts maxRSS using Darwin byte and other-platform KiB semantics', () => {
-    expect(maxRssToBytes(4096, 'darwin')).toBe(4096);
-    expect(maxRssToBytes(4096, 'linux')).toBe(4_194_304);
-    expect(maxRssToBytes(4096, 'win32')).toBe(4_194_304);
-    expect(maxRssToBytes(0, 'darwin')).toBeNull();
+  it('converts maxRSS from KiB to bytes', () => {
+    expect(maxRssToBytes(4096)).toBe(4_194_304);
+    expect(maxRssToBytes(0)).toBeNull();
+    expect(maxRssToBytes(Number.NaN)).toBeNull();
   });
 
   let directory = '';
@@ -165,7 +164,10 @@ describe('MediaLifecycleMetrics', () => {
     assertDefined(admittedHistory, 'Expected admitted media history');
     recording.recordContent(admittedHistory);
     const persistence = new SessionPersistenceService(
-      new Storage(directory),
+      {
+        projectRoot: new Storage(directory).getProjectRoot(),
+        chatsDir: new Storage(directory).getProjectChatsDir(),
+      },
       'metrics-session',
       { mediaStore: store },
     );
@@ -201,7 +203,10 @@ describe('MediaLifecycleMetrics', () => {
     expect(active.process.arrayBuffers).toBeGreaterThanOrEqual(0);
     expect(active.process.rss).toBeGreaterThan(0);
     const peakFootprint = requireAvailableMetric(active.osPeakFootprintBytes);
-    expect(peakFootprint).toBeGreaterThanOrEqual(active.process.rss);
+    // The peak counter has KiB granularity while rss is in bytes, so at the
+    // high-water mark the peak can sit up to 1023 bytes below the exact rss.
+    const rssFlooredToKiB = Math.floor(active.process.rss / 1024) * 1024;
+    expect(peakFootprint).toBeGreaterThanOrEqual(rssFlooredToKiB);
     expect(peakFootprint).toBeLessThan(active.process.rss * 10);
 
     await resolved.release();

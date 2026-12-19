@@ -14,8 +14,9 @@
  * @requirement R1.1, R1.2, R1.3, REQ-AUTH-001.1
  */
 
+import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   OAuthTokenSchema,
   type OAuthToken,
@@ -25,7 +26,7 @@ import {
   type TokenStore,
   type AuthLockStatus,
   type AuthLockRecoveryResult,
-  type ForceRecoverOptions,
+  type AuthLockLease,
 } from './token-store.js';
 import {
   type IDebugLogger,
@@ -55,6 +56,9 @@ const DEFAULT_LOCK_WAIT_MS = 10_000;
 const LOCK_BACKOFF_BASE_MS = 100;
 const LOCK_BACKOFF_CAP_MS = 2_000;
 const LOCK_BACKOFF_JITTER_MS = 50;
+
+const WINDOWS_RELEASE_RETRY_ATTEMPTS = 10;
+const WINDOWS_RELEASE_RETRY_DELAY_MS = 25;
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,7 +144,7 @@ export class KeyringTokenStore implements TokenStore {
   }
 
   private validateName(name: string, label: string): void {
-    if (!NAME_REGEX.test(name)) {
+    if (typeof name !== 'string' || !NAME_REGEX.test(name)) {
       throw new Error(
         `Invalid ${label} name: "${name}". Allowed: letters, numbers, dashes, underscores, dots, @ (1-64 chars).`,
       );
@@ -256,7 +260,7 @@ export class KeyringTokenStore implements TokenStore {
       try {
         await fs.link(temporaryPath, targetPath);
       } catch (error) {
-        if (isErrnoCode(error, 'EEXIST')) {
+        if (isErrnoCode(error, 'EEXIST') || isWindowsLockContention(error)) {
           return false;
         }
         throw error;
@@ -317,7 +321,7 @@ export class KeyringTokenStore implements TokenStore {
     try {
       existingContent = await fs.readFile(lockPath, 'utf8');
     } catch (error) {
-      if (isErrnoCode(error, 'ENOENT')) {
+      if (isErrnoCode(error, 'ENOENT') || isWindowsLockContention(error)) {
         return false;
       }
       throw error;
@@ -350,7 +354,7 @@ export class KeyringTokenStore implements TokenStore {
     // Legacy records lack hostname/start-time identity. A local ESRCH
     // cannot prove a remote process using shared LLXPRT_LOG_HOME/
     // LLXPRT_CONFIG_HOME is dead, so we never auto-reclaim legacy locks.
-    // Force recovery with --i-have-stopped-all-processes is the only path.
+    // Refresh locks have no manual force recovery.
     const legacy = parseLegacyLockRecord(existingContent);
     if (legacy !== null) {
       this.logger.debug(
@@ -518,10 +522,12 @@ export class KeyringTokenStore implements TokenStore {
     // self-deadlock on future acquisitions. Surface unexpected I/O errors
     // to the caller via the throw below.
     try {
-      const content = await fs.readFile(lockPath, 'utf8');
+      const content = await retryWhileWindowsLockContended(() =>
+        fs.readFile(lockPath, 'utf8'),
+      );
       const owner = parseOwnerMetadata(content);
       if (owner !== null && owner.ownerToken === token) {
-        await fs.unlink(lockPath);
+        await retryWhileWindowsLockContended(() => fs.unlink(lockPath));
       }
     } catch (error) {
       if (!isErrnoCode(error, 'ENOENT')) {
@@ -638,27 +644,16 @@ export class KeyringTokenStore implements TokenStore {
 
   async listBuckets(provider: string): Promise<string[]> {
     this.validateName(provider, 'provider');
-    try {
-      const allKeys = await this.secureStore.list();
-      const prefix = `${provider}:`;
-      const buckets: string[] = [];
-      for (const key of allKeys) {
-        if (key.startsWith(prefix)) {
-          const bucket = key.substring(prefix.length);
-          buckets.push(bucket);
-        }
-      }
-      return buckets.sort();
-    } catch (error) {
-      if (isRuntimeReplacedStoreError(error)) {
-        throw error;
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      this.logger.warn(
-        `Failed to list buckets for [${this.hashIdentifier(provider + ':')}]: ${msg}`,
-      );
-      return [];
-    }
+    const allKeys = await this.secureStore.list({ strict: true });
+    const prefix = `${provider}:`;
+    return allKeys
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => key.slice(prefix.length))
+      .sort();
+  }
+
+  async assertCredentialsReadable(): Promise<void> {
+    await this.secureStore.assertKeychainReachable?.();
   }
 
   async getBucketStats(
@@ -703,21 +698,133 @@ export class KeyringTokenStore implements TokenStore {
       bucket?: string;
       onWait?: () => Promise<boolean>;
     },
-  ): Promise<boolean> {
-    this.validateName(provider, 'provider');
-    if (options?.bucket) this.validateName(options.bucket, 'bucket');
-
-    const lockPath = this.authLockFilePath(provider, options?.bucket);
-    const waitMs = options?.waitMs ?? 60_000;
-
-    return this.acquireLock(lockPath, waitMs, options?.onWait);
+  ): Promise<AuthLockLease | false> {
+    this.accountKey(provider, options?.bucket);
+    await this.ensureLockDir();
+    const path = this.authLockFilePath(provider, options?.bucket);
+    const owner = {
+      ...(await this.currentProcessOwnerMetadataBuilder()),
+      ownerToken: randomUUID(),
+    };
+    const deadline = Date.now() + Math.max(0, options?.waitMs ?? 60_000);
+    for (let attempt = 0; attempt === 0 || Date.now() < deadline; attempt++) {
+      const acquired = await this.withAuthFence(path, owner, async () => {
+        if (await this.publishOwnerFile(path, owner)) return true;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        const previous = await this.readOwner(path);
+        const liveness = await probeOwnerLiveness(previous, {
+          probeTimeoutMs: Math.min(500, remaining),
+        });
+        if (liveness.status !== 'dead') return false;
+        await this.removeFileIfExists(path);
+        return this.publishOwnerFile(path, owner);
+      });
+      if (acquired === true) return this.createAuthLease(path, owner);
+      if (Date.now() >= deadline) return false;
+      if (
+        options?.onWait !== undefined &&
+        (await waitUntilDeadline(options.onWait(), deadline, false))
+      )
+        break;
+      await sleep(
+        Math.min(
+          Math.max(0, deadline - Date.now()),
+          computeBackoffDelay(
+            attempt,
+            LOCK_BACKOFF_BASE_MS,
+            LOCK_BACKOFF_CAP_MS,
+            LOCK_BACKOFF_JITTER_MS,
+          ),
+        ),
+      );
+    }
+    return false;
   }
 
-  async releaseAuthLock(provider: string, bucket?: string): Promise<void> {
-    this.validateName(provider, 'provider');
-    if (bucket) this.validateName(bucket, 'bucket');
-    const lockPath = this.authLockFilePath(provider, bucket);
-    return this.releaseLock(lockPath);
+  private createAuthLease(
+    path: string,
+    owner: LockOwnerMetadata,
+  ): AuthLockLease {
+    const withLeaseFence = async <T>(
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      const deadline = Date.now() + DEFAULT_LOCK_WAIT_MS;
+      do {
+        const result = await this.withAuthFence(path, owner, async () => ({
+          value: await operation(),
+        }));
+        if (result !== undefined) return result.value;
+        await sleep(25);
+      } while (Date.now() < deadline);
+      throw new Error('Timed out waiting for the auth lock mutation fence');
+    };
+    return {
+      release: () =>
+        withLeaseFence(() =>
+          retryWhileWindowsLockContended(() =>
+            this.removeOwnedFile(path, owner.ownerToken),
+          ),
+        ),
+      runWhileOwned: <T>(operation: () => Promise<T>) =>
+        withLeaseFence(async () => {
+          if ((await this.readOwner(path))?.ownerToken !== owner.ownerToken) {
+            throw new Error(
+              'Auth lock ownership was lost; retry authentication',
+            );
+          }
+          return operation();
+        }),
+    };
+  }
+
+  private async withAuthFence<T>(
+    lockPath: string,
+    processIdentity: LockOwnerMetadata,
+    operation: () => Promise<T>,
+  ): Promise<T | undefined> {
+    const fence = `${lockPath}.fence`;
+    const owner = { ...processIdentity, ownerToken: randomUUID() };
+    if ((await this.tryWinAuthFence(fence, owner)) === 'lost') return undefined;
+    try {
+      return await operation();
+    } finally {
+      await this.removeOwnedFile(fence, owner.ownerToken);
+    }
+  }
+
+  private async tryWinAuthFence(
+    fence: string,
+    owner: LockOwnerMetadata,
+    slotFence = basename(fence),
+    depth = 0,
+  ): Promise<'won' | 'lost'> {
+    if (await this.publishOwnerFile(fence, owner)) return 'won';
+    const occupied = await this.readOwner(fence);
+    if (occupied === null) return 'lost';
+    if (
+      (await probeOwnerLiveness(occupied, { probeTimeoutMs: 500 })).status !==
+      'dead'
+    ) {
+      return 'lost';
+    }
+
+    // Each level shares one guard for the physical provider/bucket lock.
+    // Recheck the observed generation under that guard before unlinking.
+    const nextDepth = depth + 1;
+    const guard = join(this.lockDir, `.auth-reclaim-${nextDepth}-${slotFence}`);
+    const reclaimer = { ...owner, ownerToken: randomUUID() };
+    if (
+      (await this.tryWinAuthFence(guard, reclaimer, slotFence, nextDepth)) ===
+      'lost'
+    )
+      return 'lost';
+    try {
+      await this.removeOwnedFile(fence, occupied.ownerToken);
+    } finally {
+      await this.removeOwnedFile(guard, reclaimer.ownerToken);
+    }
+    return this.tryWinFence(fence, owner);
   }
 
   async inspectAuthLock(
@@ -743,25 +850,17 @@ export class KeyringTokenStore implements TokenStore {
     return recoverAuthLockOps(
       this.lockRecoveryDeps,
       provider,
-      bucket,
       bucket ?? DEFAULT_BUCKET,
     );
   }
 
   async forceRecoverAuthLock(
     provider: string,
-    bucket?: string,
-    options: ForceRecoverOptions = { acknowledgeAllStopped: false },
+    bucket: string,
   ): Promise<AuthLockRecoveryResult> {
     this.validateName(provider, 'provider');
-    if (bucket) this.validateName(bucket, 'bucket');
-    return forceRecoverAuthLockOps(
-      this.lockRecoveryDeps,
-      provider,
-      bucket,
-      bucket ?? DEFAULT_BUCKET,
-      options,
-    );
+    this.validateName(bucket, 'bucket');
+    return forceRecoverAuthLockOps(this.lockRecoveryDeps, provider, bucket);
   }
 
   private get lockInspectionDeps(): LockInspectionDeps {
@@ -774,8 +873,7 @@ export class KeyringTokenStore implements TokenStore {
   private get lockRecoveryDeps(): LockRecoveryDeps {
     return {
       ...this.lockInspectionDeps,
-      readRawOwnerContent: (lp) => this.readRawOwnerContent(lp),
-      tryWinFence: (fp, o) => this.tryWinFence(fp, o),
+      tryWinFence: (fp, o) => this.tryWinAuthFence(fp, o),
       removeOwnedFile: (lp, t) => this.removeOwnedFile(lp, t),
       removeFileIfExists: (lp) => this.removeFileIfExists(lp),
     };
@@ -800,6 +898,45 @@ function errorMessageOf(error: unknown): string {
 
 function isErrnoCode(error: unknown, expected: string): boolean {
   return errnoCodeOf(error) === expected;
+}
+
+/**
+ * On Windows a lock file that another process just unlinked stays in a
+ * delete-pending state: opening or hard-linking it fails with EPERM/EBUSY/
+ * EACCES instead of ENOENT/EEXIST. For a contender that means "the owner is
+ * releasing right now", so the acquire loop must poll again, not throw.
+ */
+function isWindowsLockContention(error: unknown): boolean {
+  const code = errnoCodeOf(error);
+  return (
+    process.platform === 'win32' &&
+    (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+  );
+}
+
+/**
+ * Retries a release-side file operation while Windows reports the lock file as
+ * delete-pending or briefly held open by a contender. Delete-pending files
+ * disappear once the last handle closes, so the retry settles into ENOENT,
+ * which the caller treats as "already released". Persistent contention is
+ * rethrown rather than hidden.
+ */
+async function retryWhileWindowsLockContended<T>(
+  operation: () => Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (
+        !isWindowsLockContention(error) ||
+        attempt >= WINDOWS_RELEASE_RETRY_ATTEMPTS
+      ) {
+        throw error;
+      }
+      await sleep(WINDOWS_RELEASE_RETRY_DELAY_MS);
+    }
+  }
 }
 
 function errnoCodeOf(error: unknown): string | undefined {

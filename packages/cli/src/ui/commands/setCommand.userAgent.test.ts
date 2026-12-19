@@ -3,11 +3,12 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import { beforeEach, describe, expect, it, vi } from 'bun:test';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
-import type { CommandContext } from './types.js';
-import { setCommand } from './setCommand.js';
+
+import { createSetCommandForTest } from '../../__tests__/set-command-test-owner.js';
 
 const mockRuntime = {
   getActiveModelParams: vi.fn(() => ({})),
@@ -17,15 +18,12 @@ const mockRuntime = {
   clearActiveModelParam: vi.fn(),
 };
 
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: () => mockRuntime,
-}));
-
+const setCommand = createSetCommandForTest(mockRuntime);
 describe('setCommand user-agent ephemeral', () => {
-  let context: CommandContext;
+  let context: CommandOwnerFixture;
 
   beforeEach(() => {
-    context = createMockCommandContext();
+    context = createMockCommandContext({ runtimeApi: mockRuntime });
     vi.clearAllMocks();
   });
 

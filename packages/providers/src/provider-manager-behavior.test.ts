@@ -71,6 +71,13 @@ async function collectReplayText(provider: FakeProvider): Promise<string> {
  */
 function createTestConfig(settingsService: SettingsService) {
   return {
+    onEphemeralSettingChange: () => () => {},
+    onTelemetrySettingsChange: () => () => {},
+
+    getTargetDir: () => process.cwd(),
+    getTokenizerFactory: () => undefined,
+    getConversationLogPath: () => '',
+
     getConversationLoggingEnabled: () => false,
     setConversationLoggingEnabled: () => {},
     getTelemetryLogPromptsEnabled: () => false,
@@ -102,7 +109,6 @@ function createTestConfig(settingsService: SettingsService) {
     getFeatures: () => ({}),
     setFeatures: () => {},
     getRedactionConfig: () => ({ replacements: [] }),
-    setProviderManager: () => {},
     getEphemeralSettings: () => ({}),
     getModel: () => 'fake-model',
   } as unknown as Config;
@@ -149,7 +155,14 @@ describe('ProviderManager behavioral tests', () => {
       const provider = new FakeProvider(filePath);
       const settingsService = new SettingsService();
       const config = createTestConfig(settingsService);
-      const manager = new ProviderManager({ settingsService, config });
+      const manager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        settingsService,
+        config,
+      );
       settingsService.set('activeProvider', 'fake');
       settingsService.setProviderSetting('fake', 'auth-key', 'test-key');
       manager.registerProvider(provider);
@@ -175,7 +188,14 @@ describe('ProviderManager behavioral tests', () => {
       const provider = new FakeProvider(filePath);
       const settingsService = new SettingsService();
       const config = createTestConfig(settingsService);
-      const manager = new ProviderManager({ settingsService, config });
+      const manager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        settingsService,
+        config,
+      );
       settingsService.setProviderSetting('fake', 'auth-key', 'test-key');
       manager.registerProvider(provider);
       manager.setActiveProvider('fake');
@@ -194,7 +214,14 @@ describe('ProviderManager behavioral tests', () => {
   it('hasActiveProvider returns false for fresh instance', () => {
     const settingsService = new SettingsService();
     const config = createTestConfig(settingsService);
-    const manager = new ProviderManager({ settingsService, config });
+    const manager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      settingsService,
+      config,
+    );
     expect(manager.hasActiveProvider()).toBe(false);
   });
 
@@ -213,7 +240,14 @@ describe('ProviderManager behavioral tests', () => {
       const provider = new FakeProvider(filePath);
       const settingsService = new SettingsService();
       const config = createTestConfig(settingsService);
-      const manager = new ProviderManager({ settingsService, config });
+      const manager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        settingsService,
+        config,
+      );
       settingsService.setProviderSetting('fake', 'auth-key', 'test-key');
       manager.registerProvider(provider);
       manager.setActiveProvider('fake');
@@ -510,6 +544,7 @@ describe('Provider error hierarchy behavioral tests', () => {
       ['bucket1', 'bucket2'],
       new Error('last error'),
       reasons,
+      undefined,
     );
     expect(error.attemptedBuckets).toStrictEqual(['bucket1', 'bucket2']);
     expect(error.bucketFailureReasons).toStrictEqual(reasons);

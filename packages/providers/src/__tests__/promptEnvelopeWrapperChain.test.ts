@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { captureProviderInvocation } from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
 /**
  * Behavioral test: projectPromptEnvelope must be carried through the real
  * production wrapper chain (RetryOrchestrator + LoggingProviderWrapper), not
@@ -31,8 +32,12 @@ import type {
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { IModel } from '../IModel.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+
 import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 function makeContent(text: string): IContent {
   return {
@@ -47,31 +52,29 @@ function makeContent(text: string): IContent {
  */
 function buildRuntimeContext(): ProviderRuntimeContext {
   return {
-    settingsService: new SettingsService(),
-    config: {
-      getConversationLoggingEnabled: () => false,
-      getRedactionConfig: () => ({
-        redactApiKeys: false,
-        redactCredentials: false,
-        redactFilePaths: false,
-        redactUrls: false,
-        redactEmails: false,
-        redactPersonalInfo: false,
-      }),
-      getProviderManager: () => ({ accumulateSessionTokens: () => {} }),
-    } as unknown as Config,
     runtimeId: 'prompt-envelope-wrapper-chain-test',
     metadata: {},
   };
 }
 
 function buildChainOptions(contents: IContent[]): GenerateChatOptions {
+  const settingsService = new SettingsService();
   const runtime = buildRuntimeContext();
   return {
     contents,
-    settings: runtime.settingsService,
-    config: runtime.config,
-    runtime,
+
+    invocation: captureProviderInvocation(
+      {
+        fetch: requestFetch,
+        runtimeId: runtime.runtimeId,
+        metadata: runtime.metadata,
+        globalSettings: settingsService.getAllGlobalSettings(),
+        providerSettings: settingsService.getProviderSettings(
+          'estimating-provider',
+        ),
+      },
+      'estimating-provider',
+    ),
   };
 }
 

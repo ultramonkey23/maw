@@ -16,7 +16,6 @@ import type { Agent } from '@vybestack/llxprt-code-agents';
 import { debugLogger } from '@vybestack/llxprt-code-telemetry';
 import {
   type MessageSenderType,
-  type RecordingIntegration,
   type ThinkingBlock,
   type ThoughtSummary,
   type ToolCallRequestInfo,
@@ -33,13 +32,10 @@ import { useSessionStats } from '../../contexts/SessionContext.js';
 import { useStreamEventHandlers } from './useStreamEventHandlers.js';
 import { dispatchAgentEvent } from './agentEventDispatcher.js';
 import type { AgentEventRouter } from './useAgentEventStream.js';
-import {
-  resolveContentPrefixIdentity,
-  createCliModelIdentityRuntime,
-} from '../../utils/modelIdentity.js';
-import type { QueuedSubmission } from './types.js';
-import type { StreamRuntime, UiSubagentManager } from '../../cliUiRuntime.js';
-import { observeAgentEvent } from '../../../observation/jspWiring.js';
+import type { QueuedSubmission, SubmissionOutcome } from './types.js';
+import type { UiSubagentManager } from '../../cliUiRuntime.js';
+import { useObservationCallbacks } from '../../../observation/ObservationContext.js';
+import type { ObservationCallbacks } from '../../../observation/jspWiring.js';
 
 import type { PendingResponseBuffer } from './pendingResponseBuffer.js';
 import type { OperationLifecycleRegistry } from './operationLifecycle.js';
@@ -53,7 +49,8 @@ import {
 export type SubmissionDisposition =
   | 'consumed'
   | 'requeue'
-  | 'requeue-await-event';
+  | 'requeue-await-event'
+  | SubmissionOutcome;
 
 const MAX_QUEUED_SUBMISSION_RETRIES = 3;
 // A one-second pause avoids a tight failure loop while keeping transient
@@ -67,21 +64,39 @@ export type SubmissionExecutor = (
   fromQueue?: boolean,
 ) => Promise<SubmissionDisposition>;
 
-/**
- * Shared content-prefix identity resolver for the AgentEvent dispatcher. Reads
- * fresh runtime state at call time so a single stable reference can be reused.
- */
-function defaultGetContentPrefixIdentity(): string | null {
-  try {
-    return resolveContentPrefixIdentity(createCliModelIdentityRuntime());
-  } catch {
-    return null;
-  }
-}
-
 export interface UseSubmitQueryDeps {
-  runtime: StreamRuntime;
-  agent: Agent;
+  readSessionId: () => string;
+  subscribeMcpUpdates: (listener: () => void) => () => void;
+  resetBuckets: () => void;
+  resetBucketSession: () => void;
+  ensureBucketsAuthenticated: () => Promise<void>;
+  atCommandConfig: Parameters<
+    typeof useStreamEventHandlers
+  >[0]['atCommandConfig'];
+  logUserPrompt: Parameters<typeof useStreamEventHandlers>[0]['logUserPrompt'];
+  getModel: Parameters<typeof useStreamEventHandlers>[0]['getModel'];
+  getProvider: Parameters<typeof useStreamEventHandlers>[0]['getProvider'];
+  readSelectedProvider: Parameters<
+    typeof useStreamEventHandlers
+  >[0]['readSelectedProvider'];
+  readCitations: Parameters<typeof useStreamEventHandlers>[0]['readCitations'];
+  readProfileName: Parameters<
+    typeof useStreamEventHandlers
+  >[0]['readProfileName'];
+  readContextLimit: Parameters<
+    typeof useStreamEventHandlers
+  >[0]['readContextLimit'];
+  getMaxSessionTurns: Parameters<
+    typeof useStreamEventHandlers
+  >[0]['getMaxSessionTurns'];
+  getProviderContextLimit: Agent['getProviderContextLimit'];
+  getContentPrefixIdentity: () => string | null;
+  getToolHandle: Agent['tools']['get'];
+  findResource: Agent['mcp']['findResource'];
+  readResource: Agent['mcp']['readResource'];
+  setLastPromptTokenCount: Agent['metrics']['setLastPromptTokenCount'];
+  subscribeTaskNotifications: Agent['tasks']['subscribeNotifications'];
+  flushRecording: () => Promise<void>;
   addItem: (
     item: Omit<HistoryItem, 'id'>,
     timestamp?: number,
@@ -92,7 +107,6 @@ export interface UseSubmitQueryDeps {
   onDebugMessage: (message: string) => void;
   onCancelSubmit: (shouldRestorePrompt?: boolean) => void;
   onAuthError: () => void;
-  recordingIntegration?: RecordingIntegration;
   sanitizeContent: (text: string) => {
     text: string;
     blocked: boolean;
@@ -151,7 +165,7 @@ export interface UseSubmitQueryDeps {
         message: AgentRequestInput,
         signal: AbortSignal,
         promptId: string,
-      ) => Promise<void>)
+      ) => Promise<void | SubmissionOutcome>)
     | null
   >;
   submitQueryRef: React.MutableRefObject<SubmissionExecutor | null>;
@@ -190,13 +204,24 @@ export interface UseSubmitQueryReturn {
   handleLoopDetectedEvent: () => void;
 }
 
-export function useSubmitQuery(deps: UseSubmitQueryDeps): UseSubmitQueryReturn {
-  const { startNewPrompt, getPromptCount } = useSessionStats();
-  const activeTurnRef = useRef(false);
-
-  const handlers = useStreamEventHandlers({
-    runtime: deps.runtime,
-    agent: deps.agent,
+function useSubmissionEventHandlers(
+  deps: UseSubmitQueryDeps,
+): ReturnType<typeof useStreamEventHandlers> {
+  return useStreamEventHandlers({
+    atCommandConfig: deps.atCommandConfig,
+    logUserPrompt: deps.logUserPrompt,
+    getModel: deps.getModel,
+    getProvider: deps.getProvider,
+    readSelectedProvider: deps.readSelectedProvider,
+    readCitations: deps.readCitations,
+    readProfileName: deps.readProfileName,
+    readContextLimit: deps.readContextLimit,
+    getMaxSessionTurns: deps.getMaxSessionTurns,
+    getProviderContextLimit: deps.getProviderContextLimit,
+    getContentPrefixIdentity: deps.getContentPrefixIdentity,
+    getToolHandle: deps.getToolHandle,
+    findResource: deps.findResource,
+    readResource: deps.readResource,
     settings: deps.settings,
     addItem: deps.addItem,
     removeItems: deps.removeItems,
@@ -225,13 +250,26 @@ export function useSubmitQuery(deps: UseSubmitQueryDeps): UseSubmitQueryReturn {
     lastModelIdentityRef: deps.lastModelIdentityRef,
     subagentManager: deps.subagentManager,
   });
+}
 
-  const processAgentEvent = useProcessAgentEvent(deps, handlers, activeTurnRef);
+export function useSubmitQuery(deps: UseSubmitQueryDeps): UseSubmitQueryReturn {
+  const observation = useObservationCallbacks();
+  const { startNewPrompt, getPromptCount } = useSessionStats();
+  const activeTurnRef = useRef(false);
+  const handlers = useSubmissionEventHandlers(deps);
+
+  const processAgentEvent = useProcessAgentEvent(
+    deps,
+    handlers,
+    activeTurnRef,
+    observation,
+  );
 
   const scheduleNextQueuedSubmission = useScheduleNext(deps, activeTurnRef);
 
   const executeSubmission = useSubmitQueryCallback({
     ...deps,
+    observation,
     displayUserMessage: handlers.displayUserMessage,
     prepareQueryForAgent: handlers.prepareQueryForAgent,
     handleLoopDetectedEvent: handlers.handleLoopDetectedEvent,
@@ -276,12 +314,13 @@ function useProcessAgentEvent(
     | 'handleCitationEvent'
   >,
   activeTurnRef: React.MutableRefObject<boolean>,
+  observation: ObservationCallbacks,
 ) {
   const agentBufferRef = useRef('');
   // Latest-ref pattern: store deps+handlers in a ref so the useCallback
   // never needs to change identity (avoids recreating every render).
-  const latestDeps = useRef(deps);
-  latestDeps.current = deps;
+  const latestDeps = useRef({ ...deps, observation });
+  latestDeps.current = { ...deps, observation };
   const latestHandlers = useRef(handlers);
   latestHandlers.current = handlers;
   return useCallback<AgentEventRouter>(
@@ -309,10 +348,13 @@ function useProcessAgentEvent(
         latestDeps.current.setIsResponding(false);
         agentBufferRef.current = '';
       }
-      observeAgentEvent(event);
+      latestDeps.current.observation.observeAgentEvent(event);
       const result = dispatchAgentEvent(
         event,
         {
+          observeAssistantMessageCommitted:
+            latestDeps.current.observation.observeAssistantMessageCommitted,
+          setLastPromptTokenCount: latestDeps.current.setLastPromptTokenCount,
           addItem: latestDeps.current.addItem,
           sanitizeContent: latestDeps.current.sanitizeContent,
           flushPendingHistoryItem: latestDeps.current.flushPendingHistoryItem,
@@ -326,7 +368,7 @@ function useProcessAgentEvent(
           setPendingHistoryItem: latestDeps.current.setPendingHistoryItem,
           setLastAgentActivityTime: latestDeps.current.setLastAgentActivityTime,
           setThought: latestDeps.current.setThought,
-          getContentPrefixIdentity: defaultGetContentPrefixIdentity,
+          getContentPrefixIdentity: latestDeps.current.getContentPrefixIdentity,
           ...latestHandlers.current,
         },
         agentBufferRef.current,
@@ -343,7 +385,27 @@ function useSubmitQueryEffects(
   submitQuery: ReturnType<typeof useSubmitQueryCallback>,
   scheduleNextQueuedSubmission: () => void,
 ) {
-  const { submitQueryRef, streamingState, runtime, enqueueSubmission } = deps;
+  const {
+    submitQueryRef,
+    streamingState,
+    subscribeMcpUpdates,
+    subscribeTaskNotifications,
+    enqueueSubmission,
+  } = deps;
+  const streamingStateRef = useRef(streamingState);
+  const busyOpportunityRef = useRef(0);
+  const deferredOpportunityRef = useRef(-1);
+  useEffect(() => {
+    if (
+      streamingState !== StreamingState.Idle &&
+      streamingStateRef.current === StreamingState.Idle
+    )
+      busyOpportunityRef.current++;
+    streamingStateRef.current = streamingState;
+  }, [streamingState]);
+  const notificationRef = useRef<ReturnType<
+    Agent['tasks']['subscribeNotifications']
+  > | null>(null);
   useEffect(() => {
     submitQueryRef.current = submitQuery;
   }, [submitQuery, submitQueryRef]);
@@ -351,55 +413,72 @@ function useSubmitQueryEffects(
   useEffect(() => {
     if (streamingState === StreamingState.Idle) {
       scheduleNextQueuedSubmission();
+      if (busyOpportunityRef.current > deferredOpportunityRef.current)
+        notificationRef.current?.schedule();
     }
   }, [streamingState, scheduleNextQueuedSubmission]);
 
   useEffect(() => {
-    const unsubscribe = runtime.events.onMcpClientUpdate(
-      scheduleNextQueuedSubmission,
-    );
+    const unsubscribe = subscribeMcpUpdates(scheduleNextQueuedSubmission);
     return () => {
       unsubscribe();
     };
-  }, [runtime, scheduleNextQueuedSubmission]);
+  }, [subscribeMcpUpdates, scheduleNextQueuedSubmission]);
 
   useEffect(() => {
-    const isAgentBusy = () => streamingState !== StreamingState.Idle;
-    const triggerAgentTurn = async (message: string) => {
-      enqueueSubmission({
-        query: [{ type: 'text', text: message }],
+    const isAgentBusy = () => streamingStateRef.current !== StreamingState.Idle;
+    const triggerAgentTurn: Parameters<
+      Agent['tasks']['subscribeNotifications']
+    >[1] = (message) =>
+      new Promise((resolve, reject) => {
+        enqueueSubmission({
+          query: [{ type: 'text', text: message }],
+          onSettled: (outcome) => {
+            if (outcome.status === 'completed') resolve();
+            else if (outcome.status === 'failed') reject(outcome.error);
+            else {
+              deferredOpportunityRef.current = busyOpportunityRef.current;
+              resolve('deferred');
+            }
+          },
+        });
+        scheduleNextQueuedSubmission();
       });
-      scheduleNextQueuedSubmission();
-    };
 
-    const unsubscribe = runtime.asyncTasks.setupAsyncTaskAutoTrigger(
+    const unsubscribe = subscribeTaskNotifications(
       isAgentBusy,
       triggerAgentTurn,
     );
+    notificationRef.current = unsubscribe;
 
     return () => {
+      notificationRef.current = null;
       unsubscribe();
     };
   }, [
-    runtime,
-    streamingState,
+    subscribeTaskNotifications,
     scheduleNextQueuedSubmission,
     enqueueSubmission,
   ]);
+}
+
+interface DrainLifecycle {
+  mounted: boolean;
+  inFlight: { controller: AbortController | null } | null;
 }
 
 function useDrainCleanup(
   drainTimeoutRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
   retryTimeoutRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
   pendingSubmissionRef: React.MutableRefObject<QueuedSubmission | null>,
-  mountedRef: React.MutableRefObject<boolean>,
+  lifecycle: DrainLifecycle,
   requeueSubmission: (submission: QueuedSubmission) => void,
   releaseDrain: () => void,
 ) {
   useEffect(() => {
-    mountedRef.current = true;
+    lifecycle.mounted = true;
     return () => {
-      mountedRef.current = false;
+      lifecycle.mounted = false;
       if (drainTimeoutRef.current !== null) {
         clearTimeout(drainTimeoutRef.current);
         drainTimeoutRef.current = null;
@@ -409,7 +488,18 @@ function useDrainCleanup(
         retryTimeoutRef.current = null;
       }
       if (pendingSubmissionRef.current !== null) {
-        requeueSubmission(pendingSubmissionRef.current);
+        if (
+          lifecycle.inFlight !== null &&
+          pendingSubmissionRef.current.onSettled !== undefined
+        ) {
+          lifecycle.inFlight.controller?.abort();
+          return;
+        }
+        if (pendingSubmissionRef.current.onSettled !== undefined) {
+          pendingSubmissionRef.current.onSettled({ status: 'discarded' });
+        } else {
+          requeueSubmission(pendingSubmissionRef.current);
+        }
         pendingSubmissionRef.current = null;
         releaseDrain();
       }
@@ -417,11 +507,51 @@ function useDrainCleanup(
   }, [
     drainTimeoutRef,
     retryTimeoutRef,
-    mountedRef,
+    lifecycle,
     pendingSubmissionRef,
     releaseDrain,
     requeueSubmission,
   ]);
+}
+
+async function executeQueuedSubmission(
+  next: QueuedSubmission,
+  submitQueryRef: UseSubmitQueryDeps['submitQueryRef'],
+  abortControllerRef: UseSubmitQueryDeps['abortControllerRef'],
+  lifecycle: DrainLifecycle,
+): Promise<SubmissionDisposition> {
+  const submit = submitQueryRef.current;
+  if (submit === null) {
+    debugLogger.error(
+      'Cannot drain queued submission before the submitter is ready.',
+    );
+    return 'requeue-await-event';
+  }
+  const inFlight: { controller: AbortController | null } = { controller: null };
+  lifecycle.inFlight = inFlight;
+  const settlement = submit(next.query, next.options, next.promptId, true);
+  inFlight.controller = abortControllerRef.current;
+  return settlement;
+}
+
+function settleQueuedSubmission(
+  next: QueuedSubmission,
+  disposition: SubmissionDisposition,
+  retryLimitReached: boolean,
+  requeue: UseSubmitQueryDeps['requeueSubmission'],
+): void {
+  if (typeof disposition === 'object') {
+    next.onSettled?.(disposition);
+  } else if (disposition === 'consumed') {
+    next.onSettled?.({ status: 'completed' });
+  } else if (retryLimitReached) {
+    next.onSettled?.({
+      status: 'failed',
+      error: new Error('Queued submission retry limit reached'),
+    });
+  } else {
+    requeue(next);
+  }
 }
 
 function useDrainSubmission(
@@ -433,43 +563,44 @@ function useDrainSubmission(
   submitQueryRef: UseSubmitQueryDeps['submitQueryRef'],
   requeueSubmission: UseSubmitQueryDeps['requeueSubmission'],
   releaseDrain: UseSubmitQueryDeps['releaseDrain'],
+  lifecycle: DrainLifecycle,
+  abortControllerRef: UseSubmitQueryDeps['abortControllerRef'],
 ) {
   return useCallback(
     async (next: QueuedSubmission): Promise<void> => {
       drainTimeoutRef.current = null;
       let disposition: SubmissionDisposition = 'requeue-await-event';
       try {
-        const submit = submitQueryRef.current;
-        if (submit === null) {
-          debugLogger.error(
-            'Cannot drain queued submission before the submitter is ready.',
-          );
-        } else {
-          disposition = await submit(
-            next.query,
-            next.options,
-            next.promptId,
-            true,
-          );
-        }
+        disposition = await executeQueuedSubmission(
+          next,
+          submitQueryRef,
+          abortControllerRef,
+          lifecycle,
+        );
       } catch (error: unknown) {
         debugLogger.error('Queued submission failed unexpectedly:', error);
+        if (next.onSettled !== undefined)
+          disposition = { status: 'failed', error };
       } finally {
+        lifecycle.inFlight = null;
+        if (!lifecycle.mounted && typeof disposition === 'string')
+          disposition = { status: 'discarded' };
         const ownsPendingSubmission = pendingSubmissionRef.current === next;
         const shouldRetry =
           ownsPendingSubmission &&
           disposition === 'requeue-await-event' &&
           retryCountRef.current < MAX_QUEUED_SUBMISSION_RETRIES;
         const retryLimitReached =
-          ownsPendingSubmission &&
-          disposition === 'requeue-await-event' &&
-          !shouldRetry;
+          !shouldRetry && disposition === 'requeue-await-event';
 
         if (ownsPendingSubmission) {
           pendingSubmissionRef.current = null;
-          if (disposition !== 'consumed' && !retryLimitReached) {
-            requeueSubmission(next);
-          }
+          settleQueuedSubmission(
+            next,
+            disposition,
+            retryLimitReached,
+            requeueSubmission,
+          );
           releaseDrain();
         }
 
@@ -501,8 +632,35 @@ function useDrainSubmission(
       submitQueryRef,
       requeueSubmission,
       releaseDrain,
+      lifecycle,
+      abortControllerRef,
     ],
   );
+}
+
+function reserveQueuedSubmission(
+  tryReserveDrain: UseSubmitQueryDeps['tryReserveDrain'],
+  retryTimeoutRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
+  dequeueSubmission: UseSubmitQueryDeps['dequeueSubmission'],
+  releaseDrain: UseSubmitQueryDeps['releaseDrain'],
+  pendingSubmissionRef: React.MutableRefObject<QueuedSubmission | null>,
+  drainTimeoutRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>,
+  drainSubmission: (next: QueuedSubmission) => Promise<void>,
+): void {
+  if (!tryReserveDrain()) return;
+  if (retryTimeoutRef.current !== null) {
+    clearTimeout(retryTimeoutRef.current);
+    retryTimeoutRef.current = null;
+  }
+  const next = dequeueSubmission();
+  if (!next) {
+    releaseDrain();
+    return;
+  }
+  pendingSubmissionRef.current = next;
+  drainTimeoutRef.current = setTimeout(() => {
+    void drainSubmission(next);
+  }, 0);
 }
 
 function useScheduleNext(
@@ -510,29 +668,35 @@ function useScheduleNext(
   activeTurnRef: React.MutableRefObject<boolean>,
 ) {
   const {
-    queuedSubmissionsRef,
-    dequeueSubmission,
     requeueSubmission,
     submitQueryRef,
-    tryReserveDrain,
     releaseDrain,
+    queuedSubmissionsRef,
+    dequeueSubmission,
+    tryReserveDrain,
     drainSuppressedRef,
+    streamingState,
   } = deps;
   const drainTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSubmissionRef = useRef<QueuedSubmission | null>(null);
   const retryCountRef = useRef(0);
-  const mountedRef = useRef(true);
+  const lifecycle = useRef<DrainLifecycle>({
+    mounted: true,
+    inFlight: null,
+  }).current;
   // The mutable indirection breaks the schedule/drain callback cycle while
   // allowing delayed retries to invoke the latest stable scheduler.
   const scheduleRef = useRef<() => void>(() => undefined);
-  const streamingStateRef = useRef(deps.streamingState);
-  streamingStateRef.current = deps.streamingState;
+  const streamingStateRef = useRef(streamingState);
+  useEffect(() => {
+    streamingStateRef.current = streamingState;
+  }, [streamingState]);
   useDrainCleanup(
     drainTimeoutRef,
     retryTimeoutRef,
     pendingSubmissionRef,
-    mountedRef,
+    lifecycle,
     requeueSubmission,
     releaseDrain,
   );
@@ -546,39 +710,33 @@ function useScheduleNext(
     submitQueryRef,
     requeueSubmission,
     releaseDrain,
+    lifecycle,
+    deps.abortControllerRef,
   );
 
   const schedule = useCallback(() => {
-    const queueEmpty = queuedSubmissionsRef.current.length === 0;
     const busyOrNotIdle =
       activeTurnRef.current ||
       streamingStateRef.current !== StreamingState.Idle;
     const cannotDrain =
-      !mountedRef.current ||
+      !lifecycle.mounted ||
       busyOrNotIdle ||
-      queueEmpty ||
+      queuedSubmissionsRef.current.length === 0 ||
       drainSuppressedRef.current;
-    if (cannotDrain || !tryReserveDrain()) {
-      return;
-    }
-    if (retryTimeoutRef.current !== null) {
-      clearTimeout(retryTimeoutRef.current);
-      retryTimeoutRef.current = null;
-    }
-
-    const next = dequeueSubmission();
-    if (!next) {
-      releaseDrain();
-      return;
-    }
-    pendingSubmissionRef.current = next;
-    drainTimeoutRef.current = setTimeout(() => {
-      void drainSubmission(next);
-    }, 0);
+    if (cannotDrain) return;
+    reserveQueuedSubmission(
+      tryReserveDrain,
+      retryTimeoutRef,
+      dequeueSubmission,
+      releaseDrain,
+      pendingSubmissionRef,
+      drainTimeoutRef,
+      drainSubmission,
+    );
   }, [
     activeTurnRef,
+    lifecycle,
     queuedSubmissionsRef,
-    retryTimeoutRef,
     dequeueSubmission,
     drainSubmission,
     tryReserveDrain,
@@ -592,7 +750,9 @@ function useScheduleNext(
 function useSubmitQueryCallback(cbd: SubmitQueryCallbackDeps) {
   // Keep the callback identity stable while every invocation reads current deps.
   const latestCbdRef = useRef(cbd);
-  latestCbdRef.current = cbd;
+  useEffect(() => {
+    latestCbdRef.current = cbd;
+  });
   return useCallback<SubmissionExecutor>(
     async (query, options, promptId, fromQueue = false) => {
       const current = latestCbdRef.current;
@@ -669,8 +829,7 @@ function useSubmitQueryCallback(cbd: SubmitQueryCallbackDeps) {
           }
         }
 
-        await runSubmitQueryCore(current, query, turn);
-        return 'consumed';
+        return await runSubmitQueryCore(current, query, turn);
       } finally {
         // Guard against stale cleanup: a terminal error/idle-timeout event
         // may have already released interactive ownership, allowing a newer
@@ -710,8 +869,7 @@ function initTurn(
   deps.loopDetectedRef.current = false;
 
   const resolvedPromptId =
-    promptId ??
-    deps.runtime.session.getSessionId() + '########' + getPromptCount();
+    promptId ?? deps.readSessionId() + '########' + getPromptCount();
 
   const trimmedStr = typeof query === 'string' ? query.trim() : '';
 

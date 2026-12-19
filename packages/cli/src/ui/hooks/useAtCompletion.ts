@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { CliUiRuntime } from '../cliUiRuntime.js';
 import {
   useCallback,
   useEffect,
@@ -12,26 +11,56 @@ import {
   useReducer,
   useRef,
 } from 'react';
-import { AsyncFzf } from 'fzf';
+import { searchCompletionCandidates } from './completion-fuzzy-search.js';
 import type {
   FileFilteringOptions,
   FileSearch,
+  SearchOptions,
   MCPResource,
+  WorkspaceIgnoreOperations,
+  WorkspaceResourceSelection,
+  WorkspaceSearchOperations,
 } from '@vybestack/llxprt-code-core';
 import {
-  FileSearchFactory,
+  WorkspaceFilesystemOwner,
   escapePath,
   DEFAULT_AUTOCOMPLETE_IGNORE_DIRS,
   DEFAULT_AUTOCOMPLETE_IGNORE_PATTERNS,
   DEFAULT_AUTOCOMPLETE_MAX_DEPTH,
 } from '@vybestack/llxprt-code-core';
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
+import type { UiSubagentManager } from '../cliUiRuntime.js';
+import type { GitHubCompletionReads } from './githubAtCompletion.js';
 import { MAX_SUGGESTIONS_TO_SHOW } from '../components/SuggestionsDisplay.js';
 import { CommandKind } from '../commands/types.js';
 import {
   fetchGitHubSuggestions,
   parseGitHubAtPattern,
 } from './githubAtCompletion.js';
+
+/**
+ * Filesystem search and filtering reads shared by every `@`/path completion
+ * path.
+ */
+export interface FileSearchRuntime {
+  readonly search: WorkspaceSearchOperations['search'];
+  readonly initializeSearch: WorkspaceSearchOperations['initializeSearch'];
+  readonly ignore: Pick<WorkspaceIgnoreOperations, 'shouldIgnoreFile'>;
+  getFileFilteringOptions(): FileFilteringOptions;
+  getEnableRecursiveFileSearch(): boolean;
+  getFileFilteringDisableFuzzySearch(): boolean;
+}
+
+/**
+ * Filesystem search plus the non-file suggestion sources the `@` completion
+ * path reads. Sizing this by what the hook calls keeps the whole runtime out
+ * of completion.
+ */
+export interface AtCompletionRuntime extends FileSearchRuntime {
+  getSubagentManager(): UiSubagentManager | undefined;
+  readonly githubCompletion?: GitHubCompletionReads;
+  listResources(): ReturnType<WorkspaceResourceSelection['listResources']>;
+}
 
 const DEFAULT_SEARCH_TIMEOUT_MS = 5000;
 const SEARCH_DEBOUNCE_MS = 150;
@@ -56,9 +85,10 @@ type AtCompletionAction =
   | { type: 'INITIALIZE_SUCCESS' }
   | { type: 'SEARCH'; payload: string }
   | { type: 'SEARCH_SUCCESS'; payload: Suggestion[] }
+  | { type: 'NON_FILE_SUGGESTIONS'; payload: Suggestion[] }
   | { type: 'SET_LOADING'; payload: boolean }
   | { type: 'SEARCH_CANCELLED' }
-  | { type: 'ERROR' }
+  | { type: 'ERROR'; payload?: Suggestion[] }
   | { type: 'RESET' };
 
 const initialState: AtCompletionState = {
@@ -95,6 +125,13 @@ function atCompletionReducer(
         suggestions: action.payload,
         isLoading: false,
       };
+    case 'NON_FILE_SUGGESTIONS':
+      // Resource, subagent and GitHub candidates do not depend on the file
+      // crawl, so they are shown while it is still initializing.
+      if (state.status === AtCompletionStatus.INITIALIZING) {
+        return { ...state, suggestions: action.payload };
+      }
+      return state;
     case 'SET_LOADING':
       // Only show loading if we are still in a searching state
       if (state.status === AtCompletionStatus.SEARCHING) {
@@ -112,7 +149,9 @@ function atCompletionReducer(
         ...state,
         status: AtCompletionStatus.ERROR,
         isLoading: false,
-        suggestions: [],
+        // A filesystem failure must not discard candidates that never touched
+        // the filesystem.
+        suggestions: action.payload ?? [],
       };
     case 'RESET':
       return initialState;
@@ -134,20 +173,12 @@ interface SubagentSuggestionCandidate {
 type PatternInput = string | null;
 
 function fileFilteringOptions(
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
 ): FileFilteringOptions | undefined {
   return config?.getFileFilteringOptions();
 }
 
-function getResourceRegistry(config: CliUiRuntime | undefined) {
-  if (config === undefined) {
-    return undefined;
-  }
-
-  return config.getResourceRegistry();
-}
-
-function getSubagentManager(config: CliUiRuntime | undefined) {
+function getSubagentManager(config: AtCompletionRuntime | undefined) {
   if (config === undefined) {
     return undefined;
   }
@@ -160,16 +191,14 @@ function hasResourceIdentity(resource: MCPResource): boolean {
 }
 
 function buildResourceCandidates(
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
 ): ResourceSuggestionCandidate[] {
-  const registry = getResourceRegistry(config);
-
-  if (registry === undefined) {
+  if (config === undefined) {
     return [];
   }
 
-  return registry
-    .getAllResources()
+  return config
+    .listResources()
     .filter(hasResourceIdentity)
     .map((resource) => {
       const prefixedUri = `${resource.serverName}:${resource.uri}`;
@@ -184,7 +213,7 @@ function buildResourceCandidates(
 }
 
 async function buildSubagentCandidates(
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
 ): Promise<SubagentSuggestionCandidate[]> {
   const subagentManager = getSubagentManager(config);
   if (!subagentManager) {
@@ -220,16 +249,12 @@ async function buildSubagentCandidates(
  */
 async function buildGitHubSuggestions(
   pattern: string,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   signal: AbortSignal,
 ): Promise<Suggestion[]> {
   const parsed = parseGitHubAtPattern(pattern);
   if (parsed === null) return [];
-  return fetchGitHubSuggestions(
-    config?.getGitHubBrokerClient(),
-    parsed,
-    signal,
-  );
+  return fetchGitHubSuggestions(config?.githubCompletion, parsed, signal);
 }
 
 /**
@@ -244,9 +269,9 @@ async function buildGitHubSuggestions(
  */
 async function buildNonFileSuggestions(
   pattern: string,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   signal: AbortSignal,
-): Promise<{ github: Suggestion[]; rest: Suggestion[] }> {
+): Promise<NonFileSuggestions> {
   // Run concurrently: these sources are independent, and the GitHub one may
   // make a network call. Awaiting them in sequence would let a slow GitHub
   // response delay suggestions that are already computed locally.
@@ -259,13 +284,13 @@ async function buildNonFileSuggestions(
   // during construction cannot escape before the others start.
   const settled = await Promise.allSettled([
     (async () =>
-      searchResourceCandidates(
+      searchNonFileCandidates(
         pattern,
         buildResourceCandidates(config),
         signal,
       ))(),
     (async () =>
-      searchSubagentCandidates(
+      searchNonFileCandidates(
         pattern,
         await buildSubagentCandidates(config),
         signal,
@@ -278,7 +303,16 @@ async function buildNonFileSuggestions(
   return { github, rest: [...resources, ...subagents] };
 }
 
-async function searchResourceCandidates(
+interface NonFileSuggestions {
+  github: Suggestion[];
+  rest: Suggestion[];
+}
+
+function nonFileOnly(nonFile: NonFileSuggestions): Suggestion[] {
+  return [...nonFile.github, ...nonFile.rest];
+}
+
+async function searchNonFileCandidates(
   pattern: string,
   candidates: ResourceSuggestionCandidate[],
   signal: AbortSignal,
@@ -294,73 +328,80 @@ async function searchResourceCandidates(
       .map((candidate) => candidate.suggestion);
   }
 
-  const fzf = new AsyncFzf(candidates, {
-    selector: (candidate: ResourceSuggestionCandidate) => candidate.searchKey,
-  });
-  const results = await fzf.find(normalizedPattern, {
-    limit: MAX_SUGGESTIONS_TO_SHOW * 3,
-  });
+  const results = await searchCompletionCandidates(
+    candidates,
+    normalizedPattern,
+    MAX_SUGGESTIONS_TO_SHOW * 3,
+    signal,
+  );
 
   if (signal.aborted) {
     return [];
   }
 
-  return results.map(
-    (result: { item: ResourceSuggestionCandidate }) => result.item.suggestion,
-  );
-}
-
-async function searchSubagentCandidates(
-  pattern: string,
-  candidates: SubagentSuggestionCandidate[],
-  signal: AbortSignal,
-): Promise<Suggestion[]> {
-  if (candidates.length === 0) {
-    return [];
-  }
-
-  const normalizedPattern = pattern.toLowerCase();
-  if (!normalizedPattern) {
-    return candidates
-      .slice(0, MAX_SUGGESTIONS_TO_SHOW)
-      .map((candidate) => candidate.suggestion);
-  }
-
-  const fzf = new AsyncFzf(candidates, {
-    selector: (candidate: SubagentSuggestionCandidate) => candidate.searchKey,
-  });
-  const results = await fzf.find(normalizedPattern, {
-    limit: MAX_SUGGESTIONS_TO_SHOW * 3,
-  });
-
-  if (signal.aborted) {
-    return [];
-  }
-
-  return results.map(
-    (result: { item: SubagentSuggestionCandidate }) => result.item.suggestion,
-  );
+  return results;
 }
 
 async function createFileSearcher(
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   cwd: string,
 ): Promise<FileSearch> {
-  const filteringOptions = fileFilteringOptions(config);
-  const searcher = FileSearchFactory.create({
-    projectRoot: cwd,
-    ignoreDirs: DEFAULT_AUTOCOMPLETE_IGNORE_DIRS,
-    ignorePatterns: DEFAULT_AUTOCOMPLETE_IGNORE_PATTERNS,
-    useGitignore: filteringOptions?.respectGitIgnore ?? true,
-    useExtensionIgnore: filteringOptions?.respectLlxprtIgnore ?? true,
-    cache: true,
-    cacheTtl: 30, // 30 seconds
-    enableRecursiveFileSearch: config?.getEnableRecursiveFileSearch() ?? true,
-    enableFuzzySearch: !(config?.getFileFilteringDisableFuzzySearch() ?? false),
-    maxFiles: filteringOptions?.maxFileCount,
-    maxDepth: DEFAULT_AUTOCOMPLETE_MAX_DEPTH,
-  });
-
+  const search = async (
+    pattern: string,
+    options: SearchOptions = {},
+  ): Promise<string[]> => {
+    const filteringOptions = fileFilteringOptions(config);
+    const settings = {
+      ...options,
+      ...filteringOptions,
+      ignoreDirs: DEFAULT_AUTOCOMPLETE_IGNORE_DIRS,
+      ignorePatterns: DEFAULT_AUTOCOMPLETE_IGNORE_PATTERNS,
+      enableRecursiveFileSearch: config?.getEnableRecursiveFileSearch() ?? true,
+      enableFuzzySearch: !(
+        config?.getFileFilteringDisableFuzzySearch() ?? false
+      ),
+      maxFiles: filteringOptions?.maxFileCount,
+      maxDepth: DEFAULT_AUTOCOMPLETE_MAX_DEPTH,
+    };
+    if (config) return config.search(cwd, pattern, settings);
+    const root = new WorkspaceFilesystemOwner({
+      targetDir: cwd,
+      isTrusted: () => true,
+    });
+    try {
+      return await root.search.search(cwd, pattern, settings);
+    } finally {
+      await root.dispose();
+    }
+  };
+  const initialize = async (): Promise<void> => {
+    const filteringOptions = fileFilteringOptions(config);
+    const options = {
+      ...filteringOptions,
+      ignoreDirs: DEFAULT_AUTOCOMPLETE_IGNORE_DIRS,
+      ignorePatterns: DEFAULT_AUTOCOMPLETE_IGNORE_PATTERNS,
+      enableRecursiveFileSearch: config?.getEnableRecursiveFileSearch() ?? true,
+      enableFuzzySearch: !(
+        config?.getFileFilteringDisableFuzzySearch() ?? false
+      ),
+      maxFiles: filteringOptions?.maxFileCount,
+      maxDepth: DEFAULT_AUTOCOMPLETE_MAX_DEPTH,
+    };
+    if (config) {
+      await config.initializeSearch(cwd, options);
+      return;
+    }
+    const root = new WorkspaceFilesystemOwner({
+      targetDir: cwd,
+      isTrusted: () => true,
+    });
+    try {
+      await root.search.initializeSearch(cwd, options);
+    } finally {
+      await root.dispose();
+    }
+  };
+  const searcher: FileSearch = { initialize, search };
   await searcher.initialize();
   return searcher;
 }
@@ -381,10 +422,19 @@ function handleSkippedSearchDispatch(
   return !isCurrentPattern;
 }
 
+// Captures the filesystem search outcome so its failure can be reported
+// together with the non-file candidates instead of discarding them.
+async function settle<T>(
+  run: () => Promise<T>,
+): Promise<PromiseSettledResult<T>> {
+  const [outcome] = await Promise.allSettled([run()]);
+  return outcome;
+}
+
 async function performSearch(
   fileSearch: FileSearch,
   pattern: string,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   controller: AbortController,
   clearSlowSearchTimer: () => void,
   shouldDispatchResult: (pattern: string) => boolean,
@@ -398,10 +448,17 @@ async function performSearch(
   }, timeoutMs);
 
   try {
-    const results = await fileSearch.search(pattern, {
-      signal: controller.signal,
-      maxResults: MAX_SUGGESTIONS_TO_SHOW * 3,
-    });
+    // Non-file candidates are independent of the filesystem search, so they
+    // are collected alongside it and survive its failure.
+    const [fileOutcome, nonFileSuggestions] = await Promise.all([
+      settle(async () =>
+        fileSearch.search(pattern, {
+          signal: controller.signal,
+          maxResults: MAX_SUGGESTIONS_TO_SHOW * 3,
+        }),
+      ),
+      buildNonFileSuggestions(pattern, config, controller.signal),
+    ]);
 
     clearSlowSearchTimer();
 
@@ -416,27 +473,15 @@ async function performSearch(
       return;
     }
 
-    const fileSuggestions = results.map((p) => ({
+    if (fileOutcome.status === 'rejected') {
+      dispatch({ type: 'ERROR', payload: nonFileOnly(nonFileSuggestions) });
+      return;
+    }
+
+    const fileSuggestions = fileOutcome.value.map((p) => ({
       label: p,
       value: escapePath(p),
     }));
-
-    const nonFileSuggestions = await buildNonFileSuggestions(
-      pattern,
-      config,
-      controller.signal,
-    );
-
-    if (
-      handleSkippedSearchDispatch(
-        controller.signal,
-        pattern,
-        shouldDispatchResult,
-        dispatch,
-      )
-    ) {
-      return;
-    }
 
     dispatch({
       type: 'SEARCH_SUCCESS',
@@ -446,14 +491,6 @@ async function performSearch(
         ...nonFileSuggestions.rest,
       ],
     });
-  } catch (error) {
-    if (
-      !(error instanceof Error && error.name === 'AbortError') &&
-      !controller.signal.aborted &&
-      shouldDispatchResult(pattern)
-    ) {
-      dispatch({ type: 'ERROR' });
-    }
   } finally {
     clearTimeout(searchTimeout);
 
@@ -464,7 +501,7 @@ async function performSearch(
 export interface UseAtCompletionProps {
   enabled: boolean;
   pattern: PatternInput;
-  config: CliUiRuntime | undefined;
+  config: AtCompletionRuntime | undefined;
   cwd: string;
   setSuggestions: (suggestions: Suggestion[]) => void;
   setIsLoadingSuggestions: (isLoading: boolean) => void;
@@ -490,7 +527,7 @@ function useSyncLoadingState(
 
 function useResetOnCwdChange(
   cwd: string,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   fileSearch: React.MutableRefObject<FileSearch | null>,
 
   latestRequestedPattern: React.MutableRefObject<PatternInput>,
@@ -662,18 +699,41 @@ function usePatternChangeHandler(
 
 function useInitializationHandler(
   state: AtCompletionState,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   cwd: string,
   fileSearch: React.MutableRefObject<FileSearch | null>,
+  latestRequestedPattern: React.MutableRefObject<PatternInput>,
   initializationGeneration: React.MutableRefObject<number>,
   dispatch: React.Dispatch<AtCompletionAction>,
 ): void {
   useEffect(() => {
     if (state.status !== AtCompletionStatus.INITIALIZING) {
-      return;
+      return undefined;
     }
 
     const generation = initializationGeneration.current;
+    const requestedPattern = latestRequestedPattern.current;
+    const controller = new AbortController();
+    // The crawl can be slow or fail; neither changes which resources,
+    // subagents or GitHub items match, so they are computed on their own path.
+    const nonFilePending =
+      requestedPattern === null
+        ? Promise.resolve(undefined)
+        : buildNonFileSuggestions(requestedPattern, config, controller.signal);
+
+    const publishNonFile = async (): Promise<void> => {
+      const nonFile = await nonFilePending;
+      if (
+        nonFile !== undefined &&
+        !controller.signal.aborted &&
+        generation === initializationGeneration.current
+      ) {
+        dispatch({
+          type: 'NON_FILE_SUGGESTIONS',
+          payload: nonFileOnly(nonFile),
+        });
+      }
+    };
     const initialize = async (): Promise<void> => {
       try {
         const searcher = await createFileSearcher(config, cwd);
@@ -687,18 +747,29 @@ function useInitializationHandler(
         }
       } catch {
         if (generation === initializationGeneration.current) {
-          dispatch({ type: 'ERROR' });
+          const nonFile = await nonFilePending;
+          if (generation === initializationGeneration.current) {
+            dispatch({
+              type: 'ERROR',
+              payload: nonFile === undefined ? [] : nonFileOnly(nonFile),
+            });
+          }
         }
       }
     };
 
+    void publishNonFile();
     void initialize();
+    return (): void => {
+      controller.abort();
+    };
   }, [
     state.status,
     state.pattern,
     config,
     cwd,
     fileSearch,
+    latestRequestedPattern,
     initializationGeneration,
     dispatch,
   ]);
@@ -706,7 +777,7 @@ function useInitializationHandler(
 
 function useSearchHandler(
   state: AtCompletionState,
-  config: CliUiRuntime | undefined,
+  config: AtCompletionRuntime | undefined,
   fileSearch: React.MutableRefObject<FileSearch | null>,
   latestRequestedPattern: React.MutableRefObject<PatternInput>,
   lifecycleGeneration: React.MutableRefObject<number>,
@@ -838,6 +909,7 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
     config,
     cwd,
     fileSearch,
+    latestRequestedPattern,
     lifecycleGeneration,
     dispatch,
   );

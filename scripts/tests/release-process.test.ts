@@ -7,6 +7,8 @@
 import { describe, it, expect } from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import {
   asString,
   asStringArray,
@@ -87,6 +89,7 @@ describe('release package derivation', () => {
       '@vybestack/llxprt-code-settings',
       '@vybestack/llxprt-code-telemetry',
       '@vybestack/llxprt-code-ide-integration',
+      '@vybestack/llxprt-code-agent-core',
       '@vybestack/llxprt-code-policy',
       '@vybestack/llxprt-code-mcp',
       '@vybestack/llxprt-code-core',
@@ -175,6 +178,21 @@ describe('.github/workflows/release.yml', () => {
   const releaseYml = readRootFile('.github/workflows/release.yml');
   const releaseParsed = parseWorkflowYaml(releaseYml);
   const releaseSteps = jobSteps(workflowJobOptional(releaseParsed, 'release'));
+  const prepareSteps = jobSteps(
+    workflowJobOptional(releaseParsed, 'prepare_artifact'),
+  );
+  const integrationSteps = jobSteps(
+    workflowJobOptional(releaseParsed, 'integration'),
+  );
+  const verifyShardSteps = jobSteps(
+    workflowJobOptional(releaseParsed, 'verify_shards'),
+  );
+  const integrationStepByName = (name: string): WorkflowStep =>
+    integrationSteps.find((step) => step.name === name) ??
+    raiseMissing(`missing integration step: ${name}`);
+  const prepareStepByName = (name: string): WorkflowStep =>
+    prepareSteps.find((step) => step.name === name) ??
+    raiseMissing(`missing preparation step: ${name}`);
   const stepById = (id: string): WorkflowStep =>
     releaseSteps.find((s) => s.id === id) ??
     raiseMissing(`missing step id: ${id}`);
@@ -182,80 +200,235 @@ describe('.github/workflows/release.yml', () => {
     releaseSteps.find((s) => s.name === name) ??
     raiseMissing(`missing step: ${name}`);
 
-  it('selects keys before standard release notes without blocking skipped-test fallback', () => {
-    const quota = stepById('quota');
-    const releaseNotes = stepByName('Generate Release Notes');
-    const quotaIndex = releaseSteps.indexOf(quota);
-    const releaseNotesIndex = releaseSteps.indexOf(releaseNotes);
-    expect(asString(quota['if']).replace(/\s+/g, ' ').trim()).toBe(
-      "( github.event.inputs.force_skip_tests != 'true' || (github.event.inputs.dry_run != 'true' && github.event.inputs.publish_vscode_only != 'true') ) && steps.duplicate_check.outputs.is_duplicate != 'true'",
+  it('gates every npm publish on scripts-disabled consumer proof and publishes the proven tarballs', () => {
+    const gate = prepareStepByName('Build and prove prepared release packages');
+    const publishes = releaseSteps.filter((step) =>
+      npmReleasePackages().some((name) => step.name === `Publish ${name}`),
     );
-    expect(quotaIndex >= 0 && releaseNotesIndex > quotaIndex).toBe(true);
-    expect(asString(quota['continue-on-error'])).toBe(
-      "${{ github.event.inputs.force_skip_tests == 'true' }}",
-    );
-    expect(asString(quota.run)).toBe('bun scripts/ci-quota-check.ts');
-    expect(asRecord(releaseNotes.env).OPENAI_API_KEY).toContain(
-      "steps.quota.outputs.selected_key == 'secondary'",
-    );
-    expect(asRecord(quota.env).OPENAI_API_KEY).toBe(
-      '${{ secrets[vars.KEY_VAR_NAME] }}',
+    expect(publishes.length).toBeGreaterThan(0);
+    for (const step of publishes) {
+      expect(step.run).toContain('--ignore-scripts');
+      expect(asString(step.run)).toContain('release-artifacts/');
+    }
+    expect(asString(gate.if)).toContain('inputs.publish_vscode_only != true');
+    expect(asString(gate.if)).not.toContain('is_dry_run');
+    expect(asString(gate.run)).toContain('release-bound-artifact-helpers.ts');
+    expect(prepareSteps.indexOf(gate)).toBeLessThan(
+      prepareSteps.findIndex(
+        (step) => step.name === 'Upload prepared release artifacts',
+      ),
     );
   });
 
-  it('skips the release pipeline for scheduled nightlies when the version is already published', () => {
+  it('routes integration and release-note model requests through local Gemma', () => {
+    const releaseNotes = prepareStepByName('Write release notes');
+    const integrations = integrationStepByName('Run Integration Tests');
+    const modelSetup = integrationSteps.find(
+      (step) => step.name === 'Set up local Gemma model',
+    );
+
+    expect(modelSetup).toBeDefined();
+    expect(asString(modelSetup?.uses)).toBe(
+      './.github/actions/setup-local-gemma',
+    );
+    expect(asString(integrations.run)).toContain(
+      'npm run test:integration:sandbox:none',
+    );
+    expect(asString(integrations.run)).not.toContain('--exclude');
+    expect(asString(asRecord(integrations.env).LLXPRT_E2E_MODEL_LEDGER)).toBe(
+      '${{ runner.temp }}/release-model-ledger.jsonl',
+    );
+
+    const releaseNotesSetup = prepareStepByName('Generate release notes');
+    expect(prepareSteps.indexOf(releaseNotesSetup)).toBeLessThan(
+      prepareSteps.indexOf(releaseNotes),
+    );
+    const releaseNotesEnv = asRecord(releaseNotes.env);
+    expect(releaseNotesEnv.OPENAI_BASE_URL).toBe('http://127.0.0.1:12644/v1');
+    expect(releaseNotesEnv.OPENAI_API_KEY).toBe('ollama-local-only');
+    expect(releaseNotesEnv.LLXPRT_DEFAULT_PROVIDER).toBe('openai');
+    expect(releaseNotesEnv.LLXPRT_DEFAULT_MODEL).toBe('gemma4:e2b-it-qat');
+    expect(JSON.stringify([releaseSteps, integrationSteps])).not.toContain(
+      'secrets[vars.KEY_VAR_NAME',
+    );
+  });
+
+  it('captures and uploads local-model diagnostics after integration failures', () => {
+    const capture = integrationStepByName('Capture release model diagnostics');
+    const upload = integrationStepByName('Upload release model diagnostics');
+    const integrations = integrationStepByName('Run Integration Tests');
+    expect(asString(capture['if'])).toContain('always()');
+    expect(asString(upload['if'])).toContain('always()');
+    expect(asString(capture.run)).toContain('release-model-ledger.jsonl');
+    expect(asString(capture.run)).toContain('ollama-server.log');
+    expect(asString(capture.run)).toContain('/proc/loadavg');
+    expect(asString(capture.run)).toContain('/sys/fs/cgroup/cpu.stat');
+    expect(asString(upload.with?.path)).toBe(
+      '${{ runner.temp }}/release-diagnostics/',
+    );
+    expect(asString(upload.with?.['if-no-files-found'])).toBe('error');
+    expect(integrationSteps.indexOf(capture)).toBeGreaterThan(
+      integrationSteps.indexOf(integrations),
+    );
+    expect(integrationSteps.indexOf(upload)).toBeGreaterThan(
+      integrationSteps.indexOf(capture),
+    );
+  });
+
+  it('skips release publication for scheduled nightlies when the version is already published', () => {
     const duplicateCheck = stepById('duplicate_check');
     expect(asString(duplicateCheck['if'])).toBe(
       "github.event_name == 'schedule'",
     );
-    expect(asString(duplicateCheck.run)).toContain('npm view');
-    expect(asString(duplicateCheck.run)).toContain(
-      '@vybestack/llxprt-code-tools@',
+    expect(asString(duplicateCheck.run)).toBe(
+      'bun scripts/check-nightly-release.ts',
     );
 
-    const guardedSteps = [
-      stepById('quota'),
-      stepByName('Run Preflight Checks'),
-      stepByName('Run Integration Tests'),
-      stepByName('Update package versions'),
-      stepByName('Bind release dependencies'),
-      stepByName('Build and Prepare Packages'),
-      stepByName('Generate Release Notes'),
+    for (const step of [
+      stepByName('Push release branch after all release gates'),
       stepByName('Publish @vybestack/llxprt-code-tools'),
       stepByName('Publish @vybestack/llxprt-code'),
-      stepByName('Prepare sandbox package tarballs'),
-      stepByName('Build and push sandbox image'),
+      stepByName('Publish tested sandbox candidates'),
       stepByName('Create GitHub Release and Tag'),
-    ];
-    for (const step of guardedSteps) {
+    ]) {
       expect(
         asString(step['if']),
         `${step.name ?? '<unnamed>'} should respect the duplicate-nightly skip`,
       ).toContain("steps.duplicate_check.outputs.is_duplicate != 'true'");
     }
+    expect(
+      String(prepareStepByName('Version and bind release packages').if ?? ''),
+    ).not.toContain('dry_run');
 
     expect(asString(stepByName('Create Issue on Failure')['if'])).toBe(
       'failure()',
     );
+    const gateFailure = workflowJobOptional(
+      releaseParsed,
+      'report_gate_failure',
+    );
+    expect(gateFailure).toBeDefined();
+    expect(asString(gateFailure?.['if'])).toContain(
+      "needs.verify_shards.result == 'failure'",
+    );
+  });
+
+  it('installs runtime plugins in shard and integration runners', () => {
+    const shardPluginInstall = verifyShardSteps.find(
+      (step) => step.name === 'Install runtime plugin dependencies',
+    );
+    const integrationPluginInstall = integrationStepByName(
+      'Install runtime plugin dependencies',
+    );
+
+    expect(shardPluginInstall).toBeDefined();
+    expect(asString(shardPluginInstall?.run)).toContain(
+      'plugins/google-gemini plugins/google-mcp-auth',
+    );
+    expect(asString(shardPluginInstall?.run)).toContain(
+      'bun install --omit=peer',
+    );
+    expect(asString(integrationPluginInstall.run)).toContain(
+      'plugins/google-gemini plugins/google-mcp-auth',
+    );
+    expect(asString(integrationPluginInstall.run)).toContain(
+      'bun install --omit=peer',
+    );
+  });
+
+  it('executes plugin installation in each plugin directory with peer omission and stops on either install failure', () => {
+    const shell = asString(
+      verifyShardSteps.find(
+        (step) => step.name === 'Install runtime plugin dependencies',
+      )?.run,
+    );
+    const fixture = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'release-plugin-install-'),
+    );
+    const bin = path.join(fixture, 'bin');
+    fs.mkdirSync(bin);
+    for (const plugin of ['google-gemini', 'google-mcp-auth']) {
+      fs.mkdirSync(path.join(fixture, 'plugins', plugin), { recursive: true });
+    }
+    const log = path.join(fixture, 'installs.log');
+    const installer = path.join(bin, 'bun');
+    fs.writeFileSync(
+      installer,
+      `#!/bin/sh
+plugin_dir="$(pwd -P)"
+printf "%s|%s\n" "$plugin_dir" "$*" >> "$INSTALL_LOG"
+if [ -n "$FAIL_PLUGIN" ]; then case "$plugin_dir" in */"$FAIL_PLUGIN") exit 17 ;; esac; fi
+`,
+    );
+    fs.chmodSync(installer, 0o755);
+    const run = (failPlugin: string): string => {
+      try {
+        execFileSync(
+          'bash',
+          [
+            '-e',
+            '-c',
+            `export PATH="$PWD/bin:$PATH" INSTALL_LOG="$PWD/installs.log"
+${shell}`,
+          ],
+          {
+            cwd: fixture,
+            env: {
+              ...process.env,
+              FAIL_PLUGIN: failPlugin,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        return 'success';
+      } catch (error) {
+        if (typeof error === 'object' && error !== null && 'status' in error)
+          return String(error.status);
+        return 'unknown failure';
+      }
+    };
+
+    try {
+      expect(run('')).toBe('success');
+      const realFixture = execFileSync('bash', ['-c', 'pwd -P'], {
+        cwd: fixture,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      expect(fs.readFileSync(log, 'utf8')).toBe(
+        `${path.posix.join(realFixture, 'plugins/google-gemini')}|install --omit=peer
+${path.posix.join(realFixture, 'plugins/google-mcp-auth')}|install --omit=peer
+`,
+      );
+      for (const plugin of ['google-gemini', 'google-mcp-auth']) {
+        fs.writeFileSync(log, '');
+        expect(run(plugin)).toBe('17');
+        expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(
+          plugin === 'google-gemini' ? 1 : 2,
+        );
+      }
+    } finally {
+      fs.rmSync(fixture, { recursive: true, force: true });
+    }
   });
 
   it('publishes every npm release package', () => {
     for (const packageName of npmReleasePackages()) {
       expect(releaseYml, `release.yml should publish ${packageName}`).toContain(
-        `npm publish --workspace=${packageName}`,
+        `release-artifacts/${packageName.replace('@', '').replace('/', '-')}-`,
       );
     }
   });
 
   it('publishes tools before core, providers, and CLI', () => {
     const toolsIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-tools',
+      'name: Publish @vybestack/llxprt-code-tools\n',
     );
     const providersIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-providers',
+      'name: Publish @vybestack/llxprt-code-providers\n',
     );
     const cliIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code ',
+      'name: Publish @vybestack/llxprt-code\n',
     );
 
     expect(
@@ -272,39 +445,42 @@ describe('.github/workflows/release.yml', () => {
     ).toBeGreaterThan(toolsIndex);
   });
 
-  it('publishes storage, auth, settings, telemetry, ide-integration, and policy before MCP, core, providers, agents, and CLI', () => {
+  it('publishes storage, auth, settings, telemetry, ide-integration, agent-core, and policy before MCP, core, providers, agents, and CLI', () => {
     const storageIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-storage',
+      'name: Publish @vybestack/llxprt-code-storage\n',
     );
     const authIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-auth',
+      'name: Publish @vybestack/llxprt-code-auth\n',
     );
     const settingsIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-settings',
+      'name: Publish @vybestack/llxprt-code-settings\n',
     );
     const telemetryIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-telemetry',
+      'name: Publish @vybestack/llxprt-code-telemetry\n',
     );
     const ideIntegrationIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-ide-integration',
+      'name: Publish @vybestack/llxprt-code-ide-integration\n',
+    );
+    const agentCoreIndex = releaseYml.indexOf(
+      'name: Publish @vybestack/llxprt-code-agent-core\n',
     );
     const policyIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-policy',
+      'name: Publish @vybestack/llxprt-code-policy\n',
     );
     const mcpIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-mcp',
+      'name: Publish @vybestack/llxprt-code-mcp\n',
     );
     const coreIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-core',
+      'name: Publish @vybestack/llxprt-code-core\n',
     );
     const providersIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-providers',
+      'name: Publish @vybestack/llxprt-code-providers\n',
     );
     const agentsIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code-agents',
+      'name: Publish @vybestack/llxprt-code-agents\n',
     );
     const cliIndex = releaseYml.indexOf(
-      'npm publish --workspace=@vybestack/llxprt-code ',
+      'name: Publish @vybestack/llxprt-code\n',
     );
 
     expect(storageIndex).toBeGreaterThan(0);
@@ -312,7 +488,8 @@ describe('.github/workflows/release.yml', () => {
     expect(settingsIndex).toBeGreaterThan(authIndex);
     expect(telemetryIndex).toBeGreaterThan(settingsIndex);
     expect(ideIntegrationIndex).toBeGreaterThan(telemetryIndex);
-    expect(policyIndex).toBeGreaterThan(ideIntegrationIndex);
+    expect(agentCoreIndex).toBeGreaterThan(ideIntegrationIndex);
+    expect(policyIndex).toBeGreaterThan(agentCoreIndex);
     expect(mcpIndex).toBeGreaterThan(policyIndex);
     expect(coreIndex).toBeGreaterThan(mcpIndex);
     expect(providersIndex).toBeGreaterThan(coreIndex);
@@ -320,49 +497,59 @@ describe('.github/workflows/release.yml', () => {
     expect(cliIndex).toBeGreaterThan(agentsIndex);
   });
 
-  it('binds release dependencies before committing or publishing', () => {
-    const versionStep = releaseYml.indexOf('Update package versions');
-    const bindStep = releaseYml.indexOf('Bind release dependencies');
-    const commitStep = releaseYml.indexOf('Commit and Conditionally Push');
-    const publishStep = releaseYml.indexOf(
-      'Publish @vybestack/llxprt-code-core',
+  it('binds and versions release dependencies before building and committing prepared artifacts', () => {
+    const versionStep = prepareSteps.findIndex(
+      (step) => step.name === 'Version and bind release packages',
     );
+    const commitStep = prepareSteps.findIndex(
+      (step) => step.name === 'Create prepared release commit',
+    );
+    const buildStep = prepareSteps.findIndex(
+      (step) => step.name === 'Build versioned sandbox inputs',
+    );
+    const versionCommand = asString(prepareSteps[versionStep]?.run);
+    const commitCommand = asString(prepareSteps[commitStep]?.run);
 
-    expect(bindStep).toBeGreaterThan(versionStep);
-    expect(commitStep).toBeGreaterThan(bindStep);
-    expect(publishStep).toBeGreaterThan(bindStep);
-    expect(releaseYml).toContain('bun scripts/bind-release-deps.ts');
+    expect(versionStep).toBeGreaterThanOrEqual(0);
+    expect(commitStep).toBeGreaterThan(versionStep);
+    expect(buildStep).toBeGreaterThan(commitStep);
+    expect(versionCommand).toContain('npm run release:version');
+    expect(versionCommand).toContain('bun scripts/bind-release-deps.ts');
+    expect(versionCommand).toContain('bun scripts/bind-plugin-peers.ts');
+    expect(versionCommand).toContain('npm version "$RELEASE_VERSION"');
+    expect(commitCommand).toContain('git commit -m');
+    expect(commitCommand).toContain('git rev-parse HEAD');
     expect(releaseYml).not.toContain(
       'bun scripts/bind-release-deps.ts --backup',
     );
   });
 
-  it('does not skip dependency binding during dry-run releases', () => {
-    const bindStep = releaseYml.slice(
-      releaseYml.indexOf('Bind release dependencies'),
-      releaseYml.indexOf('Commit and Conditionally Push'),
-    );
-
-    expect(bindStep).toContain(
-      "steps.vars.outputs.should_run_standard_release == 'true'",
-    );
-    expect(bindStep).not.toContain('is_dry_run');
+  it('does not skip release package preparation during dry-run releases', () => {
+    const preparation = prepareSteps.map((step) => step.run ?? '').join('\n');
+    expect(preparation).toContain('npm run release:version');
+    expect(preparation).toContain('release-bound-artifact-helpers.ts');
+    expect(
+      asString(
+        prepareStepByName('Build and prove prepared release packages').if,
+      ),
+    ).not.toContain('dry_run');
   });
 
-  it('prepares tools tarballs for sandbox images', () => {
-    expect(releaseYml).toContain('packages/tools/dist');
-    expect(releaseYml).toContain('npm pack -w @vybestack/llxprt-code-tools');
-  });
-
-  it('prepares settings, providers, and agents tarballs for sandbox images', () => {
-    expect(releaseYml).toContain('packages/settings/dist');
-    expect(releaseYml).toContain('packages/providers/dist');
-    expect(releaseYml).toContain('packages/agents/dist');
-    expect(releaseYml).toContain('npm pack -w @vybestack/llxprt-code-settings');
+  it('uses prepared tools tarballs as sandbox image inputs', () => {
+    expect(releaseYml).toContain('packages/*/dist/*.tgz');
     expect(releaseYml).toContain(
-      'npm pack -w @vybestack/llxprt-code-providers',
+      'scripts/tests/release-bound-artifact-helpers.ts',
     );
-    expect(releaseYml).toContain('npm pack -w @vybestack/llxprt-code-agents');
+    expect(releaseYml).toContain('release-package-tarballs.sha256');
+    expect(releaseYml).toContain('cp "$tarball" "$package_dir/dist/"');
+  });
+
+  it('uses prepared settings, providers, and agents tarballs as sandbox image inputs', () => {
+    expect(releaseYml).toContain('for package_dir in packages/*');
+    expect(releaseYml).toContain('packages/*/dist/*.tgz');
+    expect(releaseYml).toContain(
+      'npm pack --ignore-scripts --pack-destination',
+    );
   });
 
   it('does not claim create_nightly_release ignores the version input', () => {

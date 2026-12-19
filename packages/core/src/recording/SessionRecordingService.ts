@@ -24,11 +24,17 @@
  * file materialization, and graceful ENOSPC handling.
  */
 
+import {
+  publishRecordedMedia,
+  containsRecordedMedia,
+} from '../storage/recorded-media-transfer.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   mkdirSync,
   existsSync,
+  writeFileSync,
+  unlinkSync,
   watch,
   watchFile,
   unwatchFile,
@@ -37,14 +43,33 @@ import {
 import { type IContent } from '../services/history/IContent.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
+  compressedRecordPayload,
   type SessionRecordingServiceConfig,
   type SessionEventType,
   type SessionRecordLine,
+  type SessionStartPayload,
   type RecordingCheckpointInfo,
   type SessionForkedPayload,
+  type RefusalPayload,
+  type RefusalRewritePayload,
 } from './types.js';
 import { SessionLockManager, type LockHandle } from './SessionLockManager.js';
 import { replaySession } from './ReplayEngine.js';
+import { RecordingBatchCompletions } from './recording-batch-completion.js';
+import { describeDrainFailure } from './recording-drain-failure.js';
+import {
+  type HeaderRebind,
+  type PreparedContentBatch,
+  type PendingRecord,
+  type PendingSessionStart,
+  type QueueSnapshot,
+  replacesHistory,
+  toPendingRecord,
+  toContentBatchRecords,
+  toEventRecord,
+  totalRecordBytes,
+  recordingVersion,
+} from './recording-pending-record.js';
 import type { LocalMediaStore } from '../storage/local-media-store.js';
 
 export const SESSION_FILE_ID_PREFIX_LENGTH = 12;
@@ -60,6 +85,8 @@ const MATERIALIZING_EVENT_TYPES: ReadonlySet<SessionEventType> = new Set([
   'session_metadata',
   'session_named',
   'semantic_media_purge',
+  'refusal',
+  'refusal_rewrite',
 ]);
 
 type RecordingLifecycle =
@@ -68,57 +95,7 @@ type RecordingLifecycle =
   | { readonly status: 'failure-reported' }
   | { readonly status: 'disposed' };
 
-/**
- * A record that has already been serialised. Serialising at enqueue time keeps
- * byte accounting free and means each record — including large media payloads —
- * is stringified exactly once instead of once for accounting and again for the
- * write (issue #2852). Only the serialized form is retained: the live payload
- * object graph is not pinned until drain (issue #3432).
- */
-interface PendingRecord {
-  readonly json: string;
-  readonly bytes: number;
-}
-
-export interface PreparedContentBatch {
-  publish(): void;
-  rollback(): void;
-  finalize(): void;
-}
-
-function toPendingRecord(line: SessionRecordLine): PendingRecord {
-  const json = JSON.stringify(line);
-  return { json, bytes: Buffer.byteLength(json, 'utf8') + 1 };
-}
-
-function totalRecordBytes(records: readonly PendingRecord[]): number {
-  return records.reduce((total, record) => total + record.bytes, 0);
-}
-
-function containsMediaReference(
-  value: unknown,
-  seen = new WeakSet<object>(),
-): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (
-    Reflect.get(value, 'type') === 'media' &&
-    Reflect.get(value, 'encoding') === 'reference'
-  ) {
-    return true;
-  }
-  if (Array.isArray(value)) {
-    return value.some((entry) => containsMediaReference(entry, seen));
-  }
-  return Reflect.ownKeys(value).some((key) =>
-    containsMediaReference(Reflect.get(value, key), seen),
-  );
-}
-
-function recordingVersion(payload: unknown): number {
-  return containsMediaReference(payload) ? 2 : 1;
-}
+export type { PreparedContentBatch };
 
 /**
  * Core service for recording session events to a JSONL file.
@@ -127,6 +104,8 @@ function recordingVersion(payload: unknown): number {
  * @requirement REQ-REC-003, REQ-REC-004, REQ-REC-005, REQ-REC-006, REQ-REC-007, REQ-REC-008
  * @pseudocode session-recording-service.md lines 40-185
  */
+type CompressedRecordArgs = Parameters<typeof compressedRecordPayload>;
+
 export class SessionRecordingService {
   /** @pseudocode session-recording-service.md lines 40-51 */
   private queue: PendingRecord[] = [];
@@ -138,6 +117,13 @@ export class SessionRecordingService {
   private lifecycle: RecordingLifecycle = { status: 'active' };
   private draining: boolean = false;
   private drainPromise: Promise<void> | null = null;
+  /**
+   * First record of each published-but-uncommitted batch. Nothing from a held
+   * record onward is written until the batch is finalized or rolled back, so a
+   * concurrent drain cannot put an uncommitted record in the journal.
+   */
+  private readonly heldBatchHeads = new Set<PendingRecord>();
+  private readonly batchCompletions = new RecordingBatchCompletions();
   private readonly sessionId: string;
   private readonly projectHash: string;
   private readonly chatsDir: string;
@@ -148,6 +134,10 @@ export class SessionRecordingService {
   private chatsDirWatcher: { close(): void } | null = null;
   private sessionTitle: string | null | undefined;
   private lockHandle: LockHandle | null = null;
+  private readonly pendingSessionStart: PendingSessionStart;
+  private readonly resolveProviderModel:
+    | (() => { provider: string; model: string })
+    | undefined;
 
   static async createLocked(
     config: SessionRecordingServiceConfig,
@@ -190,8 +180,9 @@ export class SessionRecordingService {
     this.chatsDir = config.chatsDir;
     this.maxQueueBytes = maxQueueBytes;
     this.mediaStore = config.mediaStore;
+    this.resolveProviderModel = config.resolveProviderModel;
 
-    const startPayload = {
+    const startPayload: SessionStartPayload = {
       sessionId: config.sessionId,
       projectHash: config.projectHash,
       workspaceDirs: config.workspaceDirs,
@@ -200,7 +191,12 @@ export class SessionRecordingService {
       model: config.model,
       startTime: new Date().toISOString(),
     };
-    this.bufferPreContent('session_start', startPayload);
+    const line = this.bufferPreContent('session_start', startPayload);
+    this.pendingSessionStart = {
+      line,
+      payload: startPayload,
+      record: this.preContentBuffer[0],
+    };
   }
 
   /**
@@ -214,13 +210,7 @@ export class SessionRecordingService {
     type: SessionEventType,
     payload: unknown,
   ): SessionRecordLine {
-    const line: SessionRecordLine = {
-      v: type === 'semantic_media_purge' ? 2 : recordingVersion(payload),
-      seq: this.seq + 1,
-      ts: new Date().toISOString(),
-      type,
-      payload,
-    };
+    const line = this.nextLine(type, payload);
     const record = toPendingRecord(line);
     this.reserveQueueBytes(record.bytes);
     this.seq = line.seq;
@@ -244,19 +234,14 @@ export class SessionRecordingService {
       return this.bufferPreContent(type, payload);
     }
 
-    const line: SessionRecordLine = {
-      v: type === 'semantic_media_purge' ? 2 : recordingVersion(payload),
-      seq: this.seq + 1,
-      ts: new Date().toISOString(),
-      type,
-      payload,
-    };
+    const line = this.nextLine(type, payload);
     const record = toPendingRecord(line);
-    this.reserveQueueBytes(record.bytes);
+    const rebind = this.materialized ? null : this.planHeaderRebind();
+    this.reserveQueueBytes(record.bytes + (rebind?.growth ?? 0));
     if (!this.materialized) {
       this.materialize();
-      this.queue.push(...this.preContentBuffer);
-      this.queueBytes += this.preContentBytes;
+      this.queue.push(...this.withReboundHeader(rebind));
+      this.queueBytes += this.preContentBytes + (rebind?.growth ?? 0);
       this.preContentBuffer = [];
       this.preContentBytes = 0;
       this.materialized = true;
@@ -267,6 +252,54 @@ export class SessionRecordingService {
     this.reportHighWater();
     this.scheduleDrain();
     return line;
+  }
+
+  private nextLine(
+    type: SessionEventType,
+    payload: unknown,
+  ): SessionRecordLine {
+    return {
+      v: replacesHistory(type) ? 2 : recordingVersion(payload),
+      seq: this.seq + 1,
+      ts: new Date().toISOString(),
+      type,
+      payload,
+    };
+  }
+
+  /**
+   * The session_start header for the provider/model in effect at
+   * materialization, or null when it matches the buffered header. The
+   * recording's own state is untouched: the caller reserves the byte growth
+   * (so the queue limit rejects an overflow before anything changes) and then
+   * applies the plan with {@link withReboundHeader}. `sessionId`, `seq`,
+   * `ts` and `startTime` stay those of the original header.
+   */
+  private planHeaderRebind(): HeaderRebind | null {
+    if (this.resolveProviderModel === undefined) return null;
+    const { provider, model } = this.resolveProviderModel();
+    const pending = this.pendingSessionStart;
+    if (
+      provider === pending.payload.provider &&
+      model === pending.payload.model
+    ) {
+      return null;
+    }
+    const record = toPendingRecord({
+      ...pending.line,
+      payload: { ...pending.payload, provider, model },
+    });
+    return { record, growth: record.bytes - pending.record.bytes };
+  }
+
+  private planHeaderGrowth(): number {
+    return this.planHeaderRebind()?.growth ?? 0;
+  }
+
+  /** The pre-content records with the header swapped for the rebind, if any. */
+  private withReboundHeader(rebind: HeaderRebind | null): PendingRecord[] {
+    if (rebind === null) return this.preContentBuffer;
+    return [rebind.record, ...this.preContentBuffer.slice(1)];
   }
 
   private reserveQueueBytes(bytes: number): void {
@@ -307,6 +340,7 @@ export class SessionRecordingService {
               'Session recording write and watcher cleanup failed',
             ),
     };
+    this.batchCompletions.fail(this.lifecycle.error);
   }
 
   /**
@@ -352,9 +386,12 @@ export class SessionRecordingService {
     const now = new Date();
     const timestamp = now.toISOString().slice(0, 19).replace(/:/g, '-');
     const prefix = this.sessionId.substring(0, SESSION_FILE_ID_PREFIX_LENGTH);
-    const fileName = `session-${timestamp}-${prefix}.jsonl`;
-    this.filePath = path.join(this.chatsDir, fileName);
+    const instanceId = crypto.randomUUID();
+    const fileName = `session-${timestamp}-${instanceId}-${prefix}.jsonl`;
+    const filePath = path.join(this.chatsDir, fileName);
     mkdirSync(this.chatsDir, { recursive: true });
+    writeFileSync(filePath, '', { flag: 'wx' });
+    this.filePath = filePath;
     this.startChatsDirWatcher();
   }
 
@@ -369,31 +406,9 @@ export class SessionRecordingService {
     if (this.draining) return;
     this.draining = true;
     this.drainPromise = this.drain().catch((error: unknown) => {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        const diag = this.diagnoseMissingPath();
-        debugLogger.error(
-          `[SessionRecording] ENOENT writing session file — recording stopped.
-` +
-            `  filePath: ${this.filePath}
-` +
-            `  chatsDir exists: ${diag.chatsDirExists}
-` +
-            `  parentDir exists: ${diag.parentDirExists} (${diag.parentDir})
-` +
-            `  grandparentDir exists: ${diag.grandparentDirExists} (${diag.grandparentDir})
-` +
-            `  This directory was removed mid-session by an external process or AI shell command.`,
-        );
-      } else {
-        debugLogger.error(
-          `[SessionRecording] Unexpected error writing session file — recording stopped.
-` +
-            `  filePath: ${this.filePath}
-` +
-            `  error: ${error}`,
-        );
-      }
+      debugLogger.error(
+        describeDrainFailure(error, this.filePath, this.chatsDir),
+      );
       this.transitionToFailure(error);
     });
   }
@@ -407,8 +422,9 @@ export class SessionRecordingService {
    */
   private async drain(): Promise<void> {
     try {
-      while (this.queue.length > 0) {
-        const batch = [...this.queue];
+      for (;;) {
+        const batch = this.drainableRecords();
+        if (batch.length === 0) return;
         const lines = batch.map((record) => record.json).join('\n') + '\n';
         const shouldContinue = await this.writeBatchToFile(lines);
         if (!shouldContinue) {
@@ -419,10 +435,19 @@ export class SessionRecordingService {
           (total, record) => total + record.bytes,
           0,
         );
+        this.batchCompletions.complete(batch);
       }
     } finally {
       this.draining = false;
     }
+  }
+
+  /** The queued records that precede the first held (uncommitted) batch. */
+  private drainableRecords(): PendingRecord[] {
+    const holdAt = this.queue.findIndex((record) =>
+      this.heldBatchHeads.has(record),
+    );
+    return holdAt === -1 ? [...this.queue] : this.queue.slice(0, holdAt);
   }
 
   /**
@@ -431,7 +456,31 @@ export class SessionRecordingService {
    */
   private async writeBatchToFile(lines: string): Promise<boolean> {
     try {
-      await fs.appendFile(this.filePath!, lines, 'utf-8');
+      const filePath = this.filePath!;
+      const records = lines
+        .trimEnd()
+        .split('\n')
+        .map((line): unknown => JSON.parse(line));
+      if (!containsRecordedMedia(records)) {
+        await fs.appendFile(filePath, lines, 'utf-8');
+        return true;
+      }
+      const before = await fs.stat(filePath);
+      await publishRecordedMedia(this.mediaStore, records, async () => {
+        try {
+          await fs.appendFile(filePath, lines, 'utf-8');
+        } catch (error) {
+          try {
+            await fs.truncate(filePath, before.size);
+          } catch (rollbackError) {
+            throw new AggregateError(
+              [error, rollbackError],
+              'Journal rollback failed',
+            );
+          }
+          throw error;
+        }
+      });
       return true;
     } catch (error: unknown) {
       if (this.isDiskSpaceError(error)) {
@@ -602,27 +651,6 @@ export class SessionRecordingService {
   }
 
   /**
-   * Diagnose which directory level is missing when ENOENT occurs.
-   */
-  private diagnoseMissingPath(): {
-    chatsDirExists: boolean;
-    parentDir: string;
-    parentDirExists: boolean;
-    grandparentDir: string;
-    grandparentDirExists: boolean;
-  } {
-    const parentDir = path.dirname(this.chatsDir);
-    const grandparentDir = path.dirname(parentDir);
-    return {
-      chatsDirExists: existsSync(this.chatsDir),
-      parentDir,
-      parentDirExists: existsSync(parentDir),
-      grandparentDir,
-      grandparentDirExists: existsSync(grandparentDir),
-    };
-  }
-
-  /**
    * Watch the chatsDir for rename/deletion events.
    * When the directory is removed mid-session, this fires and logs the
    * exact timestamp so it can be correlated with the shell command log.
@@ -630,7 +658,7 @@ export class SessionRecordingService {
   private startChatsDirWatcher(): void {
     if (this.chatsDirWatcher) return;
     try {
-      if (process.platform === 'win32') {
+      if (process.platform === 'win32' || process.platform === 'darwin') {
         const listener = (currentStats: Stats): void => {
           if (currentStats.nlink === 0) {
             this.handleChatsDirChange(this.chatsDir);
@@ -699,7 +727,45 @@ export class SessionRecordingService {
     this.enqueue('content', { content });
   }
 
-  prepareContentBatch(contents: readonly IContent[]): PreparedContentBatch {
+  prepareContentBatch(contents: readonly IContent[]): PreparedContentBatch;
+  prepareContentBatch(
+    contents: readonly IContent[],
+    completion: 'appended',
+  ): PreparedContentBatch<Promise<void>>;
+  prepareContentBatch(
+    contents: readonly IContent[],
+    completion: 'appended' | undefined,
+  ): PreparedContentBatch<void | Promise<void>>;
+  prepareContentBatch(
+    contents: readonly IContent[],
+    mode?: 'appended',
+  ): PreparedContentBatch<void | Promise<void>> {
+    return this.prepareRecordBatch(
+      (expectedSeq) => toContentBatchRecords(contents, expectedSeq),
+      mode,
+    );
+  }
+
+  /**
+   * Prepares a `refusal_rewrite` record to commit together with the history
+   * it describes (issue #4036). Publishing queues the record, rolling back
+   * removes it again, and finalizing lets it drain to disk.
+   */
+  prepareRefusalRewrite(
+    payload: RefusalRewritePayload,
+  ): PreparedContentBatch<void | Promise<void>> {
+    return this.prepareRecordBatch(
+      (expectedSeq) => [
+        toEventRecord('refusal_rewrite', payload, expectedSeq, 2),
+      ],
+      'appended',
+    );
+  }
+
+  private prepareRecordBatch(
+    buildRecords: (expectedSeq: number) => PendingRecord[],
+    mode: 'appended' | undefined,
+  ): PreparedContentBatch<void | Promise<void>> {
     if (this.lifecycle.status !== 'active') {
       throw new Error('Cannot record content batch: recording is not active');
     }
@@ -710,32 +776,17 @@ export class SessionRecordingService {
     }
 
     const expectedSeq = this.seq;
-    const records = contents.map((content, index) =>
-      toPendingRecord({
-        v: recordingVersion({ content }),
-        seq: expectedSeq + index + 1,
-        ts: new Date().toISOString(),
-        type: 'content',
-        payload: { content },
-      }),
-    );
+    const records = buildRecords(expectedSeq);
     const batchBytes = totalRecordBytes(records);
-    const pendingBytes = this.queueBytes + this.preContentBytes;
-    if (batchBytes > this.maxQueueBytes - pendingBytes) {
-      throw new Error(
-        `Session recording queue byte limit exceeded: ${pendingBytes} + ${batchBytes} > ${this.maxQueueBytes}`,
-      );
-    }
+    this.reserveQueueBytes(
+      batchBytes + (this.materialized ? 0 : this.planHeaderGrowth()),
+    );
 
-    const queueBefore = this.queue;
-    const queueBytesBefore = this.queueBytes;
-    const preContentBefore = this.preContentBuffer;
-    const preContentBytesBefore = this.preContentBytes;
-    const materializedBefore = this.materialized;
-    const filePathBefore = this.filePath;
-    const watcherBefore = this.chatsDirWatcher;
+    const before = this.snapshotQueueState();
     let published = false;
     let finalized = false;
+    let heldHead: PendingRecord | undefined;
+    let completion: Promise<void> | undefined;
 
     return {
       publish: () => {
@@ -743,44 +794,106 @@ export class SessionRecordingService {
         if (this.seq !== expectedSeq) {
           throw new Error('Recording changed after content batch preflight');
         }
+        // The live provider/model may have changed since prepare, so the
+        // header is rebuilt and its growth reserved before any state mutates.
+        const rebind = this.materialized ? null : this.planHeaderRebind();
+        this.reserveQueueBytes(batchBytes + (rebind?.growth ?? 0));
         published = true;
         if (!this.materialized) {
           this.materialize();
-          this.queue = [...this.preContentBuffer, ...records];
-          this.queueBytes = this.preContentBytes + batchBytes;
+          this.queue = [...this.withReboundHeader(rebind), ...records];
+          this.queueBytes =
+            this.preContentBytes + (rebind?.growth ?? 0) + batchBytes;
           this.preContentBuffer = [];
           this.preContentBytes = 0;
           this.materialized = true;
+          heldHead = this.queue[0];
         } else {
           this.queue = [...this.queue, ...records];
           this.queueBytes += batchBytes;
+          heldHead = records[0];
         }
+        this.heldBatchHeads.add(heldHead);
         this.seq = expectedSeq + records.length;
         this.reportHighWater();
       },
       rollback: () => {
         if (!published || finalized) return;
-        if (this.chatsDirWatcher !== watcherBefore) {
-          this.chatsDirWatcher?.close();
+        this.releaseHold(heldHead);
+        try {
+          this.rollbackMaterialization(before.materialized, before.watcher);
+        } finally {
+          // Queue state is restored even when removing the new file fails.
+          this.restoreQueueState(before, records, batchBytes);
+          if (this.seq === expectedSeq + records.length) {
+            this.seq = expectedSeq;
+          }
+          published = false;
         }
-        this.queue = queueBefore;
-        this.queueBytes = queueBytesBefore;
-        this.preContentBuffer = preContentBefore;
-        this.preContentBytes = preContentBytesBefore;
-        this.materialized = materializedBefore;
-        this.filePath = filePathBefore;
-        this.chatsDirWatcher = watcherBefore;
-        this.seq = expectedSeq;
-        published = false;
       },
       finalize: () => {
         if (!published) {
           throw new Error('Cannot finalize an unpublished content batch');
         }
+        if (finalized) return completion;
         finalized = true;
+        this.releaseHold(heldHead);
+        if (mode === 'appended') {
+          completion = this.batchCompletions.waitFor(records);
+        }
         this.scheduleDrain();
+        return completion;
       },
     };
+  }
+
+  private snapshotQueueState(): QueueSnapshot {
+    return {
+      queue: this.queue,
+      queueBytes: this.queueBytes,
+      preContent: this.preContentBuffer,
+      preContentBytes: this.preContentBytes,
+      materialized: this.materialized,
+      filePath: this.filePath,
+      watcher: this.chatsDirWatcher,
+    };
+  }
+
+  private restoreQueueState(
+    before: QueueSnapshot,
+    records: readonly PendingRecord[],
+    batchBytes: number,
+  ): void {
+    if (before.materialized) {
+      // Earlier records may have drained since prepare, so remove only this
+      // batch instead of restoring a stale snapshot of the queue.
+      this.queue = this.queue.filter((record) => !records.includes(record));
+      this.queueBytes -= batchBytes;
+    } else {
+      this.queue = before.queue;
+      this.queueBytes = before.queueBytes;
+    }
+    this.preContentBuffer = before.preContent;
+    this.preContentBytes = before.preContentBytes;
+    this.materialized = before.materialized;
+    this.filePath = before.filePath;
+    this.chatsDirWatcher = before.watcher;
+  }
+
+  private releaseHold(head: PendingRecord | undefined): void {
+    if (head !== undefined) this.heldBatchHeads.delete(head);
+  }
+
+  private rollbackMaterialization(
+    wasMaterialized: boolean,
+    watcherBefore: { close(): void } | null,
+  ): void {
+    if (!wasMaterialized && this.filePath !== null) {
+      unlinkSync(this.filePath);
+    }
+    if (this.chatsDirWatcher !== watcherBefore) {
+      this.chatsDirWatcher?.close();
+    }
   }
 
   recordSemanticMediaPurge(
@@ -791,14 +904,23 @@ export class SessionRecordingService {
   }
 
   /**
+   * Record an audit-only refusal event (issue #4036). Like content, it
+   * materializes the file so a refusal on the first request still leaves a
+   * transcript; it never changes replayed history.
+   */
+  recordRefusal(payload: RefusalPayload): void {
+    this.enqueue('refusal', payload);
+  }
+
+  /**
    * Record a compression event — history was compressed into a summary.
    *
    * @plan PLAN-20260211-SESSIONRECORDING.P05
    * @requirement REQ-REC-002
    * @pseudocode session-recording-service.md lines 194-196
    */
-  recordCompressed(summary: IContent, itemsCompressed: number): void {
-    this.enqueue('compressed', { summary, itemsCompressed });
+  recordCompressed(...args: CompressedRecordArgs): void {
+    this.enqueue('compressed', compressedRecordPayload(...args));
   }
 
   /**

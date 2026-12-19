@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -31,10 +33,10 @@ import {
   type LoadBalancerSubProfile,
   type ResolvedSubProfile,
 } from '../LoadBalancingProvider.js';
+import { makeLoadBalancerInvocation } from './loadBalancerTestHelpers.js';
 import type { GenerateChatOptions, IProvider } from '../IProvider.js';
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import { FailoverState } from '../loadBalancing/failoverState.js';
 import { projectNextSubProfilePromptEnvelope } from '../loadBalancing/promptEnvelopeProjection.js';
 import { resolveSubProfileModel } from '../loadBalancing/subProfileHelpers.js';
 
@@ -149,7 +151,7 @@ function serializedEnvelopeTokens(options: GenerateChatOptions): number {
     .map((content) => JSON.stringify(content.blocks))
     .join('\n');
   const toolText = (options.tools ?? [])
-    .map((toolset) => JSON.stringify(toolset.functionDeclarations))
+    .map((tool) => JSON.stringify(tool))
     .join('\n');
   return Math.ceil((contentText.length + toolText.length) / 4);
 }
@@ -184,7 +186,17 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
   beforeEach(() => {
     settingsService = new SettingsService();
     config = createRuntimeConfigStub(settingsService);
-    providerManager = new ProviderManager({ settingsService, config });
+    providerManager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      settingsService,
+      config,
+      undefined,
+      undefined,
+      fixtureOwnersBorrowedSettings(config, settingsService),
+    );
   });
 
   it('forwards the peeked sub-profile delegate projection as an estimate-only envelope', async () => {
@@ -197,7 +209,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     const lb = createLoadBalancer(providerManager);
     const contents = [createTextContent('hello envelope')];
 
-    const projection = await lb.projectPromptEnvelope({ contents });
+    const projection = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents,
+    });
 
     expect(projection).toBeDefined();
     // Estimation fields are the delegate projection's own values.
@@ -235,7 +250,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       ],
     });
 
-    const firstPeek = await lb.projectPromptEnvelope({ contents: [] });
+    const firstPeek = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
     expect(firstPeek?.model).toBe('model-a');
 
     // The peek did not consume the rotation: the next selection is still
@@ -243,12 +261,18 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     expect(lb.selectNextSubProfile().name).toBe('a');
 
     // The peek reflects the new position only after the caller advanced it.
-    const secondPeek = await lb.projectPromptEnvelope({ contents: [] });
+    const secondPeek = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
     expect(secondPeek?.model).toBe('model-b');
 
     // Selection wraps back to 'a'; the peek follows the rotation.
     expect(lb.selectNextSubProfile().name).toBe('b');
-    const thirdPeek = await lb.projectPromptEnvelope({ contents: [] });
+    const thirdPeek = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
     expect(thirdPeek?.model).toBe('model-a');
   });
 
@@ -285,9 +309,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     });
 
     // A send over sub-profile 'a's tiny member window fails the guard, so
-    // failover lands on (and sticks to) backend 'b'.
+    // failover lands on backend 'b' for that request.
     const chunks: IContent[] = [];
     for await (const chunk of lb.generateChatCompletion({
+      invocation: makeLoadBalancerInvocation(),
       contents: [
         createTextContent('a request payload far larger than five tokens'),
       ],
@@ -295,16 +320,19 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       chunks.push(chunk);
     }
     expect(chunks).toHaveLength(1);
-    expect(lb.getCurrentFailoverIndex()).toBe(1);
 
-    const projection = await lb.projectPromptEnvelope({ contents: [] });
-    expect(projection?.model).toBe('model-b');
-
-    // Peeking did not move the failover index.
-    expect(lb.getCurrentFailoverIndex()).toBe(1);
-    const repeatPeek = await lb.projectPromptEnvelope({ contents: [] });
-    expect(repeatPeek?.model).toBe('model-b');
-    expect(lb.getCurrentFailoverIndex()).toBe(1);
+    // The next request starts at member 'a' again, so that is the member the
+    // peek estimates; peeking never changes which member that is.
+    const projection = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
+    expect(projection?.model).toBe('model-a');
+    const repeatPeek = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
+    expect(repeatPeek?.model).toBe('model-a');
   });
 
   it('resolves undefined when the delegate provider is not registered', async () => {
@@ -319,7 +347,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     });
 
     await expect(
-      lb.projectPromptEnvelope({ contents: [] }),
+      lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      }),
     ).resolves.toBeUndefined();
   });
 
@@ -337,7 +368,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     const lb = createLoadBalancer(providerManager);
 
     await expect(
-      lb.projectPromptEnvelope({ contents: [] }),
+      lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      }),
     ).resolves.toBeUndefined();
   });
 
@@ -352,7 +386,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     const lb = createLoadBalancer(providerManager);
 
     await expect(
-      lb.projectPromptEnvelope({ contents: [] }),
+      lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      }),
     ).resolves.toBeUndefined();
   });
 
@@ -365,6 +402,7 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
 
     const lb = createLoadBalancer(providerManager);
     const projection = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
       contents: [createTextContent('token freshness')],
     });
 
@@ -385,12 +423,18 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
 
     const lb = createLoadBalancer(providerManager);
 
-    const first = await lb.projectPromptEnvelope({ contents: [] });
+    const first = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
     expect(releases).toStrictEqual(['released-0']);
     expect('releaseIfUnsent' in (first ?? {})).toBe(false);
 
     // Each projection call releases its own delegate projection.
-    await lb.projectPromptEnvelope({ contents: [] });
+    await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
     expect(releases).toStrictEqual(['released-0', 'released-1']);
   });
 
@@ -404,9 +448,12 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
 
     const lb = createLoadBalancer(providerManager);
 
-    await expect(lb.projectPromptEnvelope({ contents: [] })).rejects.toThrow(
-      'release exploded',
-    );
+    await expect(
+      lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      }),
+    ).rejects.toThrow('release exploded');
   });
 
   it('delegate receives the sub-profile-rendered system prompt (guard-parity options)', async () => {
@@ -420,6 +467,7 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     const invocations: string[] = [];
 
     const projection = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
       contents: [createTextContent('request')],
       systemInstruction: '[model=load-balancer]',
       systemPromptAssembler: {
@@ -447,19 +495,17 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     const lb = createLoadBalancer(providerManager);
 
     const withoutTools = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
       contents: [createTextContent('analyze this request')],
     });
     const withTools = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
       contents: [createTextContent('analyze this request')],
       tools: [
         {
-          functionDeclarations: [
-            {
-              name: 'read_file',
-              description: 'Reads a file from the workspace',
-              parametersJsonSchema: { type: 'object', properties: {} },
-            },
-          ],
+          name: 'read_file',
+          description: 'Reads a file from the workspace',
+          parametersJsonSchema: { type: 'object', properties: {} },
         },
       ],
     });
@@ -498,7 +544,10 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
     providerManager.registerProvider(delegate.provider);
 
     const lb = createLoadBalancer(providerManager);
-    const projection = await lb.projectPromptEnvelope({ contents: [] });
+    const projection = await lb.projectPromptEnvelope({
+      invocation: makeLoadBalancerInvocation(),
+      contents: [],
+    });
 
     expect(projection?.accounting?.statefulParentUsed).toBe(true);
     expect(projection?.accounting?.retainedBaselineTokens).toBe(900);
@@ -543,6 +592,7 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       text: string,
     ): Promise<void> {
       for await (const _chunk of lb.generateChatCompletion({
+        invocation: makeLoadBalancerInvocation(),
         contents: [createTextContent(text)],
       })) {
         // consume
@@ -577,18 +627,16 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       // One failed send opens member 'a's circuit; the send lands on 'b'.
       await consumeSend(lb, 'first send');
       expect(lb.getStats().circuitBreakerStates.a.state).toBe('open');
-      expect(lb.getCurrentFailoverIndex()).toBe(1);
 
-      // Return the failover start index to the open-circuit member.
-      lb.resetFailoverIndex();
-
-      const projection = await lb.projectPromptEnvelope({ contents: [] });
+      const projection = await lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      });
       expect(projection?.model).toBe('model-b');
 
-      // The peek consumed no selection state: the start index is unchanged,
-      // and the next send starts from it — skipping the open-circuit 'a'
-      // and attempting 'b' first, exactly the member the peek estimated.
-      expect(lb.getCurrentFailoverIndex()).toBe(0);
+      // The peek consumed no selection state: the next send starts at the
+      // first member — skipping the open-circuit 'a' and attempting 'b'
+      // first, exactly the member the peek estimated.
       await consumeSend(lb, 'second send');
       expect(delegateB.sentModels).toStrictEqual(['model-b', 'model-b']);
       expect(delegateA.sentModels).toStrictEqual(['model-a']);
@@ -620,11 +668,12 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       const tpm = lb.getStats().currentTPM.a;
       expect(tpm).toBeGreaterThan(0);
       expect(tpm).toBeLessThan(500);
-      expect(lb.getCurrentFailoverIndex()).toBe(0);
 
-      const projection = await lb.projectPromptEnvelope({ contents: [] });
+      const projection = await lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      });
       expect(projection?.model).toBe('model-b');
-      expect(lb.getCurrentFailoverIndex()).toBe(0);
     });
 
     it('targets the eligible start member when tpmThreshold is 0 (usage history never causes a skip)', async () => {
@@ -645,9 +694,11 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       await consumeSend(lb, 'tpm seeding send');
       expect(lb.getStats().currentTPM.a).toBeGreaterThan(0);
 
-      const projection = await lb.projectPromptEnvelope({ contents: [] });
+      const projection = await lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      });
       expect(projection?.model).toBe('model-a');
-      expect(lb.getCurrentFailoverIndex()).toBe(0);
     });
 
     it('falls back to the start-index member when every member is ineligible, without throwing', async () => {
@@ -689,10 +740,11 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       expect(stats.circuitBreakerStates.a.state).toBe('open');
       expect(stats.circuitBreakerStates.b.state).toBe('open');
 
-      lb.resetFailoverIndex();
-      const projection = await lb.projectPromptEnvelope({ contents: [] });
+      const projection = await lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      });
       expect(projection?.model).toBe('model-a');
-      expect(lb.getCurrentFailoverIndex()).toBe(0);
     });
 
     it('reads circuit state without stealing the half-open recovery probe from the next send', async () => {
@@ -724,11 +776,13 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       await consumeSend(lb, 'circuit opening send');
       expect(lb.getStats().circuitBreakerStates.a.state).toBe('open');
       await new Promise((resolve) => setTimeout(resolve, 150));
-      lb.resetFailoverIndex();
 
       // The recovery window elapsed, so the pure eligibility read finds 'a'
       // eligible again and the peek projects it as the next target.
-      const projection = await lb.projectPromptEnvelope({ contents: [] });
+      const projection = await lb.projectPromptEnvelope({
+        invocation: makeLoadBalancerInvocation(),
+        contents: [],
+      });
       expect(projection?.model).toBe('model-a');
 
       // The peek left the circuit 'open': a mutating health read would have
@@ -779,13 +833,13 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       providerManager.registerProvider(delegate.provider);
 
       const projection = await projectNextSubProfilePromptEnvelope({
+        bindDelegateProvider: (provider) => provider,
         config: {
           profileName: 'unit-lb',
           strategy: 'round-robin',
           subProfiles: unitMembers('prov'),
         },
         providerManager,
-        failoverState: new FailoverState(),
         roundRobinIndex: 0,
         isBackendEligible: () => {
           throw new Error('round-robin peek must not consult eligibility');
@@ -797,35 +851,86 @@ describe('LoadBalancingProvider.projectPromptEnvelope (issue #3507, AC1)', () =>
       expect(projection?.model).toBe('model-a');
     });
 
-    it('failover traversal wraps circularly to the first eligible member without moving the start index', async () => {
+    it('failover traversal starts at the first member and takes the first eligible one', async () => {
       const delegate = createProjectingDelegate({
         name: 'prov',
         estimateTokens: () => 10,
       });
       providerManager.registerProvider(delegate.provider);
 
-      const failoverState = new FailoverState();
-      const { owner } = failoverState.claim();
-      failoverState.setIfOwner(owner, 2);
-
       const projection = await projectNextSubProfilePromptEnvelope({
+        bindDelegateProvider: (provider) => provider,
         config: {
           profileName: 'unit-lb',
           strategy: 'failover',
           subProfiles: unitMembers('prov'),
         },
         providerManager,
-        failoverState,
         roundRobinIndex: 0,
-        isBackendEligible: (name) => name === 'a',
+        isBackendEligible: (name) => name === 'b',
         buildDelegateResolvedOptions: unitResolvedOptions,
         options: { contents: [] },
       });
 
-      // Only 'a' passes the predicate, so the traversal from index 2 wraps
-      // around the circle to index 0 — and leaves the start index alone.
-      expect(projection?.model).toBe('model-a');
-      expect(failoverState.getIndex()).toBe(2);
+      // Only 'b' passes the predicate, so the traversal from the first member
+      // skips 'a' and lands on 'b'.
+      expect(projection?.model).toBe('model-b');
+    });
+
+    it('uses admitted generic output caps authoritatively and invocation ephemerals only without admission, omitting invalid caps', async () => {
+      const delegate = createProjectingDelegate({
+        name: 'prov',
+        estimateTokens: () => 10,
+      });
+      providerManager.registerProvider(delegate.provider);
+      const base = {
+        bindDelegateProvider: (provider: IProvider) => provider,
+        config: {
+          profileName: 'unit-lb',
+          strategy: 'round-robin' as const,
+          subProfiles: unitMembers('prov'),
+        },
+        providerManager,
+        roundRobinIndex: 0,
+        isBackendEligible: () => true,
+        buildDelegateResolvedOptions: unitResolvedOptions,
+      };
+      const project = (options: GenerateChatOptions) =>
+        projectNextSubProfilePromptEnvelope({ ...base, options });
+      const admittedWithoutCap = await project({
+        contents: [],
+        invocation: makeLoadBalancerInvocation({ maxOutputTokens: 1200 }),
+        modelParameters: { providerName: 'prov', modelParams: {} },
+      });
+      expect(admittedWithoutCap?.maxOutputTokens).toBeUndefined();
+
+      const admittedWithCap = await project({
+        contents: [],
+        invocation: makeLoadBalancerInvocation({ maxOutputTokens: 1200 }),
+        modelParameters: {
+          providerName: 'prov',
+          modelParams: {},
+          genericMaxOutputTokens: 2400,
+        },
+      });
+      expect(admittedWithCap?.maxOutputTokens).toBe(2400);
+
+      const invocationCap = await project({
+        contents: [],
+        invocation: makeLoadBalancerInvocation({ maxOutputTokens: 3600 }),
+      });
+      expect(invocationCap?.maxOutputTokens).toBe(3600);
+      for (const cap of [0, Number.POSITIVE_INFINITY]) {
+        const projection = await project({
+          contents: [],
+          modelParameters: {
+            providerName: 'prov',
+            modelParams: {},
+            genericMaxOutputTokens: cap,
+          },
+        });
+        expect(projection?.maxOutputTokens).toBeUndefined();
+      }
     });
   });
 });

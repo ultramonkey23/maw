@@ -1,32 +1,45 @@
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { TaskLaunchOwner } from '../session/task-launch-owner.js';
+
 /**
  * TaskTool async mode settings tests.
  * Split from task.async.test.ts to stay under file-level max-lines.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'bun:test';
-import { TaskTool, type TaskToolParams } from './task.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
-import { SubagentTerminateMode } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
-import { AsyncTaskManager } from '@vybestack/llxprt-code-core/services/asyncTaskManager.js';
+import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import { SubagentTerminateMode } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import { AsyncTaskManager } from '@vybestack/llxprt-code-core/services/asyncTaskManager.js';
+import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import type { SubagentOrchestrator } from '../core/subagentOrchestrator.js';
+import { TaskTool, type TaskToolParams } from './task.js';
 
 describe('TaskTool', () => {
   let config: Config;
+  let settingsRoot: ReturnType<typeof createSessionSettingsFixture>;
   let messageBus: MessageBus;
 
   beforeEach(() => {
-    config = {
-      getSessionId: () => 'session-123',
-    } as unknown as Config;
+    config = new Config({
+      sessionId: 'session-123',
+      model: 'task-async-fixture',
+      targetDir: process.cwd(),
+      cwd: process.cwd(),
+      debugMode: false,
+    });
+    settingsRoot = createSessionSettingsFixture(config);
     messageBus = new MessageBus();
+  });
+
+  afterEach(async () => {
+    await config.dispose();
   });
 
   describe('async mode settings', () => {
@@ -36,19 +49,25 @@ describe('TaskTool', () => {
         tryReserveAsyncSlot: () => 'booking-1',
         registerTask: vi.fn(),
       };
-      const configWithDisabledGlobalAsync = {
-        ...config,
-        getSettingsService: () => ({
-          getAllGlobalSettings: () => ({
-            subagents: { asyncEnabled: false },
-          }),
-        }),
-      } as unknown as Config;
+      const configWithDisabledGlobalAsync = config;
+      settingsRoot.settingsOwner.writeUserParameter(
+        'subagents.asyncEnabled',
+        false,
+      );
       const tool = new TaskTool(configWithDisabledGlobalAsync, {
-        orchestratorFactory: () => ({}) as SubagentOrchestrator,
+        readTaskPolicy: () => settingsRoot.settingsOwner.readTaskPolicy(),
+
+        readGovernance: () =>
+          settingsRoot.settingsOwner.readToolGovernance(
+            config.getExcludeTools() ?? [],
+          ),
+
+        launchChild: (request, signal) =>
+          (({}) as SubagentOrchestrator).launch(request, signal),
         messageBus,
-        getAsyncTaskManager: () =>
+        taskLaunchOwner: new TaskLaunchOwner(
           mockAsyncTaskManager as unknown as AsyncTaskManager,
+        ),
       });
       const params: TaskToolParams = {
         subagent_name: 'helper',
@@ -71,22 +90,29 @@ describe('TaskTool', () => {
         tryReserveAsyncSlot: () => 'booking-1',
         registerTask: vi.fn(),
       };
-      const configWithDisabledProfileAsync = {
-        ...config,
-        getSettingsService: () => ({
-          getAllGlobalSettings: () => ({
-            subagents: { asyncEnabled: true },
-          }),
-        }),
-        getEphemeralSettings: () => ({
-          'subagents.async.enabled': false,
-        }),
-      } as unknown as Config;
+      const configWithDisabledProfileAsync = config;
+      settingsRoot.settingsOwner.writeUserParameter(
+        'subagents.asyncEnabled',
+        true,
+      );
+      settingsRoot.settingsOwner.writeUserParameter(
+        'subagents.async.enabled',
+        false,
+      );
       const tool = new TaskTool(configWithDisabledProfileAsync, {
-        orchestratorFactory: () => ({}) as SubagentOrchestrator,
+        readTaskPolicy: () => settingsRoot.settingsOwner.readTaskPolicy(),
+
+        readGovernance: () =>
+          settingsRoot.settingsOwner.readToolGovernance(
+            config.getExcludeTools() ?? [],
+          ),
+
+        launchChild: (request, signal) =>
+          (({}) as SubagentOrchestrator).launch(request, signal),
         messageBus,
-        getAsyncTaskManager: () =>
+        taskLaunchOwner: new TaskLaunchOwner(
           mockAsyncTaskManager as unknown as AsyncTaskManager,
+        ),
       });
       const params: TaskToolParams = {
         subagent_name: 'helper',
@@ -123,23 +149,33 @@ describe('TaskTool', () => {
         },
         dispose: vi.fn().mockResolvedValue(undefined),
       });
-      const configWithEnabledAsync = {
-        ...config,
-        getSettingsService: () => ({
-          getAllGlobalSettings: () => ({
-            subagents: { asyncEnabled: true },
-          }),
-        }),
-        getEphemeralSettings: () => ({
-          'subagents.async.enabled': true,
-        }),
-      } as unknown as Config;
+      const configWithEnabledAsync = config;
+      settingsRoot.settingsOwner.writeUserParameter(
+        'subagents.asyncEnabled',
+        true,
+      );
+      settingsRoot.settingsOwner.writeUserParameter(
+        'subagents.async.enabled',
+        true,
+      );
       const tool = new TaskTool(configWithEnabledAsync, {
-        orchestratorFactory: () =>
-          ({ launch: launchMock }) as unknown as SubagentOrchestrator,
+        readTaskPolicy: () => settingsRoot.settingsOwner.readTaskPolicy(),
+
+        readGovernance: () =>
+          settingsRoot.settingsOwner.readToolGovernance(
+            config.getExcludeTools() ?? [],
+          ),
+
+        launchChild: (request, signal) =>
+          (
+            ({
+              launch: launchMock,
+            }) as unknown as SubagentOrchestrator
+          ).launch(request, signal),
         messageBus,
-        getAsyncTaskManager: () =>
+        taskLaunchOwner: new TaskLaunchOwner(
           mockAsyncTaskManager as unknown as AsyncTaskManager,
+        ),
         isInteractiveEnvironment: () => false,
       });
       const params: TaskToolParams = {
@@ -176,18 +212,26 @@ describe('TaskTool', () => {
         },
         dispose: vi.fn().mockResolvedValue(undefined),
       });
-      const configWithoutSettings = {
-        ...config,
-        getSettingsService: () => ({
-          getAllGlobalSettings: () => ({}),
-        }),
-      } as unknown as Config;
+      const configWithoutSettings = config;
+
       const tool = new TaskTool(configWithoutSettings, {
-        orchestratorFactory: () =>
-          ({ launch: launchMock }) as unknown as SubagentOrchestrator,
+        readTaskPolicy: () => settingsRoot.settingsOwner.readTaskPolicy(),
+
+        readGovernance: () =>
+          settingsRoot.settingsOwner.readToolGovernance(
+            config.getExcludeTools() ?? [],
+          ),
+
+        launchChild: (request, signal) =>
+          (
+            ({
+              launch: launchMock,
+            }) as unknown as SubagentOrchestrator
+          ).launch(request, signal),
         messageBus,
-        getAsyncTaskManager: () =>
+        taskLaunchOwner: new TaskLaunchOwner(
           mockAsyncTaskManager as unknown as AsyncTaskManager,
+        ),
         isInteractiveEnvironment: () => false,
       });
       const params: TaskToolParams = {

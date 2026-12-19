@@ -53,6 +53,7 @@ function createBaseOptions(
     dumpMode: 'on',
     baseURL: 'https://api.openai.com/v1',
     model: 'gpt-4o',
+    detectedFormat: 'openai',
     formattedTools: undefined,
     streamingEnabled: false,
     logger: { error: vi.fn(), debug: vi.fn() } as unknown as Parameters<
@@ -64,6 +65,48 @@ function createBaseOptions(
 }
 
 describe('OpenAI executeApiRequest separate request/response dump', () => {
+  it('does not rewrite Qwen-named tool errors when OpenAI format is selected', async () => {
+    const originalMessage = 'Tool is not present in the tools list';
+    const client = withRawPostAdapter({
+      chat: {
+        completions: {
+          create: vi.fn().mockRejectedValue(new Error(originalMessage)),
+        },
+      },
+    });
+    const options = createBaseOptions({
+      client,
+      model: 'Qwen3-32B',
+      detectedFormat: 'openai',
+      dumpMode: 'off',
+    });
+
+    await expect(executeApiRequest(options)).rejects.toThrow(originalMessage);
+  });
+
+  it('rewrites Qwen tool errors for auto-detected Qwen format off Cerebras', async () => {
+    const apiError = new Error(
+      '400 Tool is not present in the tools list: lookup_weather',
+    );
+    const client = withRawPostAdapter({
+      chat: {
+        completions: {
+          create: vi.fn().mockRejectedValue(apiError),
+        },
+      },
+    });
+    const options = createBaseOptions({
+      client,
+      model: 'qwen-3-coder-480b',
+      detectedFormat: 'qwen',
+      baseURL: 'https://api.openai.com/v1',
+      dumpMode: 'off',
+    });
+
+    await expect(executeApiRequest(options)).rejects.toThrow(
+      'Cerebras/Qwen API bug: Tool not found in list. We sent 0 tools. Known API issue.',
+    );
+  });
   let dumpSDKRequestContextSpy: ReturnType<typeof vi.spyOn>;
   let dumpSDKResponseContextSpy: ReturnType<typeof vi.spyOn>;
   let dumpSDKContextSpy: ReturnType<typeof vi.spyOn>;
@@ -144,6 +187,75 @@ describe('OpenAI executeApiRequest separate request/response dump', () => {
     expect(respIsError).toBe(false);
 
     expect(dumpSDKContextSpy).not.toHaveBeenCalled();
+  });
+
+  it('records non-streaming content-filter responses as refusals in on mode', async () => {
+    const recordDump = vi.fn();
+    const client = createMockClient({
+      id: 'chatcmpl-filtered',
+      choices: [{ finish_reason: 'content_filter' }],
+    });
+
+    await executeApiRequest(
+      createBaseOptions({
+        client,
+        attemptContext: {
+          promptId: 'prompt-filtered',
+          attemptIndex: 0,
+          runtimeId: 'runtime-filtered',
+          pairedSuccess: false,
+          recordDump,
+        },
+      }),
+    );
+
+    expect(recordDump).toHaveBeenCalledWith(
+      'refusal',
+      '20260101-120000-openai-test12',
+    );
+  });
+
+  it('records streaming content-filter responses as refusals in on mode', async () => {
+    const recordDump = vi.fn();
+    const mockStream = (async function* () {
+      yield {
+        id: 'chatcmpl-filtered',
+        choices: [{ delta: { content: 'blocked' }, finish_reason: null }],
+      };
+      yield {
+        id: 'chatcmpl-filtered',
+        choices: [{ delta: {}, finish_reason: 'content_filter' }],
+      };
+    })();
+    const client = withRawPostAdapter({
+      chat: {
+        completions: {
+          create: vi.fn().mockResolvedValue(mockStream),
+        },
+      },
+    });
+
+    const result = await executeApiRequest(
+      createBaseOptions({
+        client,
+        streamingEnabled: true,
+        attemptContext: {
+          promptId: 'prompt-filtered',
+          attemptIndex: 0,
+          runtimeId: 'runtime-filtered',
+          pairedSuccess: false,
+          recordDump,
+        },
+      }),
+    );
+    for await (const _chunk of result as AsyncIterable<unknown>) {
+      void _chunk;
+    }
+
+    expect(recordDump).toHaveBeenCalledWith(
+      'refusal',
+      '20260101-120000-openai-test12',
+    );
   });
 
   it('should wrap streaming response to capture chunks and dump after stream completes', async () => {

@@ -1,12 +1,14 @@
+import { detectFromProviderConfig } from '@vybestack/llxprt-code-agents';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import { vi, describe, it, expect, beforeEach, type Mock } from 'bun:test';
-import { quotaCommand } from './quotaCommand.js';
-import { type CommandContext, CommandKind } from './types.js';
+import { registerQuotaCommand } from '../../__tests__/credential-command-test-owner.js';
+import { CommandKind, type SlashCommand } from './types.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import { MessageType } from '../types.js';
 
@@ -18,25 +20,15 @@ const { mockConsumeCodexRateLimitResetCredit } = {
   mockConsumeCodexRateLimitResetCredit: vi.fn(),
 };
 
-const getCliOAuthManagerMock = vi.fn();
-const maybeGetCliOAuthManagerMock = vi.fn();
+const oauthManagerMock = vi.fn();
+const optionalOAuthManagerMock = vi.fn();
 const getEphemeralSettingMock = vi.fn();
 // These runtime-API mocks intentionally return undefined for the API-key
-// provider path (getActiveProviderName / getCliProviderManager) so that only
+// provider path (getActiveProviderName / providerManager) so that only
 // the OAuth quota path is exercised here; the API-key path is covered
 // elsewhere (statsQuota tests).
 const getActiveProviderNameMock = vi.fn();
-const getCliProviderManagerMock = vi.fn();
-
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: () => ({
-    getCliOAuthManager: getCliOAuthManagerMock,
-    maybeGetCliOAuthManager: maybeGetCliOAuthManagerMock,
-    getEphemeralSetting: getEphemeralSettingMock,
-    getActiveProviderName: getActiveProviderNameMock,
-    getCliProviderManager: getCliProviderManagerMock,
-  }),
-}));
+const providerManagerMock = vi.fn();
 
 void vi.mock('@vybestack/llxprt-code-providers', () => {
   const actual = realLlxprtCodeProvidersModule;
@@ -52,7 +44,7 @@ const UUID_REGEX =
 /**
  * Get the last informational or error item added to the UI.
  */
-function getLastUiItem(ctx: CommandContext): {
+function getLastUiItem(ctx: CommandOwnerFixture): {
   type: 'info' | 'error';
   text?: string;
 } {
@@ -130,6 +122,7 @@ function makeCodexResetOauthManager(
       ]),
     ),
     getAllAnthropicUsageInfo: vi.fn().mockResolvedValue(new Map()),
+    getAllAntigravityUsageInfo: vi.fn().mockResolvedValue(new Map()),
     getAllCodexUsageInfo: vi.fn().mockResolvedValue(
       new Map([
         [
@@ -160,20 +153,63 @@ function makeCodexResetOauthManager(
 }
 
 describe('quotaCommand', () => {
-  let mockContext: CommandContext;
+  let mockContext: CommandOwnerFixture;
+  let quotaCommand: SlashCommand;
 
   beforeEach(() => {
-    mockContext = createMockCommandContext();
+    mockContext = createMockCommandContext({
+      oauthControl: {
+        isAvailable: () => {
+          try {
+            return Boolean(optionalOAuthManagerMock() ?? oauthManagerMock());
+          } catch {
+            return false;
+          }
+        },
+        getAllAnthropicUsageInfo: () =>
+          optionalOAuthManagerMock().getAllAnthropicUsageInfo(globalThis.fetch),
+        getAllCodexUsageInfo: () =>
+          optionalOAuthManagerMock().getAllCodexUsageInfo(globalThis.fetch),
+        getAllAntigravityUsageInfo: () =>
+          optionalOAuthManagerMock().getAllAntigravityUsageInfo(
+            globalThis.fetch,
+          ),
+        getAllCodexRateLimitResetCredits: () =>
+          oauthManagerMock().getAllCodexRateLimitResetCredits(globalThis.fetch),
+        hasCodexToken: async () =>
+          (await oauthManagerMock().getToken('codex')) !== null,
+        listBuckets: (provider: string) =>
+          oauthManagerMock().listBuckets(provider),
+        readCodexBucketToken: (bucket: string) =>
+          oauthManagerMock().getTokenStore().getToken('codex', bucket),
+      },
+      runtimeApi: {
+        fetch: (
+          input: RequestInfo | URL,
+          init?: RequestInit,
+        ): Promise<Response> => globalThis.fetch(input, init),
+        getEphemeralSetting: getEphemeralSettingMock,
+        getActiveProviderName: getActiveProviderNameMock,
+        detectProviderQuota: (name: string) => {
+          const provider = providerManagerMock()?.getProviderByName(name);
+          return provider === undefined
+            ? undefined
+            : detectFromProviderConfig(provider);
+        },
+      },
+    });
 
-    getCliOAuthManagerMock.mockReset();
-    maybeGetCliOAuthManagerMock.mockReset();
+    quotaCommand = registerQuotaCommand(mockContext);
+
+    oauthManagerMock.mockReset();
+    optionalOAuthManagerMock.mockReset();
     getEphemeralSettingMock.mockReset();
     getActiveProviderNameMock.mockReset();
-    getCliProviderManagerMock.mockReset();
+    providerManagerMock.mockReset();
     mockConsumeCodexRateLimitResetCredit.mockReset();
 
     getEphemeralSettingMock.mockReturnValue(undefined);
-    maybeGetCliOAuthManagerMock.mockReturnValue(null);
+    optionalOAuthManagerMock.mockReturnValue(null);
   });
 
   describe('command structure', () => {
@@ -224,7 +260,7 @@ describe('quotaCommand', () => {
 
   describe('default action (status)', () => {
     it('shows no quota message when no quota available', async () => {
-      maybeGetCliOAuthManagerMock.mockReturnValue(null);
+      optionalOAuthManagerMock.mockReturnValue(null);
       getEphemeralSettingMock.mockReturnValue(undefined);
 
       await quotaCommand.action!(mockContext, '');
@@ -249,8 +285,11 @@ describe('quotaCommand', () => {
         getAllCodexUsageInfo: vi
           .fn()
           .mockResolvedValue(new Map<string, Record<string, unknown>>()),
+        getAllAntigravityUsageInfo: vi
+          .fn()
+          .mockResolvedValue(new Map<string, Record<string, unknown>>()),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
 
       await quotaCommand.action!(mockContext, '');
 
@@ -262,8 +301,8 @@ describe('quotaCommand', () => {
 
   describe('credits subcommand', () => {
     it('shows info when no OAuth manager available', async () => {
-      maybeGetCliOAuthManagerMock.mockReturnValue(null);
-      getCliOAuthManagerMock.mockImplementation(() => {
+      optionalOAuthManagerMock.mockReturnValue(null);
+      oauthManagerMock.mockImplementation(() => {
         throw new Error('not registered');
       });
 
@@ -283,8 +322,8 @@ describe('quotaCommand', () => {
           .fn()
           .mockResolvedValue(new Map<string, Record<string, unknown>>()),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const credits = quotaCommand.subCommands?.find(
         (sc) => sc.name === 'credits',
@@ -308,8 +347,8 @@ describe('quotaCommand', () => {
           ]),
         ),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const credits = quotaCommand.subCommands?.find(
         (sc) => sc.name === 'credits',
@@ -327,8 +366,8 @@ describe('quotaCommand', () => {
           .fn()
           .mockRejectedValue(new Error('upstream down')),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const credits = quotaCommand.subCommands?.find(
         (sc) => sc.name === 'credits',
@@ -357,8 +396,8 @@ describe('quotaCommand', () => {
           ]),
         ),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const credits = quotaCommand.subCommands?.find(
         (sc) => sc.name === 'credits',
@@ -383,8 +422,8 @@ describe('quotaCommand', () => {
           ]),
         ),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const credits = quotaCommand.subCommands?.find(
         (sc) => sc.name === 'credits',
@@ -415,8 +454,8 @@ describe('quotaCommand', () => {
         getToken: vi.fn().mockResolvedValue(null),
         listBuckets: vi.fn().mockResolvedValue([]),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
@@ -434,8 +473,8 @@ describe('quotaCommand', () => {
         getToken: vi.fn().mockResolvedValue('codex-token'),
         listBuckets: vi.fn().mockResolvedValue(['default']),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
@@ -459,8 +498,8 @@ describe('quotaCommand', () => {
         getToken: vi.fn().mockResolvedValue('codex-token'),
         listBuckets: vi.fn().mockResolvedValue(['default']),
       };
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
@@ -472,9 +511,13 @@ describe('quotaCommand', () => {
 
     it('successfully redeems a credit and shows success + refreshed quota', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({
         code: 'reset',
@@ -486,11 +529,11 @@ describe('quotaCommand', () => {
 
       expect(mockConsumeCodexRateLimitResetCredit).toHaveBeenCalledTimes(1);
       const callArgs = mockConsumeCodexRateLimitResetCredit.mock.calls[0];
-      expect(callArgs[0]).toBe('codex-access');
-      expect(callArgs[1]).toBe('acct-123');
-      expect(callArgs[2]).toBe('credit-1');
-      expect(callArgs[3]).toMatch(UUID_REGEX);
-      expect(callArgs[4]).toBeUndefined();
+      expect(callArgs[1]).toBe('codex-access');
+      expect(callArgs[2]).toBe('acct-123');
+      expect(callArgs[3]).toBe('credit-1');
+      expect(callArgs[4]).toMatch(UUID_REGEX);
+      expect(callArgs[5]).toBeUndefined();
 
       const calls = (
         mockContext.ui.addItem as Mock<typeof mockContext.ui.addItem>
@@ -508,9 +551,13 @@ describe('quotaCommand', () => {
 
     it('shows already_redeemed message', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({
         code: 'already_redeemed',
@@ -537,9 +584,13 @@ describe('quotaCommand', () => {
 
     it('shows error when consume returns null', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue(null);
 
@@ -553,9 +604,13 @@ describe('quotaCommand', () => {
 
     it('shows error when consume throws an exception', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockRejectedValue(
         new Error('Network timeout'),
@@ -575,8 +630,8 @@ describe('quotaCommand', () => {
           getToken: vi.fn().mockResolvedValue({ account_id: 'acct-123' }),
         }),
       });
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
@@ -611,14 +666,19 @@ describe('quotaCommand', () => {
             .mockResolvedValueOnce(makeCodexToken()),
         }),
       });
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({ code: 'reset' });
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
 
       expect(mockConsumeCodexRateLimitResetCredit).toHaveBeenCalledWith(
+        mockContext.runtimeApi.fetch,
         'codex-access',
         'acct-123',
         'valid-credit',
@@ -633,8 +693,8 @@ describe('quotaCommand', () => {
           .fn()
           .mockRejectedValue(new Error('reset fetch failed')),
       });
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
       await reset!.action!(mockContext, '');
@@ -644,9 +704,9 @@ describe('quotaCommand', () => {
       expect(lastItem.text).toContain('Failed to reset rate-limit window:');
     });
 
-    it('shows /auth codex info when getCliOAuthManager throws', async () => {
-      maybeGetCliOAuthManagerMock.mockReturnValue(null);
-      getCliOAuthManagerMock.mockImplementation(() => {
+    it('shows /auth codex info when oauthManager throws', async () => {
+      optionalOAuthManagerMock.mockReturnValue(null);
+      oauthManagerMock.mockImplementation(() => {
         throw new Error('not registered');
       });
 
@@ -661,8 +721,8 @@ describe('quotaCommand', () => {
 
     it('prompts for confirmation before redeeming when not yet confirmed', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
       // mockContext has NO overwriteConfirmed — first invocation.
 
       const reset = quotaCommand.subCommands?.find((sc) => sc.name === 'reset');
@@ -694,9 +754,13 @@ describe('quotaCommand', () => {
 
     it('succeeds when provider arg is explicitly codex', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({
         code: 'reset',
@@ -717,14 +781,18 @@ describe('quotaCommand', () => {
       expect(successItem).toBeDefined();
     });
 
-    it('forwards the custom base-url as the 5th arg to consumeCodexRateLimitResetCredit', async () => {
+    it('forwards the custom base-url as the 6th arg to consumeCodexRateLimitResetCredit', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
       getEphemeralSettingMock.mockReturnValue(
         'https://example.test/backend-api',
       );
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({
         code: 'reset',
@@ -740,16 +808,20 @@ describe('quotaCommand', () => {
           mockConsumeCodexRateLimitResetCredit as Mock<
             typeof mockConsumeCodexRateLimitResetCredit
           >
-        ).mock.calls[0][4],
+        ).mock.calls[0][5],
       ).toBe('https://example.test/backend-api');
     });
 
     it('forwards undefined as base-url when the setting is whitespace-only', async () => {
       const oauthManager = makeCodexResetOauthManager();
-      maybeGetCliOAuthManagerMock.mockReturnValue(oauthManager);
-      getCliOAuthManagerMock.mockReturnValue(oauthManager);
+      optionalOAuthManagerMock.mockReturnValue(oauthManager);
+      oauthManagerMock.mockReturnValue(oauthManager);
       getEphemeralSettingMock.mockReturnValue('   ');
-      mockContext = createMockCommandContext({ overwriteConfirmed: true });
+      mockContext = createMockCommandContext({
+        overwriteConfirmed: true,
+        runtimeApi: mockContext.runtimeApi,
+        oauthControl: mockContext.oauthControl,
+      });
 
       mockConsumeCodexRateLimitResetCredit.mockResolvedValue({
         code: 'reset',
@@ -765,7 +837,7 @@ describe('quotaCommand', () => {
           mockConsumeCodexRateLimitResetCredit as Mock<
             typeof mockConsumeCodexRateLimitResetCredit
           >
-        ).mock.calls[0][4],
+        ).mock.calls[0][5],
       ).toBeUndefined();
     });
   });

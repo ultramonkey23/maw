@@ -14,12 +14,21 @@
  * limitations under the License.
  */
 
+import { getRequestSignal } from '../utils/abortSignal.js';
+import { prepareKimiProviderFiles } from './kimi-provider-file-preparation.js';
+import type { ProviderFileBindingStore } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import { readInvocationPolicyRecord } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
+import { captureResponsesRequest } from '../openai-responses/responses-request.js';
 /**
  * @plan PLAN-20250120-DEBUGLOGGING.P15
  * @requirement REQ-INT-001.1
  */
 
 import type OpenAI from 'openai';
+import {
+  logOpenAIChatTools,
+  logOpenAIRequestDiagnostics,
+} from './openai-request-diagnostics.js';
 import { type IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { ResolvedMediaRequest } from '@vybestack/llxprt-code-core/storage/request-media-resolver.js';
 
@@ -50,7 +59,6 @@ import { createCredentialResolutionError } from '../utils/credentialResolutionEr
 import { resolveToolFormat } from '../utils/toolFormatDetection.js';
 import { isQwenBaseURL } from '../utils/qwenEndpoint.js';
 import { shouldRetryOnStatus } from '../utils/retryStrategy.js';
-import { kimiFileUploadCache } from './kimiFileUploadCache.js';
 import {
   resolveOpenAITransport,
   resolveExplicitTransportModeFromSources,
@@ -67,6 +75,7 @@ import {
   OpenAIPromptEnvelopeStore,
   prepareOpenAIPromptProjection,
 } from './OpenAIPromptEnvelopeStore.js';
+import { DroppedReasoningAnnouncer } from '../reasoning/droppedReasoningNotice.js';
 import {
   prepareOpenAIChatProjection,
   readOpenAIMediaSupport,
@@ -75,19 +84,21 @@ import {
 } from './OpenAIPromptProjectionPreparation.js';
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import { collectUnsupportedMedia } from '../utils/mediaUtils.js';
+import {
+  readDumpAttemptContext,
+  resolveDumpRetentionLimits,
+} from '../utils/dumpAttemptContext.js';
 import { requireAssembledSystemInstruction } from '../utils/systemPromptPlacement.js';
 import {
   finishMediaRequest,
   type MediaRequestOutcome,
   resolveRequestMedia,
+  captureRequestMediaInput,
 } from '../utils/request-media-resolution.js';
 import { declaredMediaTransportCapabilities } from '../providerMediaTransportCapabilities.js';
-import { resolveKimiProviderFileRequestPolicy } from '../kimi/kimiProviderFilePolicy.js';
-import { requireRuntimeEntry } from '../runtime/runtimeRegistry.js';
 import { resolveRawTokenDeltaNotifier } from '../logging/attemptLifecycle.js';
 import type { ModelDefaultRule } from '../composition/providerAliases.js';
-import { createUnallowedModelParametersResolver as makeResolver } from '../openai-responses/unallowedModelParameters.js';
-
+import type { ProviderFileLifecycle } from '../providerFilePolicy.js';
 import { buildContinuationMessages } from './OpenAIRequestBuilder.js';
 import { extractContinuationChunkText } from './OpenAIStreamChunkText.js';
 import {
@@ -96,39 +107,32 @@ import {
   instantiateClient,
   mergeInvocationHeaders,
 } from './OpenAIClientFactory.js';
+import { createUnallowedModelParametersResolver as makeResolver } from '../openai-responses/unallowedModelParameters.js';
+import type { DispatchResponseOptions } from './OpenAIProviderTypes.js';
 
-/**
- * Typed options object for {@link OpenAIProvider.dispatchResponse}.
- *
- * @issue #2524 — Replaces the 12-positional-parameter list for clarity and
- *   safety.
- */
-interface DispatchResponseOptions {
-  response:
-    | AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>
-    | OpenAI.Chat.Completions.ChatCompletion;
-  model: string;
-  detectedFormat: string;
-  streamingEnabled: boolean;
-  abortSignal: AbortSignal | undefined;
-  requestBody: OpenAI.Chat.ChatCompletionCreateParams;
-  messagesWithSystem: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
-  client: OpenAI;
-  mergedHeaders: Record<string, string> | undefined;
-  baseURL: string | undefined;
-  logger: DebugLogger;
-  reasoningFieldName: string | undefined;
-  /**
-   * Raw token-delta timing notifier resolved from request metadata (issue
-   * #3473). Undefined when no attempt-lifecycle observer is attached.
-   */
-  onRawTokenDelta: (() => void) | undefined;
+function getReasoningFieldName(
+  invocation: NormalizedGenerateChatOptions['invocation'],
+): string | undefined {
+  return invocation.getEphemeral<string>('reasoning.fieldName');
+}
+
+function readProviderAttemptContext(
+  options: NormalizedGenerateChatOptions,
+): ReturnType<typeof readDumpAttemptContext> {
+  return readDumpAttemptContext(
+    options.metadata,
+    options.invocation.ephemerals,
+  );
 }
 
 export class OpenAIProvider extends BaseProvider implements IProvider {
+  protected requestProviderFileLifecycle?: ProviderFileLifecycle;
+  protected requestProviderFileBindings?: ProviderFileBindingStore;
+  protected requestWorkspaceDirectory?: string;
   private readonly textToolParser = new GemmaToolCallParser();
   private readonly toolCallPipeline = new ToolCallPipeline();
   private readonly preparedPromptEnvelopes = new OpenAIPromptEnvelopeStore();
+  private readonly droppedReasoning = new DroppedReasoningAnnouncer();
   private readonly getUnallowedModelParameters: ReturnType<typeof makeResolver>;
 
   protected getLogger(): DebugLogger {
@@ -184,58 +188,79 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     return {
       providerName: this.name,
       logger: new DebugLogger('llxprt:provider:openai'),
-      getProviderBaseURL: (options) => this.resolveEffectiveBaseURL(options),
-      getCustomHeaders: (options) => this.getCustomHeaders(options),
       isCodexMode: () => false,
-      getCodexAccountId: async () => {
-        throw new Error('Codex account ID not available for OpenAIProvider');
-      },
-      resolveAuthTokenForPrompt: async () => this.getAuthTokenForPrompt(),
+      resolveRequestCredential: async () => ({
+        bearer: await this.getAuthTokenForPrompt(),
+      }),
       shouldRetryOnError: (error) => this.shouldRetryResponse(error),
-      getDefaultModel: () => this.getDefaultModel(),
       getMediaTransportCapabilities: () =>
         this.name === 'openai'
           ? declaredMediaTransportCapabilities('openai-responses')
           : this.getMediaTransportCapabilities(),
-      getGlobalConfig: () => undefined,
       getUnallowedModelParameters: this.getUnallowedModelParameters,
     };
   }
 
+  private captureRequestMedia(
+    options: NormalizedGenerateChatOptions,
+  ): Parameters<typeof resolveRequestMedia>[0] {
+    return captureRequestMediaInput(
+      options.metadata['logicalRequestId'],
+      options.invocation.runtimeId,
+      this.requestMediaBudgetBytes,
+      this.requestMediaResolver,
+    );
+  }
+
+  private captureResponsesRequest(
+    options: NormalizedGenerateChatOptions,
+  ): ReturnType<typeof captureResponsesRequest> {
+    return captureResponsesRequest(
+      options,
+      this.name,
+      this.resolveEffectiveBaseURL(options) ?? 'https://api.openai.com/v1',
+      this.getCustomHeaders(options),
+      this.getDefaultModel(),
+      this.requestMediaResolver,
+      this.requestMediaBudgetBytes,
+    );
+  }
+
   private resolveOpenAIResponsesEnabled(
-    settingsService = this.resolveSettingsService(),
+    policy = this.captureOwnerPolicy(),
   ): boolean | undefined {
-    const providerValue = settingsService.getProviderSettings(this.name)[
+    const providerValue = readInvocationPolicyRecord(policy[this.name])[
       'openaiResponsesEnabled'
     ];
     if (typeof providerValue === 'boolean') {
       return providerValue;
     }
 
-    const globalValue = settingsService.get('openaiResponsesEnabled');
+    const globalValue = policy['openaiResponsesEnabled'];
     if (typeof globalValue === 'boolean') {
       return globalValue;
     }
 
-    return this.providerConfig?.openaiResponsesEnabled;
+    const defaults = this.captureOwnerDefaults();
+    const configured = defaults['openaiResponsesEnabled'];
+    return typeof configured === 'boolean' ? configured : undefined;
   }
 
   private resolveTransport(
     model: string,
     baseURL: string | undefined,
-    settingsService = this.resolveSettingsService(),
+    policy = this.captureOwnerPolicy(),
   ): { useResponses: boolean } {
-    const providerSettings = settingsService.getProviderSettings(this.name);
+    const providerSettings = readInvocationPolicyRecord(policy[this.name]);
     const explicitMode = resolveExplicitTransportModeFromSources(
       providerSettings,
-      () => settingsService.get('responses-mode') as string | undefined,
+      () => policy['responses-mode'] as string | undefined,
     );
     return resolveOpenAITransport({
       model,
       baseURL,
       explicitMode,
-      openaiResponsesEnabled:
-        this.resolveOpenAIResponsesEnabled(settingsService),
+      openaiResponsesEnabled: this.resolveOpenAIResponsesEnabled(policy),
     });
   }
 
@@ -247,9 +272,9 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     options: NormalizedGenerateChatOptions,
   ): Promise<OpenAI> {
     const baseURL = options.resolved.baseURL ?? this.baseProviderConfig.baseURL;
-    const requiresAuth = options.settings.getProviderSettings(this.name)[
-      'requires-auth'
-    ];
+    const requiresAuth = options.invocation.getProviderOverrides<
+      Record<string, unknown>
+    >(this.name)?.['requires-auth'];
     const authExempt = requiresAuth === false || isLocalEndpoint(baseURL);
     let authToken = '';
     try {
@@ -273,7 +298,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     }
 
     const agentSettings = options.invocation.ephemerals;
-    const agents = createHttpAgents(agentSettings);
+    const agents = createHttpAgents({ ...agentSettings });
 
     // Apply invocation/provider header overrides at client construction time.
     // Some OpenAI-compatible gateways (e.g., Kimi For Coding) enforce allowlisting
@@ -281,6 +306,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     const headers = mergeInvocationHeaders(options);
 
     return instantiateClient(authToken, baseURL, agents, headers, {
+      fetch: options.invocation.fetch,
       headersTimeoutMs: agentSettings['openai-headers-timeout-ms'] as
         | number
         | undefined,
@@ -312,9 +338,11 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       // Local endpoints often work without authentication
       const authToken = await this.getAuthToken();
       const baseURL = this.getBaseURL();
-      const agentSettings = this.providerConfig?.getEphemeralSettings?.() ?? {};
-      const agents = createHttpAgents(agentSettings);
-      const client = instantiateClient(authToken, baseURL, agents);
+      const agentSettings = this.providerConfig?.readConnectionPolicy?.() ?? {};
+      const agents = createHttpAgents({ ...agentSettings });
+      const client = instantiateClient(authToken, baseURL, agents, undefined, {
+        fetch: this.requestFetch,
+      });
 
       const modelsEndpoint = `${baseURL ?? 'https://api.openai.com/v1'}/models`;
       this.getLogger().debug(
@@ -401,7 +429,6 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
 
     try {
       const nonOAuthToken = await this.authResolver.resolveAuthentication({
-        settingsService: this.resolveSettingsService(),
         includeOAuth: false,
       });
       if (typeof nonOAuthToken === 'string' && nonOAuthToken.trim() !== '') {
@@ -441,6 +468,16 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
    * @requirement:REQ-SP4-002
    * Generate chat completion with per-call client instantiation.
    */
+  private resolveAdmittedTransport(
+    options: NormalizedGenerateChatOptions,
+  ): ReturnType<OpenAIProvider['resolveTransport']> {
+    return this.resolveTransport(
+      options.resolved.model,
+      options.resolved.baseURL,
+      options.invocation.ephemerals,
+    );
+  }
+
   protected override async *generateChatCompletionWithOptions(
     options: NormalizedGenerateChatOptions,
   ): AsyncIterableIterator<IContent> {
@@ -449,10 +486,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     // silently transported as an empty prompt.
     requireAssembledSystemInstruction(options.systemInstruction);
 
-    const model = options.resolved.model || this.getModel();
-    const baseURL = options.resolved.baseURL ?? this.baseProviderConfig.baseURL;
-
-    const decision = this.resolveTransport(model, baseURL);
+    const decision = this.resolveAdmittedTransport(options);
     const prepared = this.preparedPromptEnvelopes.get(
       options.promptEnvelopeTransportToken,
     );
@@ -477,7 +511,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
         return;
       }
       yield* executeOpenAIResponsesRequest(
-        options,
+        this.captureResponsesRequest(options),
         this.buildResponsesExecutorDeps(),
         prepared?.requestContext,
       );
@@ -497,7 +531,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       prepared?.protocol === 'openai-chat'
         ? prepared.mediaRequest
         : await resolveRequestMedia(
-            options.runtime,
+            this.captureRequestMedia(options),
             options.contents,
             options.invocation.signal,
           );
@@ -511,7 +545,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       const client = await this.getClient(effectiveOptions);
       const runtimeKey = resolveRuntimeKey(effectiveOptions);
       const logger = new DebugLogger('llxprt:provider:openai');
-      this.logChatTools(effectiveOptions, runtimeKey, logger);
+      logOpenAIChatTools(effectiveOptions, runtimeKey, logger);
 
       yield* this.generateChatCompletionImpl(
         effectiveOptions,
@@ -528,27 +562,6 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     }
   }
 
-  private logChatTools(
-    options: NormalizedGenerateChatOptions,
-    runtimeKey: string,
-    logger: DebugLogger,
-  ): void {
-    if (!logger.enabled) return;
-    const { tools } = options;
-    logger.debug(
-      () => '[OpenAIProvider] generateChatCompletion received tools:',
-      {
-        hasTools: !!tools,
-        toolsLength: tools?.length,
-        toolsType: typeof tools,
-        isArray: Array.isArray(tools),
-        firstToolName: tools?.[0]?.functionDeclarations?.[0]?.name,
-        toolsStructure: tools ? 'available' : 'undefined',
-        runtimeKey,
-      },
-    );
-  }
-
   /**
    * @plan:PLAN-20251023-STATELESS-HARDENING.P08
    * @requirement:REQ-SP4-003
@@ -556,8 +569,9 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
    */
   override getModelParams(): Record<string, unknown> | undefined {
     try {
-      const settingsService = this.resolveSettingsService();
-      const providerSettings = settingsService.getProviderSettings(this.name);
+      const providerSettings = readInvocationPolicyRecord(
+        this.captureOwnerPolicy()[this.name],
+      );
 
       return extractOpenAIModelParams(providerSettings);
     } catch (error) {
@@ -577,47 +591,17 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
 
   private logRequestContext(
     options: NormalizedGenerateChatOptions,
-    requestContext: {
-      model: string;
-      detectedFormat: string;
-      formattedTools: unknown[] | undefined;
-      streamingEnabled: boolean;
-      requestBody: OpenAI.Chat.ChatCompletionCreateParams;
-      messagesWithSystem: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
-    },
+    requestContext: Awaited<ReturnType<typeof prepareRequest>>,
     baseURL: string | undefined,
     logger: DebugLogger,
   ): void {
-    if (!logger.enabled) return;
-    const { metadata } = options;
-    const resolved = options.resolved;
-    logger.debug(() => `[OpenAIProvider] Resolved request context`, {
-      provider: this.name,
-      model: requestContext.model,
-      resolvedModel: resolved.model,
-      resolvedBaseUrl: resolved.baseURL,
-      authTokenPresent: Boolean(resolved.authToken),
-      messageCount: options.contents.length,
-      toolCount: options.tools?.length ?? 0,
-      metadataKeys: Object.keys(metadata),
-    });
-    logger.debug(() => `[OpenAIProvider] Sending chat request`, {
-      model: requestContext.model,
-      baseURL: baseURL ?? this.getBaseURL(),
-      streamingEnabled: requestContext.streamingEnabled,
-      toolCount: requestContext.formattedTools?.length ?? 0,
-      hasAuthToken: Boolean(resolved.authToken),
-      messageCount: requestContext.messagesWithSystem.length,
-    });
-    if ('tools' in requestContext.requestBody) {
-      logger.debug(() => `[OpenAIProvider] Exact tools being sent to API:`, {
-        toolCount: requestContext.requestBody.tools?.length,
-        toolNames: requestContext.requestBody.tools?.map((t) =>
-          'function' in t ? t.function.name : undefined,
-        ),
-        firstTool: requestContext.requestBody.tools?.[0],
-      });
-    }
+    logOpenAIRequestDiagnostics(
+      this.name,
+      options,
+      requestContext,
+      () => baseURL ?? this.getBaseURL(),
+      logger,
+    );
   }
 
   private async *dispatchResponse(
@@ -636,6 +620,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
         logger: options.logger,
         getBaseURL: () => this.getBaseURL(),
         reasoningFieldName: options.reasoningFieldName,
+        explicitOpenAIToolFormat: options.explicitOpenAIToolFormat,
         onRawTokenDelta: options.onRawTokenDelta,
       };
       yield* processStreamingResponse(
@@ -656,6 +641,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
         toolCallPipeline: this.toolCallPipeline,
         textToolParser: this.textToolParser,
         logger: options.logger,
+        explicitOpenAIToolFormat: options.explicitOpenAIToolFormat,
       };
       yield* handleNonStreamingResponse(
         options.response as OpenAI.Chat.Completions.ChatCompletion,
@@ -677,80 +663,31 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     logger: DebugLogger,
     mediaRequest: ResolvedMediaRequest,
   ): Promise<NormalizedGenerateChatOptions> {
-    const requestPolicy = resolveKimiProviderFileRequestPolicy(
+    return prepareKimiProviderFiles(
       options,
+      client,
+      logger,
+      mediaRequest,
       this.name,
-      readOpenAIMediaSupport(this.providerConfig?.providerSpecific),
       this.getMediaTransportCapabilities(),
-      client,
+      this.requestProviderFileBindings,
+      this.requestProviderFileLifecycle,
+      this.requestWorkspaceDirectory,
     );
-    if (requestPolicy === undefined) return options;
-
-    const lifecycle = requireRuntimeEntry(
-      options.invocation.runtimeId,
-    ).providerFileLifecycle;
-    await lifecycle.sweepExpired();
-    await lifecycle.retryDeletions();
-    const maintenance = lifecycle.snapshot();
-    if (maintenance.deletionFailures.length > 0) {
-      throw new Error(
-        `Kimi provider file maintenance failed for runtime ${options.invocation.runtimeId}; files=${maintenance.deletionFailures.map((failure) => failure.fileId).join(',')}`,
-      );
-    }
-
-    const { processKimiMedia } = await import('../kimi/kimiMediaProcessing.js');
-    const result = await processKimiMedia(
-      client,
-      options.contents,
-      kimiFileUploadCache,
-      {
-        allowFileUpload: requestPolicy.allowFileUpload,
-        allowVideo: requestPolicy.allowVideo,
-        lifecycle,
-        policy: requestPolicy.policy,
-        identity: requestPolicy.identity,
-        scopeId: requestPolicy.scopeId,
-        scopeKey: requestPolicy.scopeId,
-        registerLease: (lease) => {
-          mediaRequest.registerCleanup(() => lease.release());
-        },
-        persistReference: (contentId, reference) => {
-          const bindings = options.runtime?.providerFileBindings;
-          if (bindings === undefined) return Promise.resolve();
-          return bindings.bind(contentId, reference);
-        },
-        removePersistedReference: (contentId, reference) => {
-          const bindings = options.runtime?.providerFileBindings;
-          if (bindings === undefined) return Promise.resolve();
-          return bindings.unbind(contentId, reference);
-        },
-      },
-    );
-
-    if (result.contents === options.contents) return options;
-    logger.debug(
-      () =>
-        '[OpenAIProvider] Kimi file-upload pre-pass replaced media blocks with stable message references',
-    );
-    return { ...options, contents: result.contents };
   }
 
-  private async *generateChatCompletionImpl(
+  /**
+   * Use the context prepared for prompt projection, or prepare one now, and
+   * report any configured reasoning settings it leaves off the wire.
+   */
+  private async resolveChatRequestContext(
     options: NormalizedGenerateChatOptions,
-    toolFormatter: ToolFormatter,
     client: OpenAI,
     logger: DebugLogger,
     mediaRequest: ResolvedMediaRequest,
     preparedRequestContext?: Awaited<ReturnType<typeof prepareRequest>>,
-  ): AsyncGenerator<IContent, void, unknown> {
-    const abortSignal = options.metadata.abortSignal as AbortSignal | undefined;
-    const ephemeralSettings = (
-      options.invocation as { ephemerals?: Readonly<Record<string, unknown>> }
-    ).ephemerals;
-
+  ): Promise<Awaited<ReturnType<typeof prepareRequest>>> {
     const { prepareRequest } = await import('./OpenAIRequestPreparation.js');
-    const { executeApiRequest } = await import('./OpenAIApiExecution.js');
-    const { mergeInvocationHeaders } = await import('./OpenAIClientFactory.js');
 
     // Kimi media pre-pass: upload PDFs via the Files API and replace them
     // with file-id references so large documents stay out of the token budget.
@@ -770,16 +707,39 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       (await prepareRequest(
         effectiveOptions,
         this.getDefaultModel(),
-        effectiveOptions.config,
+        undefined,
         logger,
         this.name,
         this.getMediaTransportCapabilities(),
       ));
     registerOpenAIChatRequestCleanup(mediaRequest, requestContext);
+    this.droppedReasoning.announce(requestContext.droppedReasoningNotices);
+    return requestContext;
+  }
+
+  private async *generateChatCompletionImpl(
+    options: NormalizedGenerateChatOptions,
+    toolFormatter: ToolFormatter,
+    client: OpenAI,
+    logger: DebugLogger,
+    mediaRequest: ResolvedMediaRequest,
+    preparedRequestContext?: Awaited<ReturnType<typeof prepareRequest>>,
+  ): AsyncGenerator<IContent, void, unknown> {
+    const abortSignal = getRequestSignal(options);
+    const { executeApiRequest } = await import('./OpenAIApiExecution.js');
+    const { mergeInvocationHeaders } = await import('./OpenAIClientFactory.js');
+    const requestContext = await this.resolveChatRequestContext(
+      options,
+      client,
+      logger,
+      mediaRequest,
+      preparedRequestContext,
+    );
 
     const {
       model,
       detectedFormat,
+      explicitOpenAIToolFormat,
       formattedTools,
       streamingEnabled,
       requestBody,
@@ -791,7 +751,9 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
 
     const customHeaders = this.getCustomHeaders();
     const mergedHeaders = mergeInvocationHeaders(options, customHeaders);
-    const dumpMode = ephemeralSettings?.dumpcontext as DumpMode | undefined;
+    const dumpMode = options.invocation.ephemerals.dumpcontext as
+      | DumpMode
+      | undefined;
 
     const response = await executeApiRequest({
       client,
@@ -802,19 +764,21 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       baseURL,
       model,
       formattedTools,
+      detectedFormat,
       streamingEnabled,
+      attemptContext: readProviderAttemptContext(options),
+      retentionLimits: resolveDumpRetentionLimits(
+        options.invocation.ephemerals,
+      ),
       logger,
       getBaseURL: () => this.getBaseURL(),
     });
-
-    const reasoningFieldName = options.settings.get('reasoning.fieldName') as
-      | string
-      | undefined;
 
     yield* this.dispatchResponse({
       response,
       model,
       detectedFormat,
+      explicitOpenAIToolFormat,
       streamingEnabled,
       abortSignal,
       requestBody,
@@ -823,7 +787,7 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
       mergedHeaders,
       baseURL,
       logger,
-      reasoningFieldName,
+      reasoningFieldName: getReasoningFieldName(options.invocation),
       onRawTokenDelta: resolveRawTokenDeltaNotifier(options.metadata),
     });
   }
@@ -840,37 +804,45 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
     const useResponses = this.resolveTransport(
       normalized.resolved.model,
       normalized.resolved.baseURL ?? this.baseProviderConfig.baseURL,
-      normalized.settings,
+      normalized.invocation.ephemerals,
     ).useResponses;
+    const request = this.captureResponsesRequest(normalized);
     return prepareOpenAIPromptProjection({
       normalized,
       useResponses,
       store: this.preparedPromptEnvelopes,
-      responsesPdfEnabled: isResponsesPdfEnabled(normalized),
+      responsesPdfEnabled: isResponsesPdfEnabled(request),
       prepareResponses: () =>
         buildResponsesRequestContextForProjection(
-          normalized,
+          request,
           this.buildResponsesExecutorDeps(),
         ),
       prepareChat: () =>
-        prepareOpenAIChatProjection(normalized, {
-          readMediaSupport: () =>
-            readOpenAIMediaSupport(this.providerConfig?.providerSpecific),
-          getClient: (clientOptions) => this.getClient(clientOptions),
-          resolveAuthToken: (authOptions) =>
-            this.resolveProjectionAuthToken(authOptions),
-          processMedia: (preparedOptions, client, logger, mediaRequest) =>
-            this.maybeProcessKimiMedia(
-              preparedOptions,
-              client,
-              logger,
-              mediaRequest,
-            ),
-          logger: this.getLogger(),
-          defaultModel: this.getDefaultModel(),
-          providerName: this.name,
-          mediaTransportCapabilities: this.getMediaTransportCapabilities(),
-        }),
+        prepareOpenAIChatProjection(
+          normalized,
+          {
+            readMediaSupport: () =>
+              readOpenAIMediaSupport(
+                normalized.invocation.providerDefaults.providerSpecific,
+              ),
+            getClient: (clientOptions) => this.getClient(clientOptions),
+            resolveAuthToken: (authOptions) =>
+              this.resolveProjectionAuthToken(authOptions),
+            processMedia: (preparedOptions, client, logger, mediaRequest) =>
+              this.maybeProcessKimiMedia(
+                preparedOptions,
+                client,
+                logger,
+                mediaRequest,
+              ),
+            logger: this.getLogger(),
+            defaultModel: this.getDefaultModel(),
+            providerName: this.name,
+            mediaTransportCapabilities: this.getMediaTransportCapabilities(),
+          },
+          this.requestMediaResolver,
+          this.requestMediaBudgetBytes,
+        ),
       collectUnsupported: (preparedOptions, supports) =>
         collectUnsupportedMedia(preparedOptions.contents, supports),
     });
@@ -878,9 +850,16 @@ export class OpenAIProvider extends BaseProvider implements IProvider {
 
   override getToolFormat(): string {
     const modelName = this.getModel() || this.getDefaultModel();
-    const settings = this.resolveSettingsService();
+    const settings = readInvocationPolicyRecord(
+      this.captureOwnerPolicy()[this.name],
+    );
     const logger = new DebugLogger('llxprt:provider:openai');
-    const format = resolveToolFormat(modelName, this.name, settings, logger);
+    const format = resolveToolFormat(
+      modelName,
+      this.name,
+      settings.toolFormat,
+      logger,
+    );
     logger.debug(() => `getToolFormat() called, returning: ${format}`, {
       provider: this.name,
       model: this.getModel(),

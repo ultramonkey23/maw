@@ -16,21 +16,20 @@
  */
 
 import {
-  interactiveAuthCoordinator,
+  type InteractiveAuthCoordinator,
   InteractiveAuthCancelledError,
   InteractiveAuthError,
   type InteractiveAuthChallenge,
   type InteractiveAuthOutcome,
   type InteractiveAuthReason,
 } from './interactive-auth-coordinator.js';
-import { oauthRuntimeBridge } from './runtime-accessor-bridge.js';
 import { rethrowIfStoreOutage } from './token-store-outage.js';
 import type { TokenStore } from './types.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
-import {
-  getActiveRuntimeIdentity,
-  type RuntimeKind,
-} from '../runtime/active-runtime-identity.js';
+import type {
+  ProviderRuntimeContext,
+  RuntimeKind,
+} from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 
 const logger = new DebugLogger('llxprt:oauth:interactive-auth-request');
 
@@ -65,10 +64,23 @@ export async function classifyInteractiveAuthReason(
   }
 }
 
+export function requiresInteractiveAuthentication(
+  coordinator: Pick<InteractiveAuthCoordinator, 'hasHost'>,
+  runtimeKind: RuntimeKind | undefined,
+): boolean {
+  return (
+    runtimeKind === 'agent' ||
+    runtimeKind === 'subagent' ||
+    coordinator.hasHost()
+  );
+}
+
 function buildInteractiveAuthRequester(
   runtimeKind: RuntimeKind | undefined,
+  identity:
+    | Pick<ProviderRuntimeContext, 'runtimeId' | 'runtimeKind'>
+    | undefined,
 ): InteractiveAuthChallenge['requester'] {
-  const identity = getActiveRuntimeIdentity();
   const runtimeId =
     identity !== undefined && identity.runtimeKind === runtimeKind
       ? identity.runtimeId
@@ -122,20 +134,27 @@ function assertInteractiveAuthSucceeded(
  * InteractiveAuthUnavailableError when no interactive host is bound.
  */
 export async function requestInteractiveAuthentication(
+  coordinator: Pick<InteractiveAuthCoordinator, 'requestAuth'>,
   providerName: string,
   bucket: string,
   runtimeKind: RuntimeKind | undefined,
   reason: InteractiveAuthReason,
+  timeoutMs: unknown,
+  identity:
+    | Pick<ProviderRuntimeContext, 'runtimeId' | 'runtimeKind'>
+    | undefined,
+  signal?: AbortSignal,
 ): Promise<void> {
   const challenge: InteractiveAuthChallenge = {
     provider: providerName,
     bucket,
-    requester: buildInteractiveAuthRequester(runtimeKind),
+    requester: buildInteractiveAuthRequester(runtimeKind, identity),
     reason,
     correlationId: crypto.randomUUID(),
   };
-  const outcome = await interactiveAuthCoordinator.requestAuth(challenge, {
-    timeoutMs: oauthRuntimeBridge.getInteractiveAuthTimeoutMs(),
+  const outcome = await coordinator.requestAuth(challenge, {
+    timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : undefined,
+    signal,
   });
   assertInteractiveAuthSucceeded(outcome, providerName, bucket);
 }

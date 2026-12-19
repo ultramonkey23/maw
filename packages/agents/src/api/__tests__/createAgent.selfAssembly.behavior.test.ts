@@ -1,52 +1,44 @@
+import { WorkspaceLspOwner } from '@vybestack/llxprt-code-core/lsp/workspace-lsp-owner.js';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-
-/**
- * @plan:ISSUE-3222
- * @requirement:REQ-3222-AC1
- *
- * Behavioral suite for issue #3222: createAgent must be the self-contained,
- * agent-owned runtime assembly path. This test process never imports any CLI
- * module and never registers anything globally, so every shipped-tool and
- * cleanup behavior asserted here must be provided by createAgent itself.
- *
- * RED basis (main @ 5bedbd238): createAgent supplies agentClientFactory and
- * toolSchedulerFactory itself but NOT taskToolRegistration — TaskTool
- * availability silently depends on the CLI having registered factories into
- * the providers package-global seam first. In this process that seam is empty,
- * so the shipped task tool is absent from the agent's tool surface and a
- * failed activation leaks the isolated runtime handle.
- */
+import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 
 import { describe, it, expect, vi } from 'bun:test';
 import * as fc from 'fast-check';
-import { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import {
-  disposeCliRuntime,
-  getCliRuntimeServices,
-  runWithRuntimeScope,
-} from '@vybestack/llxprt-code-providers/runtime.js';
+import { join } from 'node:path';
+import { SessionMediaOwner } from '@vybestack/llxprt-code-core/storage/session-media-owner.js';
+import * as fs from 'node:fs/promises';
 import {
   buildAgent,
+  createAgent,
+  drain,
+  isDoneEvent,
+  isToolResultEvent,
+  respondToFirstConfirmation,
+  ToolConfirmationOutcome,
   ASYNC_PROPERTY_TIMEOUT_MS,
+  tempRoot,
 } from './helpers/agentHarness.js';
 import { nonBlankStringArbitrary } from './helpers/fastCheckArbitraries.js';
+import { useOwnedCredentials } from './helpers/owned-credential-fixture.js';
 
-/** Forces a deterministic fatal activation failure AFTER the isolated runtime exists. */
 const failingActivation = {
   provider: 'definitely-not-a-registered-provider',
   providerSwitchPolicy: 'strict',
-} as const;
+} satisfies NonNullable<Parameters<typeof buildAgent>[1]>['activation'];
 
-describe('createAgent self-contained assembly @plan:ISSUE-3222 @requirement:REQ-3222-AC1', () => {
-  it('T1 registers the shipped task tool observable through the public tool surface without any CLI composition root @requirement:REQ-3222-AC1 @scenario:no-cli-import @given:createAgent driven in a process that never imported a CLI module or registered factories globally @when:the agent is constructed @then:agent.tools.list() contains an entry named "task" whose handle resolves through agent.tools.get("task")', async () => {
-    const { agent, cleanup } = await buildAgent('plain-text.jsonl');
+describe('createAgent self-contained assembly', () => {
+  const credentials = useOwnedCredentials();
+
+  it('registers the shipped task tool without importing CLI composition', async () => {
+    const { agent, cleanup } = await buildAgent('plain-text.jsonl', {
+      credentialAuthority: credentials().authority,
+    });
     try {
-      const names = agent.tools.list().map((tool) => tool.name);
-      expect(names).toContain('task');
+      expect(agent.tools.list().map((tool) => tool.name)).toContain('task');
       expect(agent.tools.get('task')).toBeDefined();
     } finally {
       await cleanup();
@@ -54,19 +46,20 @@ describe('createAgent self-contained assembly @plan:ISSUE-3222 @requirement:REQ-
   });
 
   it(
-    'T1-PROP for any sessionId the shipped task tool is present and enabled @requirement:REQ-3222-AC1 @scenario:no-cli-import @given:an arbitrary non-blank sessionId @when:createAgent runs @then:the tool surface lists "task" as enabled',
+    'enables the shipped task tool for arbitrary session labels',
     async () => {
       await fc.assert(
         fc.asyncProperty(nonBlankStringArbitrary, async (sessionId) => {
           const { agent, cleanup } = await buildAgent('plain-text.jsonl', {
+            credentialAuthority: credentials().authority,
             sessionId,
           });
           try {
-            const taskEntry = agent.tools
+            const task = agent.tools
               .list()
               .find((tool) => tool.name === 'task');
-            expect(taskEntry).toBeDefined();
-            expect(taskEntry?.enabled).toBe(true);
+            expect(task).toBeDefined();
+            expect(task?.enabled).toBe(true);
           } finally {
             await cleanup();
           }
@@ -77,201 +70,246 @@ describe('createAgent self-contained assembly @plan:ISSUE-3222 @requirement:REQ-
     ASYNC_PROPERTY_TIMEOUT_MS,
   );
 
-  it('T5 a post-assembly activation failure cleans up the isolated runtime handle and surfaces the original error @requirement:REQ-3222-AC5 @scenario:activation-failure @given:createAgent with a strict activation intent naming a provider that is not registered (fails AFTER the isolated runtime exists) @when:createAgent rejects @then:the error names the activation failure and the runtime registry no longer resolves services for that runtimeId', async () => {
-    const runtimeId = 'issue3222-createagent-failure-cleanup';
+  it('releases the failed explicit owner while a same-label sibling remains usable', async () => {
+    const sessionId = 'issue3222-failure-same-label';
+    const sibling = await buildAgent('plain-text.jsonl', {
+      credentialAuthority: credentials().authority,
+      sessionId,
+    });
+    sibling.agent.setModelParam('temperature', 0.37);
+    const disposed: SessionMediaOwner[] = [];
+    const realDispose = SessionMediaOwner.prototype.dispose;
+    const observation = vi
+      .spyOn(SessionMediaOwner.prototype, 'dispose')
+      .mockImplementation(async function (
+        this: SessionMediaOwner,
+      ): Promise<void> {
+        await realDispose.call(this);
+        disposed.push(this);
+      });
+    try {
+      expect(credentials().snapshot()).toStrictEqual([0]);
+      expect(await credentials().listProviders(0)).toStrictEqual([]);
+      await expect(
+        buildAgent('plain-text.jsonl', {
+          credentialAuthority: credentials().authority,
+          sessionId,
+          activation: failingActivation,
+        }),
+      ).rejects.toThrow('createAgent activation failed');
+      expect(disposed).toHaveLength(1);
+      await expect(disposed[0].store.getStoredByteLength()).rejects.toThrow(
+        /closed/i,
+      );
+      expect(credentials().snapshot()).toStrictEqual([0, 1]);
+      expect(await credentials().listProviders(0)).toStrictEqual([]);
+      await credentials().saveToken(0, 'codex', {
+        access_token: 'surviving-owner-access',
+        refresh_token: 'surviving-owner-refresh',
+        token_type: 'Bearer',
+        expiry: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const auth = await sibling.agent.auth.detailedStatus('codex');
+      expect(auth.authenticated).toBe(true);
+      expect(auth.expiry).toBeGreaterThan(Date.now() / 1000);
+      expect(sibling.agent.getProvider()).toBe('fake');
+      expect(sibling.agent.getModel()).toBe('fake-model');
+      expect(sibling.agent.captureProfile().modelParams).toMatchObject({
+        temperature: 0.37,
+      });
+      expect(await sibling.agent.generate('Respond locally')).toBe(
+        'a plain text reply',
+      );
+    } finally {
+      await sibling.cleanup();
+      observation.mockRestore();
+    }
+    expect(credentials().snapshot()).toStrictEqual([1, 1]);
+  });
+
+  it('preserves activation and disposal errors while still shutting down the owned LSP client', async () => {
+    const injected = new Error('issue3222 media directory cleanup failure');
+    const media = new SessionMediaOwner(tempRoot, 1024 * 1024);
+    const realRm = fs.rm;
+    const removal = vi
+      .spyOn(fs, 'rm')
+      .mockImplementation(async (path, options) => {
+        if (path === media.store.rootDirectory) throw injected;
+        await realRm(path, options);
+      });
+    const lspRoot = new WorkspaceLspOwner(
+      { servers: [] },
+      process.cwd(),
+      () => true,
+    );
+    try {
+      let rejection: unknown;
+      try {
+        await buildAgent('plain-text.jsonl', {
+          credentialAuthority: credentials().authority,
+          sessionId: 'issue3222-cleanup-errors',
+          activation: failingActivation,
+          mediaOwner: media,
+          lsp: true,
+          lspOwner: lspRoot,
+          lspOwnership: 'agent',
+        });
+      } catch (error) {
+        rejection = error;
+      }
+      expect(rejection).toBeInstanceOf(AggregateError);
+      if (!(rejection instanceof AggregateError))
+        throw new Error('Expected aggregate');
+      expect(rejection.message).toBe('createAgent bootstrap cleanup failed');
+      expect(rejection.errors).toHaveLength(2);
+      expect(rejection.errors).toContain(injected);
+      expect(
+        rejection.errors.some(
+          (error: unknown) =>
+            error instanceof Error &&
+            error.message.includes('createAgent activation failed') &&
+            error.message.includes(failingActivation.provider),
+        ),
+      ).toBe(true);
+      expect(credentials().snapshot()).toStrictEqual([1]);
+      await expect(media.store.getStoredByteLength()).rejects.toThrow(
+        /closed/i,
+      );
+      await expect(lspRoot.inspection.read()).rejects.toThrow('stopped');
+    } finally {
+      removal.mockRestore();
+      await realRm(media.store.rootDirectory, { recursive: true, force: true });
+      await lspRoot.dispose();
+    }
+  });
+
+  it('retires failed media once while successful media remains usable', async () => {
+    const disposed: SessionMediaOwner[] = [];
+    const realDispose = SessionMediaOwner.prototype.dispose;
+    const disposer = vi
+      .spyOn(SessionMediaOwner.prototype, 'dispose')
+      .mockImplementation(async function (
+        this: SessionMediaOwner,
+      ): Promise<void> {
+        await realDispose.call(this);
+        disposed.push(this);
+      });
     try {
       await expect(
         buildAgent('plain-text.jsonl', {
-          sessionId: runtimeId,
+          credentialAuthority: credentials().authority,
+          sessionId: 'issue3222-disposed-owner',
           activation: failingActivation,
         }),
-      ).rejects.toThrow(/createAgent activation failed/);
-
-      // The registry refuses the torn-down runtimeId: getCliRuntimeServices()
-      // resolves identity first and resolveActiveRuntimeIdentity() throws the
-      // deterministic stale-scope message for it (plain substring, no regex).
-      let registryError: unknown;
-      try {
-        runWithRuntimeScope({ runtimeId, metadata: {} }, () =>
-          getCliRuntimeServices(),
-        );
-      } catch (error) {
-        registryError = error;
-      }
-      expect(registryError).toBeInstanceOf(Error);
-      if (!(registryError instanceof Error)) {
-        throw new Error(`expected Error, got: ${String(registryError)}`);
-      }
-      expect(registryError.message).toContain(
-        `Active runtime scope '${runtimeId}' is not registered`,
-      );
-    } finally {
-      await disposeCliRuntime(runtimeId);
-    }
-  });
-
-  // The cleanupFailedRuntimeBootstrap contract: when a cleanup step ALSO
-  // fails, the rejection is an AggregateError of [primaryError,
-  // ...cleanupErrors] — neither the activation error nor the cleanup error
-  // is swallowed — and the remaining cleanup steps still run (they are
-  // siblings, not a short-circuited chain). Fault injection uses the same
-  // Config.prototype seam as the LSP test below: the FIRST dispose call
-  // (the failure-path teardown of the agent-owned Config) rejects once.
-  it('T5-surface a failing cleanup step surfaces an AggregateError preserving both errors while later cleanup steps still run @requirement:REQ-3222-AC5 @scenario:cleanup-also-fails @given:a createAgent activation failure whose agent-owned Config.dispose is fault-injected to reject once @when:createAgent rejects @then:the rejection is an AggregateError with the source message whose errors carry the original activation error and the injected cleanup error by identity, and the LSP shutdown cleanup step STILL ran after the dispose failure', async () => {
-    const runtimeId = 'issue3222-createagent-failure-surface';
-    const injectedCleanupError = new Error(
-      'issue3222 injected Config.dispose cleanup failure',
-    );
-    const disposeSpy = vi
-      .spyOn(Config.prototype, 'dispose')
-      .mockRejectedValueOnce(injectedCleanupError);
-    const lspShutdownSpy = vi.spyOn(Config.prototype, 'shutdownLspService');
-    try {
-      let rejection: unknown;
-      try {
-        await buildAgent('plain-text.jsonl', {
-          sessionId: runtimeId,
-          activation: failingActivation,
-        });
-      } catch (error) {
-        rejection = error;
-      }
-
-      expect(rejection).toBeInstanceOf(AggregateError);
-      if (!(rejection instanceof AggregateError)) {
-        throw new Error(`expected AggregateError, got: ${String(rejection)}`);
-      }
-      expect(rejection.errors).toHaveLength(2);
-      expect(rejection.message).toBe(
-        'createAgent bootstrap failed and isolated runtime cleanup also failed',
-      );
-      // The ORIGINAL activation error is preserved, not substituted by the
-      // cleanup error. It is constructed inside createAgent (not by this
-      // test), so membership is proven by plain substring presence; together
-      // with the identity-pinned injectedCleanupError and the length-2 shape
-      // this still pins the exact two-error membership.
-      expect(
-        rejection.errors.some(
-          (error: unknown): error is Error =>
-            error instanceof Error &&
-            error.message.includes('createAgent activation failed') &&
-            error.message.includes('definitely-not-a-registered-provider'),
-        ),
-      ).toBe(true);
-      // The injected cleanup error is preserved BY IDENTITY.
-      expect(rejection.errors).toContain(injectedCleanupError);
-      // The cleanup step AFTER the injected failure still ran.
-      expect(lspShutdownSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      disposeSpy.mockRestore();
-      lspShutdownSpy.mockRestore();
-      await disposeCliRuntime(runtimeId);
-    }
-  });
-
-  // The agent-owned Config disposal that this scenario exercises is asserted
-  // in core's in-package suite (runtime/__tests__/AgentRuntimeState.configDispose.test.ts):
-  // Config.dispose() releases the runtime-state subscription held by the
-  // constructed AgentClient. Observable here through the public surface: the
-  // original bootstrap error still surfaces after config.initialize() ran
-  // (the client, MCP discovery and extensions were started and had to be
-  // torn down before the rejection propagated), and the agent-owned Config
-  // is disposed EXACTLY once by the failure cleanup (the isolated handle's
-  // own cleanup does not dispose the Config, so a count of 1 pins
-  // cleanupFailedRuntimeBootstrap as the disposer).
-  it('T6 a post-initialize activation failure disposes the agent-owned Config exactly once and still surfaces the original error @requirement:REQ-3222-AC5 @scenario:activation-failure-post-initialize @given:createAgent with a strict activation intent that fails AFTER config.initialize() ran, observed through a call-through dispose spy on Config @when:createAgent rejects @then:the rejection names the activation failure and its underlying provider-not-found cause, the agent-owned Config was disposed exactly once, and a successful control build disposes nothing during construction', async () => {
-    const runtimeId = 'issue3222-createagent-failure-config-dispose';
-    const disposeSpy = vi.spyOn(Config.prototype, 'dispose');
-    try {
-      let rejection: unknown;
-      try {
-        await buildAgent('plain-text.jsonl', {
-          sessionId: runtimeId,
-          activation: failingActivation,
-        });
-      } catch (error) {
-        rejection = error;
-      }
-      expect(rejection).toBeInstanceOf(Error);
-      if (!(rejection instanceof Error)) {
-        throw new Error(`expected Error, got: ${String(rejection)}`);
-      }
-      // The original activation error surfaces directly (not wrapped or
-      // substituted): the createAgent prefix and the underlying
-      // provider-not-found name are both in the SAME message (plain
-      // substring checks, no regex).
-      expect(rejection.message).toContain('createAgent activation failed');
-      expect(rejection.message).toContain(
-        'definitely-not-a-registered-provider',
-      );
-
-      expect(disposeSpy).toHaveBeenCalledTimes(1);
-
-      // Success-path control: a build that SUCCEEDS must not dispose its
-      // Config during construction (disposal belongs to the caller's
-      // agent.dispose()), so the count stays at the single failure-path
-      // call — dispose-on-build is failure-cleanup behavior, not a
-      // construction artifact.
+      ).rejects.toThrow(failingActivation.provider);
+      expect(disposed).toHaveLength(1);
+      const failedConfig = disposed[0];
       const control = await buildAgent('plain-text.jsonl', {
-        sessionId: 'issue3222-createagent-success-control',
+        credentialAuthority: credentials().authority,
       });
       try {
-        expect(disposeSpy).toHaveBeenCalledTimes(1);
+        expect(disposed).toHaveLength(1);
+        expect(credentials().snapshot()).toStrictEqual([1, 0]);
+        expect(await control.agent.generate('Retain control owner')).toBe(
+          'a plain text reply',
+        );
       } finally {
         await control.cleanup();
       }
+      expect(disposed).toHaveLength(2);
+      expect(disposed[0]).toBe(failedConfig);
+      await expect(disposed[1].store.getStoredByteLength()).rejects.toThrow(
+        /closed/i,
+      );
+      expect(credentials().snapshot()).toStrictEqual([1, 1]);
     } finally {
-      disposeSpy.mockRestore();
-      await disposeCliRuntime(runtimeId);
+      disposer.mockRestore();
     }
   });
 
-  // Review finding on #3222: Config.dispose() does NOT shut down the LSP
-  // service (agentImpl.dispose wires that separately for agent-owned Configs),
-  // so a bootstrap that failed AFTER config.initialize() started LSP but
-  // BEFORE the facade exists had no owner left to release it — the caller
-  // gets a rejection with no Agent to dispose and the LSP service leaks.
-  it('T7 a post-initialize activation failure releases the LSP service the agent-owned Config started: the shutdown ran and the service client is gone @requirement:REQ-3222-AC5 @scenario:activation-failure-lsp-leak @given:createAgent with LSP enabled and a strict activation intent that fails AFTER config.initialize() started LSP @when:createAgent rejects @then:shutdownLspService ran exactly once on the owned Config before the rejection resolves (no facade exists to do it), the service client initialize() constructed was DEFINED before that shutdown, and the owned Config public LSP state shows the client actually cleared afterwards', async () => {
-    const runtimeId = 'issue3222-createagent-failure-lsp-shutdown';
-    // The Config is constructed inside createAgent, so its state is observed
-    // at the prototype seam (the same seam subagent-test-helpers uses to
-    // spy on Config behavior). The spy CALLS THROUGH so the real shutdown
-    // still releases the started service; recording the public
-    // getLspServiceClient() state on the receiver around that call makes the
-    // teardown independently observable, beyond the method call count.
-    let clientBeforeShutdown: ReturnType<Config['getLspServiceClient']>;
-    let clientAfterShutdown: ReturnType<Config['getLspServiceClient']>;
-    const realShutdownLspService = Config.prototype.shutdownLspService;
-    const lspShutdownSpy = vi
-      .spyOn(Config.prototype, 'shutdownLspService')
-      .mockImplementation(async function (this: Config) {
-        clientBeforeShutdown = this.getLspServiceClient();
-        await realShutdownLspService.call(this);
-        clientAfterShutdown = this.getLspServiceClient();
-      });
+  it('clears the initialized LSP client before rejecting a failed activation', async () => {
+    const lspRoot = new WorkspaceLspOwner(
+      { servers: [] },
+      process.cwd(),
+      () => true,
+    );
     try {
-      await expect(
+      // Await the outcome first: Bun 1.4 evaluates expect(...).rejects on a
+      // pending promise in a nested event loop that starves the LSP child's
+      // pipe I/O, so the real MCP request times out.
+      const [outcome] = await Promise.allSettled([
         buildAgent('plain-text.jsonl', {
-          sessionId: runtimeId,
+          credentialAuthority: credentials().authority,
+          sessionId: 'issue3222-lsp-owner',
           activation: failingActivation,
           lsp: true,
+          lspOwner: lspRoot,
+          lspOwnership: 'agent',
         }),
-      ).rejects.toThrow(/createAgent activation failed/);
-
-      expect(lspShutdownSpy).toHaveBeenCalledTimes(1);
-      // Non-vacuous state change: initialize() CONSTRUCTED a service client
-      // (LspServiceClient.start() reports failure through disable() rather
-      // than throwing, so under lsp:true the client is always set before
-      // the shutdown runs).
-      expect(clientBeforeShutdown).toBeDefined();
-      // shutdownLsp is the only path that clears _lspState.lspServiceClient
-      // (Config.dispose() does not touch LSP state), so an undefined client
-      // here proves the service was actually released by the call-through
-      // shutdown — not merely that the method was invoked.
-      expect(clientAfterShutdown).toBeUndefined();
+      ]);
+      expect(outcome.status).toBe('rejected');
+      expect(() => {
+        throw (outcome as PromiseRejectedResult).reason;
+      }).toThrow('createAgent activation failed');
+      expect(credentials().snapshot()).toStrictEqual([1]);
+      await expect(lspRoot.inspection.read()).rejects.toThrow('stopped');
     } finally {
-      lspShutdownSpy.mockRestore();
-      await disposeCliRuntime(runtimeId);
+      await lspRoot.dispose();
     }
+  });
+});
+
+describe('created policy failure lifetime', () => {
+  const credentials = useOwnedCredentials();
+
+  it('closes the exact decision bus when runtime activation fails before MCP assembly', async () => {
+    const closedBuses: MessageBus[] = [];
+    const cancel = MessageBus.prototype.cancelPendingConfirmations;
+    const observation = vi
+      .spyOn(MessageBus.prototype, 'cancelPendingConfirmations')
+      .mockImplementation(function (this: MessageBus): void {
+        cancel.call(this);
+        closedBuses.push(this);
+      });
+    const previous = process.env.LLXPRT_FAKE_RESPONSES;
+    process.env.LLXPRT_FAKE_RESPONSES = join(
+      tempRoot,
+      'missing-provider-responses.jsonl',
+    );
+    try {
+      await expect(
+        createAgent({
+          credentialAuthority: credentials().authority,
+          provider: 'fake',
+          model: 'fake-model',
+          workingDir: tempRoot,
+        }),
+      ).rejects.toThrow('ENOENT');
+      expect(closedBuses).toHaveLength(1);
+      expect(credentials().snapshot()).toStrictEqual([1]);
+      expect(() => closedBuses[0].evaluate('write_file', {})).toThrow(
+        /disposed/,
+      );
+    } finally {
+      observation.mockRestore();
+      if (previous === undefined) delete process.env.LLXPRT_FAKE_RESPONSES;
+      else process.env.LLXPRT_FAKE_RESPONSES = previous;
+    }
+    const control = await buildAgent('tool-call-then-answer.jsonl', {
+      credentialAuthority: credentials().authority,
+    });
+    const responder = respondToFirstConfirmation(
+      control.agent,
+      ToolConfirmationOutcome.ProceedOnce,
+    );
+    try {
+      const events = await drain(control.agent.stream('run the tool'));
+      expect(events.filter(isToolResultEvent)).toHaveLength(1);
+      expect(events.filter(isDoneEvent)).toHaveLength(1);
+    } finally {
+      responder.unsubscribe();
+      await control.cleanup();
+    }
+    expect(credentials().snapshot()).toStrictEqual([1, 1]);
   });
 });

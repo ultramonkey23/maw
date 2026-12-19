@@ -1,3 +1,6 @@
+import { createChatPolicyFixture } from './__tests__/session-policy-fixture.js';
+import { createTurnCitationPolicy } from './__tests__/session-policy-fixture.js';
+import { createTurnStreamPolicy } from './__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Google LLC
@@ -68,23 +71,17 @@ function buildTurn(
   turn: Turn;
   mockChatInstance: MockedChatInstance;
 } {
-  const mockGetConfig = vi.fn().mockReturnValue({
-    getSettingsService: () => ({ get: () => undefined }),
-    getEphemeralSetting: (key: string) => {
-      if (key === 'stream-first-response-timeout-ms') {
-        return firstResponseMs;
-      }
-      if (key === 'stream-idle-timeout-ms') {
-        return idleMs;
-      }
-      return undefined;
-    },
+  const mockGetConfig = createTurnStreamPolicy({
+    'stream-first-response-timeout-ms': firstResponseMs,
+    'stream-idle-timeout-ms': idleMs,
   });
 
   const mockChatInstance = {
+    ...createChatPolicyFixture(),
     sendMessageStream: mockSendMessageStream,
     getHistory: mockGetHistory,
-    getConfig: mockGetConfig,
+    shouldShowCitations: createTurnCitationPolicy(),
+    getStreamTimeoutPolicy: mockGetConfig,
     getResolvedBaseUrl: () => undefined,
   } as unknown as MockedChatInstance;
 
@@ -159,40 +156,28 @@ describe('Turn - first-response timeout (issue #2379)', () => {
     process.env = originalEnv;
   });
 
-  it('DEFAULT-ON regression: with NO first-response setting/env, a stream whose first .next() never resolves yields terminal StreamIdleTimeout after DEFAULT_STREAM_FIRST_RESPONSE_TIMEOUT_MS', async () => {
-    // buildTurn() with NO args: first-response returns undefined → resolver falls to default 300000
+  it('default-disabled (issue #4092): with NO first-response setting/env, a stream whose first .next() never resolves is not interrupted by a timeout', async () => {
+    // buildTurn() with NO args: first-response returns undefined → resolver falls to the -1 default
+    expect(DEFAULT_STREAM_FIRST_RESPONSE_TIMEOUT_MS).toBeLessThanOrEqual(0);
     const { turn } = buildTurn();
 
     mockSendMessageStream.mockResolvedValue(createStreamWithStalledFirstNext());
 
-    const { events, runPromise } = startRun(turn);
+    const { events } = startRun(turn);
 
-    // Before the default timeout: no events, generator still pending.
-    await advanceTimersByTimeAsync(
-      DEFAULT_STREAM_FIRST_RESPONSE_TIMEOUT_MS - 1,
-    );
-    // Let the event loop settle so the consumer processes any pending state.
+    // Well past the former 5-minute default: still no events, no timeout.
+    await advanceTimersByTimeAsync(10 * 60 * 1000);
     await flushEventLoop();
-    expect(events).toHaveLength(0);
-
-    // Advance past the default first-response timeout (300000ms). Drain all
-    // pending timers/microtasks so the rejection deterministically propagates
-    // through handleRunError before we await the consumer loop.
-    await advanceTimersByTimeAsync(2);
     await runAllTimersAsync();
-    await runPromise;
+    await flushEventLoop();
 
-    const timeoutEvent = events.find(
-      (e) => e.type === AgentEventType.StreamIdleTimeout,
-    );
-    expect(timeoutEvent).toBeDefined();
-    expect(events.some((e) => e.type === AgentEventType.Error)).toBe(false);
+    expect(events).toHaveLength(0);
   });
 
-  it('DEFAULT-ON regression (real-timer failsafe): never-resolving first .next() surfaces StreamIdleTimeout under the failsafe deadline', async () => {
+  it('env-override (real-timer failsafe): never-resolving first .next() surfaces StreamIdleTimeout under the failsafe deadline', async () => {
     vi.useRealTimers();
     // Use a tiny env override so the real-timer test finishes quickly while
-    // still proving the DEFAULT-ON path fires (no ephemeral setting needed).
+    // still proving the env var arms the watchdog (no ephemeral setting needed).
     process.env.LLXPRT_STREAM_FIRST_RESPONSE_TIMEOUT_MS = '50';
     const { turn } = buildTurn();
 
@@ -365,10 +350,14 @@ describe('Turn - first-response timeout (issue #2379)', () => {
     const { turn } = buildTurn(20);
     const settings = new SettingsService();
     const providerConfig = createRuntimeConfigStub(settings);
-    const providerManager = new ProviderManager({
-      settingsService: settings,
-      config: providerConfig,
-    });
+    const providerManager = new ProviderManager(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      settings,
+      providerConfig,
+    );
     providerManager.getProviderByName = (name: string) =>
       name === 'delegate' ? delegate : undefined;
     let transports = 0;

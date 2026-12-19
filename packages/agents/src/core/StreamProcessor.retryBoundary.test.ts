@@ -1,9 +1,11 @@
+import { createSessionPolicyFixture } from './__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { buildRuntimeContext } from './streamRequestHelpers.js';
 /**
  * Behavioral tests for StreamProcessor stream retry boundary fix.
  * Verifies that first chunk consumption happens inside retryWithBackoff.
@@ -11,8 +13,12 @@
  * @issue #1750 — Stream retry boundary
  */
 
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { createRuntimeConfigStub } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
 import { describe, it, expect, vi, beforeEach } from 'bun:test';
 import { StreamProcessor } from './StreamProcessor.js';
+import { RefusalStreamAudit } from '../refusal/refusalStreamAudit.js';
+import { RefusalDumpPairing } from './refusalDumpPairing.js';
 import { EmptyStreamError } from '@vybestack/llxprt-code-core/core/chatSessionTypes.js';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { ModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
@@ -72,6 +78,7 @@ describe('StreamProcessor._buildAndSendStreamRequest — stream retry boundary (
     processor = Object.create(StreamProcessor.prototype);
 
     const mockRuntimeContext = {
+      ...createSessionPolicyFixture(),
       state: {
         model: 'test-model',
         baseUrl: 'https://test.example.com',
@@ -80,10 +87,6 @@ describe('StreamProcessor._buildAndSendStreamRequest — stream retry boundary (
         provider: 'test-provider',
       },
       providerRuntime: {
-        config: {
-          getEnableHooks: () => false,
-          getHookSystem: () => null,
-        },
         runtimeId: 'test-runtime',
       },
       ephemerals: {
@@ -127,17 +130,17 @@ describe('StreamProcessor._buildAndSendStreamRequest — stream retry boundary (
     };
 
     const mockProviderRuntimeBuilder = () => ({
-      config: {
+      config: createRuntimeConfigStub(new SettingsService(), {
         getEnableHooks: () => false,
         getHookSystem: () => null,
         getUserMemory: () => undefined,
-      },
-      settingsService: {},
+      }),
+      settingsService: new SettingsService(),
       metadata: {},
     });
 
     Object.assign(processor, {
-      runtimeContext: mockRuntimeContext,
+      ports: mockRuntimeContext,
       compressionHandler: mockCompressionHandler,
       conversationManager: mockConversationManager,
       historyService: mockHistoryService,
@@ -145,6 +148,9 @@ describe('StreamProcessor._buildAndSendStreamRequest — stream retry boundary (
       providerRuntimeBuilder: mockProviderRuntimeBuilder,
       generationConfig: {},
       turnIdByPromptId: new Map<string, string>(),
+      refusalDumpPairing: new RefusalDumpPairing(() => 0),
+      refusalStreamAudit: new RefusalStreamAudit(),
+      refusalFingerprintByStream: new WeakMap(),
       logger: { debug: () => {}, warn: () => {} },
     });
 
@@ -155,42 +161,22 @@ describe('StreamProcessor._buildAndSendStreamRequest — stream retry boundary (
   });
 
   describe('runtime config handoff', () => {
-    it('preserves the Config instance when GenAI request config carries abort state', () => {
-      const configInstance = {
-        getEnableHooks: () => false,
-        getHookSystem: () => null,
-        getUserMemory: () => undefined,
-        getConversationLoggingEnabled: () => false,
-      };
+    it('keeps GenAI abort state in runtime metadata without publishing Config', () => {
       const abortController = new AbortController();
-      const tools = [{ functionDeclarations: [] }];
+      const tools = [];
       const baseRuntimeContext = {
-        config: configInstance,
-        settingsService: {},
+        settingsService: new SettingsService(),
         runtimeId: 'test-runtime',
         metadata: { source: 'test' },
       };
 
-      const buildRuntimeContext = (
-        processor as unknown as {
-          _buildRuntimeContext: (
-            baseRuntimeContext: unknown,
-            params: { config?: { abortSignal?: AbortSignal; tools?: unknown } },
-          ) => { config?: unknown; metadata?: Record<string, unknown> };
-        }
-      )._buildRuntimeContext;
+      const runtimeContext = buildRuntimeContext(baseRuntimeContext, {
+        config: { abortSignal: abortController.signal, tools },
+      });
 
-      const runtimeContext = buildRuntimeContext.call(
-        processor,
-        baseRuntimeContext,
-        {
-          config: { abortSignal: abortController.signal, tools },
-        },
-      );
-
-      expect(runtimeContext.config).toBe(configInstance);
-      expect(runtimeContext.config).not.toHaveProperty('abortSignal');
-      expect(runtimeContext.config).not.toHaveProperty('tools');
+      expect(runtimeContext).not.toHaveProperty('config');
+      expect(runtimeContext).not.toHaveProperty('abortSignal');
+      expect(runtimeContext).not.toHaveProperty('tools');
       expect(runtimeContext.metadata?.['abortSignal']).toBe(
         abortController.signal,
       );
@@ -589,7 +575,8 @@ describe('StreamProcessor.makeApiCallAndProcessStream — cancellation before fi
       StreamProcessor.prototype,
     ) as StreamProcessor;
     Object.assign(processor, {
-      runtimeContext: {
+      ports: {
+        ...createSessionPolicyFixture(),
         state: {
           model: 'test-model',
           baseUrl: 'https://test.example.com',

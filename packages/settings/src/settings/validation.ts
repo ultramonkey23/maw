@@ -3,12 +3,13 @@
  */
 
 import { z } from 'zod';
-import type {
-  EphemeralSettings,
-  LoadBalancerProfile,
-  ModelParams,
-  Profile,
-  StandardProfile,
+import {
+  AuthConfigSchema,
+  type EphemeralSettings,
+  type LoadBalancerProfile,
+  type ModelParams,
+  type Profile,
+  type StandardProfile,
 } from '../profiles/types.js';
 
 /**
@@ -19,11 +20,15 @@ import type {
  */
 export const MIN_LOAD_BALANCER_MEMBERS = 1;
 
-const dangerousKeys = new Set(['__proto__', 'constructor', 'prototype']);
-const promptCachingValues = ['off', '5m', '1h', '24h'] as const;
+const dangerousKeys: readonly string[] = Object.freeze([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+const promptCachingValues = Object.freeze(['off', '5m', '1h', '24h'] as const);
 
 export function isDangerousPropertyKey(key: string): boolean {
-  return dangerousKeys.has(key);
+  return dangerousKeys.includes(key);
 }
 
 type PromptCachingValue = (typeof promptCachingValues)[number];
@@ -64,7 +69,7 @@ export function hasDangerousKey(value: unknown): boolean {
     return false;
   }
   return Object.entries(value).some(
-    ([key, entry]) => dangerousKeys.has(key) || hasDangerousKey(entry),
+    ([key, entry]) => dangerousKeys.includes(key) || hasDangerousKey(entry),
   );
 }
 
@@ -78,29 +83,18 @@ const trustedProviderRecordSchema =
 const modelParamsSchema = z.custom<ModelParams>(isSafeRecord);
 const ephemeralSettingsSchema = z.custom<EphemeralSettings>(isSafeRecord);
 
-const authConfigSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('oauth'),
-    buckets: z.array(z.string()).optional(),
-  }),
+const standardProfileSchema: z.ZodType<StandardProfile, z.ZodTypeDef, unknown> =
   z
     .object({
-      type: z.literal('apikey'),
+      version: z.literal(1),
+      type: z.literal('standard').optional(),
+      provider: z.string().min(1),
+      model: z.string().min(1),
+      modelParams: modelParamsSchema,
+      ephemeralSettings: ephemeralSettingsSchema,
+      auth: AuthConfigSchema.optional(),
     })
-    .strict(),
-]);
-
-const standardProfileSchema: z.ZodType<StandardProfile> = z
-  .object({
-    version: z.literal(1),
-    type: z.literal('standard').optional(),
-    provider: z.string().min(1),
-    model: z.string().min(1),
-    modelParams: modelParamsSchema,
-    ephemeralSettings: ephemeralSettingsSchema,
-    auth: authConfigSchema.optional(),
-  })
-  .passthrough();
+    .passthrough();
 
 /**
  * Shared load-balancer profile schema. A load balancer must reference at least
@@ -115,6 +109,7 @@ const loadBalancerProfileSchema: z.ZodType<LoadBalancerProfile> = z
     policy: z.union([z.literal('roundrobin'), z.literal('failover')]),
     profiles: z.array(z.string().min(1)).min(MIN_LOAD_BALANCER_MEMBERS),
     contextLimit: z.number().optional(),
+    auth: z.never().optional(),
     provider: z.string(),
     model: z.string(),
     modelParams: modelParamsSchema,
@@ -189,7 +184,7 @@ function parseTrustedProviders(value: unknown): TrustedProvidersMap {
     return providers;
   }
   for (const [provider, settings] of Object.entries(value)) {
-    if (dangerousKeys.has(provider)) {
+    if (dangerousKeys.includes(provider)) {
       continue;
     }
     const parsed = trustedProviderRecordSchema.safeParse(settings);

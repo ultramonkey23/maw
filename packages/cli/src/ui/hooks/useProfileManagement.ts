@@ -3,15 +3,38 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {
+  type DeleteProfileByNameOperation,
+  type GetDefaultProfileNameOperation,
+  type GetProfileByNameOperation,
+  type GetRuntimeDiagnosticsSnapshotOperation,
+  type ListSavedProfilesOperation,
+  type LoadProfileByNameOperation,
+  type ProviderStatusOperation,
+  type SaveProfileDefinitionOperation,
+  type SetDefaultProfileNameOperation,
+  useDeleteProfileByName,
+  useGetDefaultProfileName,
+  useGetProfileByName,
+  useGetRuntimeDiagnosticsSnapshot,
+  useListSavedProfiles,
+  useLoadProfileByName,
+  useProviderStatus,
+  useSaveProfileDefinition,
+  useSetDefaultProfileName,
+} from '../contexts/RuntimeContext.js';
 
 import { useCallback, useEffect, useState } from 'react';
 import { MessageType } from '../types.js';
-import { useRuntimeApi } from '../contexts/RuntimeContext.js';
+
 import type { Profile } from '@vybestack/llxprt-code-settings';
 import type { ProfileListItem } from '../components/ProfileListDialog.js';
-import { ProfileManager } from '@vybestack/llxprt-code-settings';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
 import type { DialogOpeners } from '../stores/dialog/dialogOpeners.js';
+import {
+  recordActiveProviderSwitch,
+  type ProviderSwitchRecorder,
+} from '../utils/recordActiveProviderSwitch.js';
 
 const debug = new DebugLogger('llxprt:ui:useProfileManagement');
 
@@ -68,6 +91,8 @@ interface AddMessageFn {
 interface UseProfileManagementParams {
   addMessage: AddMessageFn;
   dialogs: DialogOpeners;
+  /** Where a profile load's provider switch is recorded. */
+  recorder: ProviderSwitchRecorder | null;
 }
 
 function useProfileDataStates() {
@@ -110,13 +135,13 @@ function useProfileDataStates() {
 }
 
 async function fetchProfileItems(
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeGetProfileByName: GetProfileByNameOperation,
   profileNames: string[],
 ): Promise<ProfileListItem[]> {
   return Promise.all(
     profileNames.map(async (name) => {
       try {
-        const profile = await runtime.getProfileByName(name);
+        const profile = await runtimeGetProfileByName(name);
         const isLB = profile.type === 'loadbalancer';
         return {
           name,
@@ -136,7 +161,10 @@ async function fetchProfileItems(
 }
 
 function useProfileLoader(
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeGetDefaultProfileName: GetDefaultProfileNameOperation,
+  runtimeGetProfileByName: GetProfileByNameOperation,
+  runtimeGetRuntimeDiagnosticsSnapshot: GetRuntimeDiagnosticsSnapshotOperation,
+  runtimeListSavedProfiles: ListSavedProfilesOperation,
   addMessage: AddMessageFn,
   setProfiles: React.Dispatch<React.SetStateAction<ProfileListItem[]>>,
   setIsLoading: React.Dispatch<React.SetStateAction<boolean>>,
@@ -153,22 +181,21 @@ function useProfileLoader(
       setProfileError(null);
 
       try {
-        const profileNames = await runtime.listSavedProfiles();
-        const profileItems = await fetchProfileItems(runtime, profileNames);
+        const profileNames = await runtimeListSavedProfiles();
+        const profileItems = await fetchProfileItems(
+          runtimeGetProfileByName,
+          profileNames,
+        );
         setProfiles(profileItems);
 
         try {
-          const services = runtime.getCliRuntimeServices();
-          const defaultName = services.settingsService.get('defaultProfile') as
-            | string
-            | null;
-          setDefaultProfileName(defaultName ?? null);
+          setDefaultProfileName(runtimeGetDefaultProfileName());
         } catch {
           // Ignore errors getting default profile
         }
 
         try {
-          const diagnostics = runtime.getRuntimeDiagnosticsSnapshot();
+          const diagnostics = runtimeGetRuntimeDiagnosticsSnapshot();
           setActiveProfileName(diagnostics.profileName);
         } catch {
           // Ignore errors getting active profile
@@ -189,7 +216,10 @@ function useProfileLoader(
       }
     },
     [
-      runtime,
+      runtimeGetDefaultProfileName,
+      runtimeGetProfileByName,
+      runtimeGetRuntimeDiagnosticsSnapshot,
+      runtimeListSavedProfiles,
       addMessage,
       setProfiles,
       setIsLoading,
@@ -217,7 +247,7 @@ function useListDialogActions(
 
 function useDetailDialogActions(
   dialogs: DialogOpeners,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeGetProfileByName: GetProfileByNameOperation,
   setSelectedProfileName: React.Dispatch<React.SetStateAction<string | null>>,
   setSelectedProfile: React.Dispatch<React.SetStateAction<Profile | null>>,
   setProfileError: React.Dispatch<React.SetStateAction<string | null>>,
@@ -238,7 +268,7 @@ function useDetailDialogActions(
       dialogs.profileDetail.open({ profileName });
 
       try {
-        const profile = await runtime.getProfileByName(profileName);
+        const profile = await runtimeGetProfileByName(profileName);
         setSelectedProfile(profile);
       } catch (error) {
         setProfileError(
@@ -250,7 +280,7 @@ function useDetailDialogActions(
     },
     [
       dialogs,
-      runtime,
+      runtimeGetProfileByName,
       setSelectedProfileName,
       setSelectedProfile,
       setProfileError,
@@ -286,13 +316,15 @@ function useDetailDialogActions(
 function useLoadProfileAction(
   addMessage: AddMessageFn,
   dialogs: DialogOpeners,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeLoadProfileByName: LoadProfileByNameOperation,
+  runtimeProviderStatus: ProviderStatusOperation,
   setActiveProfileName: React.Dispatch<React.SetStateAction<string | null>>,
+  recorder: ProviderSwitchRecorder | null,
 ) {
   return useCallback(
     async (profileName: string) => {
       try {
-        const result = await runtime.loadProfileByName(profileName);
+        const result = await runtimeLoadProfileByName(profileName);
         const extra = result.infoMessages
           .map((message: string) => `\n- ${message}`)
           .join('');
@@ -311,6 +343,16 @@ function useLoadProfileAction(
         setActiveProfileName(profileName);
         dialogs.profileDetail.close();
         dialogs.profileList.close();
+        await recordActiveProviderSwitch(
+          recorder,
+          { providerStatus: runtimeProviderStatus },
+          (content) =>
+            addMessage({
+              type: MessageType.ERROR,
+              content,
+              timestamp: new Date(),
+            }),
+        );
       } catch (error) {
         addMessage({
           type: MessageType.ERROR,
@@ -319,14 +361,21 @@ function useLoadProfileAction(
         });
       }
     },
-    [addMessage, dialogs, runtime, setActiveProfileName],
+    [
+      addMessage,
+      dialogs,
+      runtimeLoadProfileByName,
+      runtimeProviderStatus,
+      setActiveProfileName,
+      recorder,
+    ],
   );
 }
 
 function useDeleteProfileAction(
   addMessage: AddMessageFn,
   dialogs: DialogOpeners,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeDeleteProfileByName: DeleteProfileByNameOperation,
   loadProfiles: (options?: { showLoading?: boolean }) => Promise<void>,
   options?: { fromList?: boolean },
 ) {
@@ -334,7 +383,7 @@ function useDeleteProfileAction(
   return useCallback(
     async (profileName: string) => {
       try {
-        await runtime.deleteProfileByName(profileName);
+        await runtimeDeleteProfileByName(profileName);
         addMessage({
           type: MessageType.INFO,
           content: `Profile '${profileName}' deleted`,
@@ -356,19 +405,19 @@ function useDeleteProfileAction(
         });
       }
     },
-    [addMessage, dialogs, runtime, loadProfiles, fromList],
+    [addMessage, dialogs, runtimeDeleteProfileByName, loadProfiles, fromList],
   );
 }
 
 function useSetDefaultAction(
   addMessage: AddMessageFn,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeSetDefaultProfileName: SetDefaultProfileNameOperation,
   setDefaultProfileName: React.Dispatch<React.SetStateAction<string | null>>,
 ) {
   return useCallback(
     async (profileName: string) => {
       try {
-        runtime.setDefaultProfileName(profileName);
+        runtimeSetDefaultProfileName(profileName);
         setDefaultProfileName(profileName);
         addMessage({
           type: MessageType.INFO,
@@ -383,13 +432,13 @@ function useSetDefaultAction(
         });
       }
     },
-    [addMessage, runtime, setDefaultProfileName],
+    [addMessage, runtimeSetDefaultProfileName, setDefaultProfileName],
   );
 }
 
 function useOpenEditorAction(
   dialogs: DialogOpeners,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeGetProfileByName: GetProfileByNameOperation,
   setSelectedProfileName: React.Dispatch<React.SetStateAction<string | null>>,
   setSelectedProfile: React.Dispatch<React.SetStateAction<Profile | null>>,
   setProfileError: React.Dispatch<React.SetStateAction<string | null>>,
@@ -405,7 +454,7 @@ function useOpenEditorAction(
       if (openedDirectly) {
         setIsLoading(true);
         try {
-          const profile = await runtime.getProfileByName(profileName);
+          const profile = await runtimeGetProfileByName(profileName);
           setSelectedProfile(profile);
         } catch (error) {
           setProfileError(
@@ -421,7 +470,7 @@ function useOpenEditorAction(
     },
     [
       dialogs,
-      runtime,
+      runtimeGetProfileByName,
       setSelectedProfileName,
       setEditorOpenedDirectly,
       setProfileError,
@@ -467,6 +516,7 @@ function useCloseEditorAction(
 }
 
 function useSaveProfileAction(
+  runtimeSaveProfileDefinition: SaveProfileDefinitionOperation,
   addMessage: AddMessageFn,
   dialogs: DialogOpeners,
   editorOpenedDirectly: boolean,
@@ -482,8 +532,7 @@ function useSaveProfileAction(
           return;
         }
 
-        const manager = new ProfileManager();
-        await manager.saveProfile(profileName, updatedProfile as Profile);
+        await runtimeSaveProfileDefinition(profileName, updatedProfile);
         addMessage({
           type: MessageType.INFO,
           content: `Profile '${profileName}' saved`,
@@ -503,6 +552,7 @@ function useSaveProfileAction(
       viewProfileDetail,
       editorOpenedDirectly,
       setProfileError,
+      runtimeSaveProfileDefinition,
     ],
   );
 }
@@ -510,38 +560,46 @@ function useSaveProfileAction(
 function useProfileDispatchActions(
   addMessage: AddMessageFn,
   dialogs: DialogOpeners,
-  runtime: ReturnType<typeof useRuntimeApi>,
+  runtimeDeleteProfileByName: DeleteProfileByNameOperation,
+  runtimeGetProfileByName: GetProfileByNameOperation,
+  runtimeLoadProfileByName: LoadProfileByNameOperation,
+  runtimeProviderStatus: ProviderStatusOperation,
+  runtimeSaveProfileDefinition: SaveProfileDefinitionOperation,
+  runtimeSetDefaultProfileName: SetDefaultProfileNameOperation,
   loadProfiles: (options?: { showLoading?: boolean }) => Promise<void>,
   dataStates: ReturnType<typeof useProfileDataStates>,
   viewProfileDetail: (name: string, direct: boolean) => Promise<void>,
+  recorder: ProviderSwitchRecorder | null,
 ) {
   const loadProfile = useLoadProfileAction(
     addMessage,
     dialogs,
-    runtime,
+    runtimeLoadProfileByName,
+    runtimeProviderStatus,
     dataStates.setActiveProfileName,
+    recorder,
   );
   const deleteProfile = useDeleteProfileAction(
     addMessage,
     dialogs,
-    runtime,
+    runtimeDeleteProfileByName,
     loadProfiles,
   );
   const deleteProfileFromList = useDeleteProfileAction(
     addMessage,
     dialogs,
-    runtime,
+    runtimeDeleteProfileByName,
     loadProfiles,
     { fromList: true },
   );
   const setDefault = useSetDefaultAction(
     addMessage,
-    runtime,
+    runtimeSetDefaultProfileName,
     dataStates.setDefaultProfileName,
   );
   const openEditor = useOpenEditorAction(
     dialogs,
-    runtime,
+    runtimeGetProfileByName,
     dataStates.setSelectedProfileName,
     dataStates.setSelectedProfile,
     dataStates.setProfileError,
@@ -560,6 +618,7 @@ function useProfileDispatchActions(
     dataStates.setEditorOpenedDirectly,
   );
   const saveProfile = useSaveProfileAction(
+    runtimeSaveProfileDefinition,
     addMessage,
     dialogs,
     dataStates.editorOpenedDirectly,
@@ -596,26 +655,32 @@ function buildProfileManagementResult<TActions extends object>(
 export const useProfileManagement = ({
   addMessage,
   dialogs,
+  recorder,
 }: UseProfileManagementParams) => {
-  const runtime = useRuntimeApi();
+  const runtimeDeleteProfileByName = useDeleteProfileByName();
+  const runtimeGetDefaultProfileName = useGetDefaultProfileName();
+  const runtimeGetProfileByName = useGetProfileByName();
+  const runtimeGetRuntimeDiagnosticsSnapshot =
+    useGetRuntimeDiagnosticsSnapshot();
+  const runtimeListSavedProfiles = useListSavedProfiles();
+  const runtimeLoadProfileByName = useLoadProfileByName();
+  const runtimeProviderStatus = useProviderStatus();
+  const runtimeSaveProfileDefinition = useSaveProfileDefinition();
+  const runtimeSetDefaultProfileName = useSetDefaultProfileName();
 
   const dataStates = useProfileDataStates();
   const { setActiveProfileName } = dataStates;
 
-  useEffect(() => {
-    try {
-      const diagnostics = runtime.getRuntimeDiagnosticsSnapshot();
-      const current = diagnostics.profileName;
-      if (current) {
-        setActiveProfileName(current);
-      }
-    } catch {
-      // Ignore errors getting active profile on mount
-    }
-  }, [runtime, setActiveProfileName]);
+  useInitialActiveProfile(
+    runtimeGetRuntimeDiagnosticsSnapshot,
+    setActiveProfileName,
+  );
 
   const loadProfiles = useProfileLoader(
-    runtime,
+    runtimeGetDefaultProfileName,
+    runtimeGetProfileByName,
+    runtimeGetRuntimeDiagnosticsSnapshot,
+    runtimeListSavedProfiles,
     addMessage,
     dataStates.setProfiles,
     dataStates.setIsLoading,
@@ -626,7 +691,7 @@ export const useProfileManagement = ({
   const { openListDialog } = useListDialogActions(dialogs, loadProfiles);
   const { viewProfileDetail, closeDetailDialog } = useDetailDialogActions(
     dialogs,
-    runtime,
+    runtimeGetProfileByName,
     dataStates.setSelectedProfileName,
     dataStates.setSelectedProfile,
     dataStates.setProfileError,
@@ -638,10 +703,16 @@ export const useProfileManagement = ({
   const dispatchActions = useProfileDispatchActions(
     addMessage,
     dialogs,
-    runtime,
+    runtimeDeleteProfileByName,
+    runtimeGetProfileByName,
+    runtimeLoadProfileByName,
+    runtimeProviderStatus,
+    runtimeSaveProfileDefinition,
+    runtimeSetDefaultProfileName,
     loadProfiles,
     dataStates,
     viewProfileDetail,
+    recorder,
   );
 
   return buildProfileManagementResult(dataStates, {
@@ -651,3 +722,20 @@ export const useProfileManagement = ({
     ...dispatchActions,
   });
 };
+
+function useInitialActiveProfile(
+  runtimeGetRuntimeDiagnosticsSnapshot: GetRuntimeDiagnosticsSnapshotOperation,
+  setActiveProfileName: (name: string) => void,
+) {
+  useEffect(() => {
+    try {
+      const diagnostics = runtimeGetRuntimeDiagnosticsSnapshot();
+      const current = diagnostics.profileName;
+      if (current) {
+        setActiveProfileName(current);
+      }
+    } catch {
+      // Ignore errors getting active profile on mount
+    }
+  }, [runtimeGetRuntimeDiagnosticsSnapshot, setActiveProfileName]);
+}

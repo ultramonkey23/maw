@@ -3,6 +3,9 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
+
+import { installWorkspaceRuntimeFixture } from '../../__tests__/workspace-runtime-fixture.js';
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'bun:test';
 import { renderHook, waitFor } from '../../__tests__/render.js';
@@ -12,15 +15,17 @@ import * as os from 'os';
 import { act } from 'react';
 import { useSlashCompletion } from './useSlashCompletion.js';
 import { SCHEMA_COMPLETION_DEBOUNCE_MS } from './slashCompletionEffect.js';
-import type { CommandContext, SlashCommand } from '../commands/types.js';
+import type { SlashCommand } from '../commands/types.js';
 import type { Config } from '@vybestack/llxprt-code-core';
-import { FileDiscoveryService } from '@vybestack/llxprt-code-storage';
 import { useTextBuffer } from '../components/shared/text-buffer.js';
 
 describe('useSlashCompletion — schema completion debounce (issue #2620)', () => {
   let testRootDir: string;
+  const composeFixtureRuntime = installWorkspaceRuntimeFixture(
+    () => testRootDir,
+  );
   let mockConfig: Config;
-  const mockCommandContext = {} as CommandContext;
+  const mockCommandContext = {} as CommandOwnerFixture;
   let testDirs: string[];
 
   beforeEach(async () => {
@@ -29,17 +34,15 @@ describe('useSlashCompletion — schema completion debounce (issue #2620)', () =
     );
     testDirs = [testRootDir];
     mockConfig = {
+      getMcpServers: () => undefined,
       getTargetDir: () => testRootDir,
-      getWorkspaceContext: () => ({
-        getDirectories: () => testDirs,
-      }),
+
       getProjectRoot: () => testRootDir,
       getFileFilteringOptions: vi.fn(() => ({
         respectGitIgnore: true,
         respectLlxprtIgnore: true,
       })),
       getEnableRecursiveFileSearch: vi.fn(() => true),
-      getFileService: vi.fn(() => new FileDiscoveryService(testRootDir)),
     } as unknown as Config;
 
     vi.useFakeTimers();
@@ -56,7 +59,7 @@ describe('useSlashCompletion — schema completion debounce (issue #2620)', () =
     const callCounter = { count: 0 };
     const availableKeys = ['alpha', 'alpine', 'azure'];
     const mockCompleter = vi.fn(
-      async (_ctx: CommandContext, partialArg: string) => {
+      async (_ctx: CommandOwnerFixture, partialArg: string) => {
         callCounter.count += 1;
         return availableKeys
           .filter((k) => k.startsWith(partialArg))
@@ -95,13 +98,14 @@ describe('useSlashCompletion — schema completion debounce (issue #2620)', () =
         onChange: () => {},
       });
       const completion = useSlashCompletion(
+        true,
         textBuffer,
         testDirs,
         testRootDir,
         slashCommands,
         mockCommandContext,
         false,
-        mockConfig,
+        composeFixtureRuntime(mockConfig),
       );
       return { completion, textBuffer };
     });
@@ -155,7 +159,7 @@ describe('useSlashCompletion — schema completion debounce (issue #2620)', () =
     const callCounter = { count: 0 };
     const availableKeys = ['alpha'];
     const mockCompleter = vi.fn(
-      async (_ctx: CommandContext, partialArg: string) => {
+      async (_ctx: CommandOwnerFixture, partialArg: string) => {
         callCounter.count += 1;
         return availableKeys
           .filter((k) => k.startsWith(partialArg))
@@ -194,13 +198,14 @@ describe('useSlashCompletion — schema completion debounce (issue #2620)', () =
         onChange: () => {},
       });
       const completion = useSlashCompletion(
+        true,
         textBuffer,
         testDirs,
         testRootDir,
         slashCommands,
         mockCommandContext,
         false,
-        mockConfig,
+        composeFixtureRuntime(mockConfig),
       );
       return { completion, textBuffer };
     });

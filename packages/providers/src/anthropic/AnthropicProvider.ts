@@ -4,8 +4,8 @@
  * @project-plans/debuglogging/requirements.md
  */
 
+import { readInvocationPolicyRecord } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 import {
-  hasHeaderName,
   instantiateClient,
   isAnthropicMessageStream,
   withSemanticMediaPurgeCacheEvidence,
@@ -33,16 +33,22 @@ import {
 } from '../utils/systemPromptPlacement.js';
 import { isRuntimeAuthTokenProvider } from '../utils/authToken.js';
 // @plan:PLAN-20260608-ISSUE1586.P15 — auth types from auth package
-import {
-  CredentialResolutionError,
-  type OAuthManager,
-} from '@vybestack/llxprt-code-auth';
+import { type OAuthManager } from '@vybestack/llxprt-code-auth';
 import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { ProviderTelemetryContext } from '../types/providerRuntime.js';
 import type { DumpMode } from '../utils/dumpContext.js';
 import {
+  dumpAttemptResultContent,
+  readDumpAttemptContext,
+  resolveDumpRetentionLimits,
+} from '../utils/dumpAttemptContext.js';
+import {
+  observeFirstResponseByte,
+  readRefusalAuditTiming,
+} from '../utils/refusalAuditTiming.js';
+import {
   type AnthropicRateLimitInfo,
-  calculateWaitTime,
+  applyRateLimitThrottling,
 } from './AnthropicRateLimitHandler.js';
 import { processAnthropicStream } from './AnthropicStreamProcessor.js';
 import { parseAnthropicResponse } from './AnthropicResponseParser.js';
@@ -56,6 +62,8 @@ import { prepareAnthropicRequest } from './AnthropicRequestPreparation.js';
 import {
   isAnthropicOAuthBaseURL,
   createMediaSupportPredicate,
+  resolveAnthropicRequestBodyLimitBytes,
+  resolveAnthropicRequestMediaBudgetBytes,
   ANTHROPIC_DEFAULT_BASE_URL,
 } from './AnthropicEndpointUtils.js';
 import { findAnthropicToolSchema } from './AnthropicToolSchema.js';
@@ -63,13 +71,17 @@ import { firstTruthyString } from '../utils/falsyFallback.js';
 import type { PromptEnvelopeProjection } from '@vybestack/llxprt-code-core/runtime/contracts/PromptEstimation.js';
 import { projectAnthropicPromptEnvelope } from '../runtime/promptEnvelopeProjections.js';
 import {
-  buildAnthropicCustomHeaders,
+  buildAnthropicRequestHeaders,
+  withCredentialHeader,
+  assertAnthropicRequestBodyWithinLimit,
   createAnthropicApiCall,
   executeAnthropicApiCall,
 } from './AnthropicApiExecution.js';
 import { collectUnsupportedMedia } from '../utils/mediaUtils.js';
-import { createCredentialResolutionError } from '../utils/credentialResolutionError.js';
-import { createAnthropicMissingCredentialError } from './AnthropicCredentialResolution.js';
+import {
+  createAnthropicMissingCredentialError,
+  resolveAnthropicClientAuthToken,
+} from './AnthropicCredentialResolution.js';
 import {
   isAnthropicImageDimensionLimitError,
   parseAnthropicImageDimensionLimit,
@@ -91,6 +103,7 @@ import {
   finishMediaRequest,
   type MediaRequestOutcome,
   resolveRequestMedia,
+  captureRequestMediaInput,
 } from '../utils/request-media-resolution.js';
 
 export class AnthropicProvider extends BaseProvider {
@@ -101,6 +114,7 @@ export class AnthropicProvider extends BaseProvider {
 
   // Rate limit state tracking - updated on each API response
   private lastRateLimitInfo?: AnthropicRateLimitInfo;
+  private sleep = delay;
   private readonly preparedPromptEnvelopes = new WeakMap<
     object,
     PreparedAnthropicPromptEnvelope
@@ -135,6 +149,22 @@ export class AnthropicProvider extends BaseProvider {
     // @requirement REQ-SP4-002: Eliminate constructor-captured config and user-memory
   }
 
+  private resolveMediaRequest(
+    options: NormalizedGenerateChatOptions,
+  ): Promise<ResolvedMediaRequest> {
+    const { contents, invocation } = options;
+    const media = captureRequestMediaInput(
+      options.metadata['logicalRequestId'],
+      invocation.runtimeId,
+      resolveAnthropicRequestMediaBudgetBytes(
+        this.requestMediaBudgetBytes,
+        options.resolved.baseURL,
+      ),
+      this.requestMediaResolver,
+    );
+    return resolveRequestMedia(media, contents, invocation.signal);
+  }
+
   private async resolveTransportPreparation(
     options: NormalizedGenerateChatOptions,
   ): Promise<AnthropicTransportPreparation> {
@@ -145,12 +175,7 @@ export class AnthropicProvider extends BaseProvider {
       throw new Error('Unknown Anthropic prompt-envelope transport token');
     }
     const mediaRequest =
-      prepared?.mediaRequest ??
-      (await resolveRequestMedia(
-        options.runtime,
-        options.contents,
-        options.invocation.signal,
-      ));
+      prepared?.mediaRequest ?? (await this.resolveMediaRequest(options));
     try {
       return {
         prepared,
@@ -222,45 +247,6 @@ export class AnthropicProvider extends BaseProvider {
     return new DebugLogger('llxprt:anthropic:ratelimit');
   }
 
-  private async resolveClientAuthToken(
-    options: NormalizedGenerateChatOptions,
-    preparedAuthToken: string | undefined,
-  ): Promise<string> {
-    if (preparedAuthToken !== undefined) {
-      return preparedAuthToken;
-    }
-
-    const runtimeAuthToken: unknown = options.resolved.authToken;
-    if (
-      typeof runtimeAuthToken === 'string' &&
-      runtimeAuthToken.trim() !== ''
-    ) {
-      return runtimeAuthToken;
-    }
-    if (!isRuntimeAuthTokenProvider(runtimeAuthToken)) {
-      return this.getAuthTokenForPrompt();
-    }
-
-    try {
-      const freshToken = await runtimeAuthToken.provide();
-      if (!freshToken) {
-        throw createCredentialResolutionError(options, this.name, {
-          kind: 'credential-not-found',
-        });
-      }
-      this.getAuthLogger().debug(() => 'Refreshed OAuth token for call');
-      return freshToken;
-    } catch (cause) {
-      if (cause instanceof CredentialResolutionError) {
-        throw cause;
-      }
-      throw createCredentialResolutionError(options, this.name, {
-        kind: 'credential-source-failed',
-        cause,
-      });
-    }
-  }
-
   /**
    * @plan PLAN-20251023-STATELESS-HARDENING.P08
    * @requirement REQ-SP4-002
@@ -273,10 +259,15 @@ export class AnthropicProvider extends BaseProvider {
     preparedAuthToken?: string,
   ): Promise<{ client: Anthropic; authToken: string }> {
     const authLogger = this.getAuthLogger();
-    const authToken = await this.resolveClientAuthToken(
+    const authToken = await resolveAnthropicClientAuthToken({
       options,
+      providerName: this.name,
+      oauthProvider: this.baseProviderConfig.oauthProvider,
+      oauthManager: this.baseProviderConfig.oauthManager,
+      oauthEligible: this.isOAuthEligible(options.resolved.baseURL),
       preparedAuthToken,
-    );
+      readFallback: () => this.getAuthTokenForPrompt(),
+    });
     const baseURL = options.resolved.baseURL;
     if (authToken === '') {
       authLogger.debug(
@@ -291,10 +282,16 @@ export class AnthropicProvider extends BaseProvider {
     }
 
     authLogger.debug(() => 'Creating fresh client instance (stateless)');
+    const refusalAuditTiming = readRefusalAuditTiming(options.metadata);
+    const fetcher = observeFirstResponseByte(
+      options.invocation.fetch,
+      refusalAuditTiming,
+    );
     const client = instantiateClient(
       (token) => this.classifyOAuthToken(token),
       authToken,
       baseURL,
+      fetcher,
     );
 
     telemetry?.record?.('stateless-provider.call', {
@@ -342,6 +339,7 @@ export class AnthropicProvider extends BaseProvider {
         (token) => this.classifyOAuthToken(token),
         authToken,
         baseURL,
+        this.requestFetch,
       );
 
       this.getLogger().debug(() => 'Fetching models from Anthropic API');
@@ -523,10 +521,9 @@ export class AnthropicProvider extends BaseProvider {
     // @plan PLAN-20251023-STATELESS-HARDENING.P08: Don't reference deprecated instance fields
     // Tools format should be derived from runtime context only
     try {
-      const settingsService = this.resolveSettingsService();
-
-      // First check SettingsService for toolFormat override in provider settings.
-      const providerSettings = settingsService.getProviderSettings(this.name);
+      const providerSettings = readInvocationPolicyRecord(
+        this.captureOwnerPolicy()[this.name],
+      );
 
       const toolFormatOverride = providerSettings.toolFormat as
         | ToolFormat
@@ -631,18 +628,33 @@ export class AnthropicProvider extends BaseProvider {
       effectiveOptions.resolved.telemetry,
       prepared?.authToken,
     );
-    const isOAuth = prepared?.isOAuth ?? this.classifyOAuthToken(authToken);
+    const isOAuth = this.classifyOAuthToken(authToken);
     const requestContext =
-      prepared?.requestContext ??
-      (await this.prepareRequestContext(effectiveOptions, isOAuth, authToken));
+      prepared?.isOAuth === isOAuth
+        ? prepared.requestContext
+        : await this.prepareRequestContext(
+            effectiveOptions,
+            isOAuth,
+            authToken,
+          );
     registerAnthropicRequestCleanup(mediaRequest, requestContext.requestBody);
 
-    const customHeaders = this.buildCustomHeaders(requestContext, isOAuth);
+    const customHeaders = buildAnthropicRequestHeaders({
+      baseHeaders: this.getCustomHeaders() ?? {},
+      isOAuth,
+      wantCaching: requestContext.wantCaching,
+      ttl: requestContext.ttl,
+      cacheLogger: requestContext.cacheLogger,
+      model: String(requestContext.requestBody['model']),
+      thinking: requestContext.requestBody['thinking'],
+    });
     const rateLimitLogger = this.getRateLimitLogger();
-    await this.applyRateLimitThrottling(
-      requestContext,
+    await applyRateLimitThrottling(
+      this.lastRateLimitInfo ?? {},
+      requestContext.configEphemerals,
       rateLimitLogger,
       effectiveOptions.invocation.signal,
+      (ms, signal) => this.sleep(ms, signal),
     );
 
     // H2: if a prior outer attempt already sanitized this request's images,
@@ -657,6 +669,7 @@ export class AnthropicProvider extends BaseProvider {
       effectiveRequestBody,
       customHeaders,
       effectiveOptions.invocation.signal,
+      resolveAnthropicRequestBodyLimitBytes(effectiveOptions.resolved.baseURL),
     );
 
     const executed = await this.executeWithImageRecovery(
@@ -671,7 +684,7 @@ export class AnthropicProvider extends BaseProvider {
       authToken,
       mediaRequest,
     );
-    const { response, rateLimitInfo } = executed;
+    const { response, rateLimitInfo, requestId } = executed;
 
     if (rateLimitInfo) this.lastRateLimitInfo = rateLimitInfo;
     yield* this.yieldResponse(
@@ -680,6 +693,7 @@ export class AnthropicProvider extends BaseProvider {
       effectiveOptions,
       isOAuth,
       rateLimitLogger,
+      requestId,
     );
   }
 
@@ -708,6 +722,7 @@ export class AnthropicProvider extends BaseProvider {
   ): Promise<{
     response: Anthropic.Message | AsyncIterable<Anthropic.MessageStreamEvent>;
     rateLimitInfo: AnthropicRateLimitInfo | undefined;
+    requestId: string | null;
   }> {
     try {
       const result = await this.executeApiCall(
@@ -719,7 +734,11 @@ export class AnthropicProvider extends BaseProvider {
         isOAuth,
         authToken,
       );
-      return { response: result.response, rateLimitInfo: result.rateLimitInfo };
+      return {
+        response: result.response,
+        rateLimitInfo: result.rateLimitInfo,
+        requestId: result.requestId,
+      };
     } catch (error) {
       const recovered = await this.executeImageDimensionRecovery(
         error,
@@ -769,6 +788,7 @@ export class AnthropicProvider extends BaseProvider {
           | Anthropic.Message
           | AsyncIterable<Anthropic.MessageStreamEvent>;
         rateLimitInfo: AnthropicRateLimitInfo | undefined;
+        requestId: string | null;
       }
     | undefined
   > {
@@ -810,6 +830,7 @@ export class AnthropicProvider extends BaseProvider {
         sanitized.body,
         customHeaders,
         options.invocation.signal,
+        resolveAnthropicRequestBodyLimitBytes(options.resolved.baseURL),
       ),
       rateLimitLogger,
       customHeaders,
@@ -819,6 +840,7 @@ export class AnthropicProvider extends BaseProvider {
     return {
       response: retryResult.response,
       rateLimitInfo: retryResult.rateLimitInfo,
+      requestId: retryResult.requestId,
     };
   }
 
@@ -842,7 +864,7 @@ export class AnthropicProvider extends BaseProvider {
       isOAuth,
       placement,
       providerName: this.name,
-      config: options.config ?? options.runtime?.config ?? this.globalConfig,
+      config: undefined,
       getMaxTokensForModel: (m) => this.getMaxTokensForModel(m),
       unprefixToolName: (name, oauth) => this.unprefixToolName(name, oauth),
       providerConfig: this.providerConfig,
@@ -866,11 +888,7 @@ export class AnthropicProvider extends BaseProvider {
     options: GenerateChatOptions,
   ): Promise<PromptEnvelopeProjection> {
     const normalized = await this.normalizeOptionsForProjection(options);
-    const mediaRequest = await resolveRequestMedia(
-      normalized.runtime,
-      normalized.contents,
-      normalized.invocation.signal,
-    );
+    const mediaRequest = await this.resolveMediaRequest(normalized);
     const resolvedOptions = {
       ...normalized,
       contents: mediaRequest.withContents((contents) => contents),
@@ -884,6 +902,10 @@ export class AnthropicProvider extends BaseProvider {
         authToken,
       );
       registerAnthropicRequestCleanup(mediaRequest, requestContext.requestBody);
+      await assertAnthropicRequestBodyWithinLimit(
+        requestContext.requestBody,
+        resolveAnthropicRequestBodyLimitBytes(resolvedOptions.resolved.baseURL),
+      );
       const transportToken = Object.freeze({});
       this.preparedPromptEnvelopes.set(transportToken, {
         requestContext,
@@ -913,64 +935,6 @@ export class AnthropicProvider extends BaseProvider {
     }
   }
 
-  private buildCustomHeaders(
-    requestContext: Awaited<ReturnType<typeof prepareAnthropicRequest>>,
-    isOAuth: boolean,
-  ) {
-    return buildAnthropicCustomHeaders({
-      baseHeaders: this.getCustomHeaders() ?? {},
-      isOAuth,
-      wantCaching: requestContext.wantCaching,
-      ttl: requestContext.ttl,
-      cacheLogger: requestContext.cacheLogger,
-    });
-  }
-
-  private async applyRateLimitThrottling(
-    requestContext: Awaited<ReturnType<typeof prepareAnthropicRequest>>,
-    rateLimitLogger: { debug: (fn: () => string) => void },
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const waitDecision = calculateWaitTime(this.lastRateLimitInfo ?? {}, {
-      throttleEnabled:
-        (requestContext.configEphemerals['rate-limit-throttle'] as
-          | string
-          | undefined) ?? 'on',
-      thresholdPercentage:
-        (requestContext.configEphemerals['rate-limit-throttle-threshold'] as
-          | number
-          | undefined) ?? 5,
-      maxWaitMs:
-        (requestContext.configEphemerals['rate-limit-max-wait'] as
-          | number
-          | undefined) ?? 60000,
-    });
-    if (waitDecision.shouldWait) {
-      rateLimitLogger.debug(() => waitDecision.reason);
-      await this.sleep(waitDecision.waitMs, signal);
-    }
-  }
-
-  /** #3159: the SDK generates the credential header (x-api-key for an API key,
-   * Authorization: Bearer for OAuth). Record the NAME in dump metadata;
-   * shared redaction replaces the value with [REDACTED]. A caller-supplied
-   * credential header always wins over the synthesized one.
-   */
-  private withCredentialHeader(
-    headers: Record<string, string> | undefined,
-    isOAuth: boolean,
-    authToken: string,
-  ): Record<string, string> | undefined {
-    const name = isOAuth ? 'Authorization' : 'x-api-key';
-    if (headers !== undefined && hasHeaderName(headers, name)) {
-      return headers;
-    }
-    const value = isOAuth ? `Bearer ${authToken}` : authToken;
-    return headers === undefined
-      ? { [name]: value }
-      : { ...headers, [name]: value };
-  }
-
   private async executeApiCall(
     options: NormalizedGenerateChatOptions,
     requestContext: Awaited<ReturnType<typeof prepareAnthropicRequest>>,
@@ -984,7 +948,7 @@ export class AnthropicProvider extends BaseProvider {
     authToken: string,
   ) {
     const dumpHeaders: Record<string, string> | undefined =
-      this.withCredentialHeader(headers, isOAuth, authToken);
+      withCredentialHeader(headers, isOAuth, authToken);
     const dumpMode = options.invocation.ephemerals.dumpcontext as
       | DumpMode
       | undefined;
@@ -1000,6 +964,13 @@ export class AnthropicProvider extends BaseProvider {
       baseURL,
       requestBody: requestContext.requestBody,
       streamingEnabled: requestContext.streamingEnabled,
+      attemptContext: readDumpAttemptContext(
+        options.metadata,
+        options.invocation.ephemerals,
+      ),
+      retentionLimits: resolveDumpRetentionLimits(
+        options.invocation.ephemerals,
+      ),
       headers: dumpHeaders,
       rateLimitLogger,
     });
@@ -1011,7 +982,10 @@ export class AnthropicProvider extends BaseProvider {
     options: NormalizedGenerateChatOptions,
     isOAuth: boolean,
     rateLimitLogger: { debug: (fn: () => string) => void },
+    requestId: string | null,
   ): AsyncGenerator<IContent> {
+    if (requestId !== null)
+      yield { speaker: 'ai', blocks: [], metadata: { requestId } };
     if (requestContext.streamingEnabled) {
       if (!isAnthropicMessageStream(response)) {
         throw new Error('Anthropic streaming response was not an event stream');
@@ -1026,6 +1000,7 @@ export class AnthropicProvider extends BaseProvider {
         rateLimitLogger,
         includeThinkingInResponse: requestContext.includeThinkingInResponse,
         commitState: findRequestCommitState(options),
+        refusalAuditTiming: readRefusalAuditTiming(options.metadata),
       });
       for await (const content of stream) {
         yield withSemanticMediaPurgeCacheEvidence(content, requestContext);
@@ -1044,10 +1019,7 @@ export class AnthropicProvider extends BaseProvider {
       });
       yield withSemanticMediaPurgeCacheEvidence(content, requestContext);
     }
-  }
-
-  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    return delay(ms, signal);
+    yield* dumpAttemptResultContent(readDumpAttemptContext(options.metadata));
   }
 }
 

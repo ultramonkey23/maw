@@ -29,18 +29,21 @@ import {
   SessionLockManager,
   SessionTransitionService,
   resumeSession,
+  describeUnreadableRecording,
+  matchUnreadableRecordings,
   MediaAdmissionService,
   RecordingIntegration,
   type ContinueTarget,
+  type UnreadableRecording,
   type IContent,
   type SessionRecordingService,
   type SessionPersistenceService,
   type LockHandle,
   type SessionMetadata,
   type SessionSummary,
-  type HistoryService,
   type LocalMediaStore,
 } from '@vybestack/llxprt-code-core';
+import type { AgentSessionControl } from '@vybestack/llxprt-code-agents';
 import { type DebugLogger } from '@vybestack/llxprt-code-telemetry';
 
 /**
@@ -73,7 +76,10 @@ export interface ResumeContext {
   maxQueueBytes?: number;
   persistenceFactory?: (sessionId: string) => SessionPersistenceService;
   recordingCallbacks: RecordingSwapCallbacks;
-  historyService?: HistoryService | null;
+  history?: Pick<
+    AgentSessionControl,
+    'getHistory' | 'replaceHistory' | 'attachRecordingHistory'
+  >;
   adoptSessionId?: (sessionId: string) => void;
   logger?: DebugLogger;
 }
@@ -238,11 +244,12 @@ export async function performResume(
 ): Promise<PerformResumeResult> {
   const { chatsDir, projectHash, currentSessionId } = context;
 
-  const targets = await SessionDiscovery.listContinueTargets(
-    chatsDir,
-    projectHash,
-    context.mediaStore,
-  );
+  const { targets, unreadableRecordings } =
+    await SessionDiscovery.listContinueTargetsDetailed(
+      chatsDir,
+      projectHash,
+      context.mediaStore,
+    );
   const target = await resolveTarget(
     sessionRef,
     targets,
@@ -252,16 +259,53 @@ export async function performResume(
   if (!target) {
     return {
       ok: false,
-      error: 'No resumable sessions found (all locked, empty, or current).',
+      error: withSkippedRecordings(
+        'No resumable sessions found (all locked, empty, or current).',
+        unreadableRecordings,
+      ),
     };
   }
   if (target instanceof Error) {
-    return { ok: false, error: target.message };
+    const named = matchUnreadableRecordings(
+      sessionRef,
+      target.message,
+      unreadableRecordings,
+    );
+    return {
+      ok: false,
+      error:
+        named.length === 0
+          ? target.message
+          : `${target.message} (unreadable recording skipped: ${named.map(describeUnreadableRecording).join('; ')})`,
+    };
   }
 
-  return target.kind === 'checkpoint'
-    ? resumeCheckpointTarget(target, context)
-    : resumeLivingSession(target, context);
+  const resumed =
+    target.kind === 'checkpoint'
+      ? await resumeCheckpointTarget(target, context)
+      : await resumeLivingSession(target, context);
+  return resumed.ok
+    ? {
+        ...resumed,
+        warnings: [
+          ...resumed.warnings,
+          ...unreadableRecordings.map(
+            (recording) =>
+              `Skipped unreadable session recording ${describeUnreadableRecording(recording)}`,
+          ),
+        ],
+      }
+    : resumed;
+}
+
+/** Append the skipped recordings (file and reason) to a failure message. */
+function withSkippedRecordings(
+  message: string,
+  unreadableRecordings: readonly UnreadableRecording[],
+): string {
+  return unreadableRecordings.length === 0
+    ? message
+    : `${message} Skipped unreadable recordings: ${unreadableRecordings.map(describeUnreadableRecording).join('; ')}`;
 }
 
 async function resolveTarget(
@@ -293,13 +337,13 @@ async function resolveTarget(
 }
 
 async function restorePreviousHistory(
-  historyService: HistoryService,
-  previousHistory: IContent[] | null,
+  replaceHistory: AgentSessionControl['replaceHistory'],
+  previousHistory: readonly IContent[] | null,
   logger?: DebugLogger,
 ): Promise<unknown | undefined> {
   if (previousHistory === null) return undefined;
   try {
-    await historyService.replaceAll(previousHistory);
+    await replaceHistory(previousHistory);
     return undefined;
   } catch (error: unknown) {
     logger?.warn(`Failed to restore prior session history: ${error}`);
@@ -341,35 +385,40 @@ async function commitPreparedTransition(
   context: ResumeContext,
   discardOnFailure: boolean,
 ): Promise<{ ok: true; warnings: string[] } | { ok: false; error: string }> {
-  const callbacks = context.recordingCallbacks;
+  const { recordingCallbacks: callbacks, history: historyOwner } = context;
   const oldRecording = callbacks.getCurrentRecording();
   const oldIntegration = callbacks.getCurrentIntegration();
   const oldLock = callbacks.getCurrentLockHandle();
-  const historyService = context.historyService ?? null;
-  const previousHistory =
-    historyService === null ? null : [...historyService.getAll()];
+  let previousHistory: readonly IContent[] | null = null;
   const integration = new RecordingIntegration(
     recording,
     context.persistenceFactory?.(recording.getSessionId()),
   );
   try {
-    if (historyService !== null) {
-      await historyService.replaceAll(history);
-      integration.subscribeToHistory(historyService);
+    if (historyOwner !== undefined) {
+      previousHistory = await historyOwner.getHistory();
+      oldIntegration?.unsubscribeFromHistory();
+      await historyOwner.replaceHistory(history);
+      historyOwner.attachRecordingHistory(integration);
     }
     context.adoptSessionId?.(metadata.sessionId);
     callbacks.setRecording(recording, integration, lockHandle, metadata);
   } catch (error: unknown) {
     const rollbackFailures: unknown[] = [];
     await runRollbackStep(rollbackFailures, () => integration.dispose());
-    if (historyService !== null) {
+    if (historyOwner !== undefined) {
       const historyRollbackError = await restorePreviousHistory(
-        historyService,
+        historyOwner.replaceHistory,
         previousHistory,
         context.logger,
       );
       if (historyRollbackError !== undefined) {
         rollbackFailures.push(historyRollbackError);
+      }
+      if (oldIntegration !== null) {
+        await runRollbackStep(rollbackFailures, () =>
+          historyOwner.attachRecordingHistory(oldIntegration),
+        );
       }
     }
     await runRollbackStep(rollbackFailures, () => {

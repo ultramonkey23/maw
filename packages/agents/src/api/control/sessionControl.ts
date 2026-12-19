@@ -1,3 +1,4 @@
+import type { SessionNativeHistory } from './session-history-observation.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -27,53 +28,87 @@
  *   restored IContent[] so callers (e.g. the Zed loadSession path) can replay it.
  */
 
-import { basename } from 'node:path';
+import type { LocalMediaStore } from '@vybestack/llxprt-code-core';
+import type {
+  RefusalPayload,
+  RefusalRewritePayload,
+} from '@vybestack/llxprt-code-core';
+import type { PreparedHistoryBatchEffect } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
 import {
+  CONTINUE_LATEST,
   CheckpointService,
-  HistoryMutationService,
-  MediaAdmissionService,
   RecordingIntegration,
   SessionDiscovery,
   SessionRecordingService,
   SessionTransitionService,
-  deleteSession as deleteRecordedSession,
-  exportSessionMediaPackage,
   importSessionMediaPackage,
-  replaySession,
   resumeSession,
-  CONTINUE_LATEST,
   type ContinueTarget,
+  type LockHandle,
   type ReplayResult,
   type ResumeRequest,
   type SessionSummary,
-  type LockHandle,
 } from '@vybestack/llxprt-code-core';
-import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { AgentClientContract } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
-import {
-  captureRollbackFailure,
-  cleanupSessionResources,
-  rollbackPreparedSessionArtifacts,
-} from './sessionControlRollback.js';
+import type { IContent } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { SemanticMediaPurgeFrontier } from '@vybestack/llxprt-code-core/services/history/semantic-media-purge.js';
+import { basename } from 'node:path';
+import type { PreparedRecordingSession } from '../../session/session-new-client.js';
 import type {
   AgentSessionControl,
   CheckpointInfo,
   SessionInfo,
   SessionRecordingState,
 } from '../agent.js';
+import type { SessionRecordingEvent } from './recordSessionEvent.js';
+import { recordSessionEvent } from './recordSessionEvent.js';
+import {
+  createAgentSessionPersistence,
+  persistSemanticMediaPurge as persistPurge,
+  replayOwnerRecording,
+  restartRecording,
+  type AgentSessionPersistence,
+} from './recordedHistoryPersistence.js';
+import { exportRecordedSession } from './sessionControlExport.js';
+import {
+  clearOwnerHistory,
+  restoreOwnerTurns,
+} from './sessionControlHistoryMutation.js';
+import {
+  checkpointInfoFromReplay,
+  currentSessionInfo,
+  deleteDiscoveredSession,
+  readRecordingState,
+  readSessionInfo,
+  resolveCheckpointTarget,
+  type SessionRecordingPaths,
+} from './sessionControlInfo.js';
+import {
+  SessionRecordingLifetime,
+  adoptRecordingSessionId,
+  captureRollbackFailure,
+  cleanupPreviousSession,
+  cleanupSessionResources,
+  prepareSessionArtifacts,
+  restoreConfigSessionId,
+  rethrowSessionTransitionFailure,
+  rollbackPreparedSessionArtifacts,
+} from './sessionControlRollback.js';
+import { warnSkippedRecordings } from './skippedRecordings.js';
 
 const RECORDING_FORMAT = 'jsonl';
 
 /**
- * Module logger mirroring the neighboring toolControl.ts precedent
- * (a module-scoped core DebugLogger). Used to surface an otherwise-silent
- * recording-subscription gap so lost continuous recording is diagnosable.
+ * Logger for the otherwise-silent recording-subscription gap, so lost
+ * continuous recording is diagnosable. Built per call, matching the other lazy
+ * logger helpers in this package: only the logging path needs an instance, and
+ * a module-wide one would be shared mutable state.
  * @plan:PLAN-20260617-COREAPI.P20
  * @requirement:REQ-010
  */
-const logger = new DebugLogger('llxprt:agents:session-control');
+function logger(): DebugLogger {
+  return new DebugLogger('llxprt:agents:session-control');
+}
 
 /**
  * Callback bundle injected by AgentImpl so SessionControl can drive the core
@@ -82,50 +117,9 @@ const logger = new DebugLogger('llxprt:agents:session-control');
  * @plan:PLAN-20260617-COREAPI.P20
  * @requirement:REQ-010
  */
-export interface SessionControlDeps {
-  /** The live Config (storage, project root, workspace context). */
-  readonly config: Config;
-  /** The per-agent session id (AgentImpl uses deps.runtimeId). */
-  readonly sessionId: () => string;
-  /** Resolves the live AgentClient (the same contract restoreHistory uses). */
-  readonly resolveClient: () => AgentClientContract;
-  /** The per-agent active provider name. */
-  readonly getProvider: () => string;
-  /** The per-agent active model name. */
-  readonly getModel: () => string;
-}
 
 export class SessionControl implements AgentSessionControl {
-  /**
-   * The live recording service when recording is enabled, or null when it is
-   * disabled. getRecording reflects this directly.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private recording: SessionRecordingService | null = null;
-
-  /**
-   * The live RecordingIntegration bridging the client's HistoryService
-   * 'contentAdded'/compression events onto the active recording service, or
-   * null when recording is disabled. This is what makes recording CONTINUOUS
-   * (every subsequent turn is appended) rather than a one-shot snapshot. It is
-   * created + subscribed by startRecording/resume and disposed (unsubscribed)
-   * by releaseRecording so no history-event listener leaks past a stop/resume/
-   * dispose.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private integration: RecordingIntegration | null = null;
-
-  /**
-   * The on-disk session lock acquired by a successful resume, or null when no
-   * resume holds a lock. Released (and cleared) when a new resume replaces it,
-   * when recording is stopped, or when the surface is disposed.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private currentLockHandle: LockHandle | null = null;
-
+  private readonly recordingLifetime: SessionRecordingLifetime;
   /**
    * Promise-chain mutex (FINDING A1) serializing the state-mutating public
    * operations (resume, setRecording enable/disable, dispose) so they never
@@ -139,27 +133,52 @@ export class SessionControl implements AgentSessionControl {
    * @requirement:REQ-010
    */
   private opChain: Promise<void> = Promise.resolve();
-
-  /**
-   * True when {@link integration} is committed as the live integration but its
-   * subscription to the client HistoryService could not be established yet (the
-   * HistoryService was unavailable at attach time), so continuous recording is
-   * currently dead (FINDING A3). The next state-mutating operation re-attempts
-   * the subscription via {@link ensureSubscribed}; cleared once subscribed or
-   * when the integration is disposed.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private integrationNeedsSubscribe = false;
+  private disposalPromise: Promise<void> | undefined;
+  private admissionClosed = false;
   private checkpointService: CheckpointService | undefined;
+  private adoptedPath: string | null = null;
 
-  constructor(private readonly deps: SessionControlDeps) {}
+  private readonly mediaStore: LocalMediaStore;
+  private readonly persistence: AgentSessionPersistence;
+  constructor(
+    private readonly paths: SessionRecordingPaths,
+    mediaStore: LocalMediaStore,
+    private readonly readRecordingQueueLimit: () => number,
+    private readonly directories: () => readonly string[],
+    private readonly sessionIdentityOwnership: 'config' | 'facade',
+    sessionId: () => string,
+    private readonly nativeHistory: SessionNativeHistory,
+    private readonly withSessionTransition: (
+      operation: () => Promise<void>,
+    ) => Promise<void>,
+    private readonly closeSessionAdmission: () => void,
+    private readonly prepareNewSessionClient: (
+      sessionId: string,
+    ) => Promise<PreparedRecordingSession>,
+    private readonly getProvider: () => string,
+    private readonly getModel: () => string,
+    private readonly readOwnedSessionId: () => string,
+    private readonly adoptOwnedSessionId: (sessionId: string) => void,
+    persistence?: AgentSessionPersistence,
+  ) {
+    this.mediaStore = mediaStore;
+    this.persistence =
+      persistence ??
+      createAgentSessionPersistence(
+        paths.storageRoot,
+        paths.projectChatsDir,
+        mediaStore,
+        paths.persistenceQueueBytes,
+      );
+    this.recordingLifetime = new SessionRecordingLifetime(
+      nativeHistory,
+      sessionId(),
+      this,
+    );
+  }
 
   private getCheckpointService(): CheckpointService {
-    this.checkpointService ??= new CheckpointService(
-      this.deps.config.getLocalMediaStore(),
-    );
-    return this.checkpointService;
+    return (this.checkpointService ??= new CheckpointService(this.mediaStore));
   }
 
   /**
@@ -173,6 +192,8 @@ export class SessionControl implements AgentSessionControl {
    * @requirement:REQ-010
    */
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.admissionClosed)
+      return Promise.reject(new Error('Session disposed'));
     const priorSettled = this.opChain;
     const run = (async () => {
       await priorSettled;
@@ -190,8 +211,8 @@ export class SessionControl implements AgentSessionControl {
    * `target:'latest'` resolves to CONTINUE_LATEST; any other target is a
    * session reference (id or, when options.prefix is set, an id-prefix that the
    * core SessionDiscovery resolves). On success the returned recording service
-   * is adopted as the live recording (installed on Config as the active
-   * recording, same swap semantics as setRecording) and the returned session
+   * is adopted as this owner's live recording (same swap semantics as
+   * setRecording) and the returned session
    * lock is retained. The resumed resources remain local while the prior
    * recording service and session lock are released and the reconstructed
    * IContent history is fed through the client restore path. Only after the new
@@ -217,24 +238,44 @@ export class SessionControl implements AgentSessionControl {
    */
   async resume(
     target: 'latest' | string,
-    _options?: { readonly prefix?: boolean },
+    options?: {
+      readonly prefix?: boolean;
+      readonly startup?: boolean;
+      readonly onStartupRestoreFailure?: (
+        sessionId: string,
+        reason: string,
+      ) => void;
+    },
   ): Promise<readonly IContent[]> {
     // FINDING A1: serialize through the op-chain mutex so a concurrent
     // resume/setRecording/dispose cannot interleave their multi-await
     // recording/integration/lock swaps (use-after-free / orphaned lock).
     return this.runExclusive(async () => {
-      if (target === 'latest') return this.resumeInternal(target);
-      await this.ensureSubscribed();
+      if (target === 'latest')
+        return this.resumeInternal(
+          target,
+          options?.startup,
+          options?.onStartupRestoreFailure,
+        );
+      await this.recordingLifetime.ensureSubscribed();
       const targets = await this.continueTargets();
       const resolved = SessionDiscovery.resolveContinueRef(target, targets);
       if ('error' in resolved) {
         throw new Error(`Failed to resume session: ${resolved.error}`);
       }
       if (resolved.target.kind === 'checkpoint') {
-        await this.forkTarget(resolved.target);
-        return this.deps.resolveClient().getHistory();
+        await this.forkTarget(
+          resolved.target,
+          options?.startup,
+          options?.onStartupRestoreFailure,
+        );
+        return this.nativeHistory.getHistory();
       }
-      return this.resumeInternal(resolved.target.session.sessionId);
+      return this.resumeInternal(
+        resolved.target.session.sessionId,
+        options?.startup,
+        options?.onStartupRestoreFailure,
+      );
     });
   }
 
@@ -262,26 +303,32 @@ export class SessionControl implements AgentSessionControl {
    */
   private async resumeInternal(
     target: 'latest' | string,
+    startup = false,
+    onStartupRestoreFailure?: (sessionId: string, reason: string) => void,
   ): Promise<readonly IContent[]> {
-    await this.ensureSubscribed();
+    await this.recordingLifetime.ensureSubscribed();
     const request: ResumeRequest = {
       continueRef: target === 'latest' ? CONTINUE_LATEST : target,
       projectHash: this.persistenceProjectHash(),
       chatsDir: this.chatsDir(),
-      currentProvider: this.deps.getProvider(),
-      currentModel: this.deps.getModel(),
+      currentProvider: this.getProvider(),
+      currentModel: this.getModel(),
       workspaceDirs: this.workspaceDirs(),
-      mediaStore: this.deps.config.getLocalMediaStore(),
-      maxQueueBytes: this.deps.config.getSessionRecordingQueueByteLimit(),
+      mediaStore: this.mediaStore,
+      maxQueueBytes: this.readRecordingQueueLimit(),
     };
     const result = await resumeSession(request);
     if (!result.ok) {
+      warnSkippedRecordings(logger(), result.skippedRecordings ?? []);
       throw new Error(`Failed to resume session: ${result.error}`);
     }
+    warnSkippedRecordings(logger(), result.skippedRecordings);
     await this.commitPreparedSession(
       result.recording,
       result.lockHandle,
       result.history,
+      startup,
+      onStartupRestoreFailure,
     );
     return result.history;
   }
@@ -290,272 +337,239 @@ export class SessionControl implements AgentSessionControl {
     recording: SessionRecordingService,
     lockHandle: LockHandle,
     history: readonly IContent[],
+    startup = false,
+    onStartupRestoreFailure?: (sessionId: string, reason: string) => void,
   ): Promise<void> {
-    const priorRecording = this.recording;
-    const priorIntegration = this.integration;
-    const priorLockHandle = this.currentLockHandle;
-    const priorNeedsSubscribe = this.integrationNeedsSubscribe;
-    const client = this.deps.resolveClient();
-    const priorHistory = await client.getHistory();
-    const integration = new RecordingIntegration(
+    const priorRecording = this.recordingLifetime.recording;
+    const priorIntegration = this.recordingLifetime.integration;
+    const priorLockHandle = this.recordingLifetime.currentLockHandle;
+    const priorNeedsSubscribe =
+      this.recordingLifetime.integrationNeedsSubscribe;
+    const priorSessionId = this.recordingLifetime.recordingSessionId;
+    const { priorHistory, integration } = await this.prepareRecording(
       recording,
-      this.deps.config.createSessionPersistenceService(
-        recording.getSessionId(),
-      ),
+      lockHandle,
     );
     let historyReplacementAttempted = false;
+    let historyReplacementCompleted = false;
+    let adoptionAttempted = false;
     let priorIntegrationUnsubscribed = false;
     try {
       if (priorIntegration !== null && !priorNeedsSubscribe) {
         priorIntegration.unsubscribeFromHistory();
         priorIntegrationUnsubscribed = true;
       }
-      historyReplacementAttempted = true;
-      await client.setHistory(history);
-      const subscribed = this.attachIntegrationToHistory(integration);
-      this.deps.config.setSessionRecordingService(recording);
-      this.recording = recording;
-      this.integration = integration;
-      this.integrationNeedsSubscribe = !subscribed;
-      this.currentLockHandle = lockHandle;
+      historyReplacementAttempted = !startup || history.length > 0;
+      await this.replacePreparedHistory(history, startup);
+      historyReplacementCompleted = true;
+      this.publishPreparedHistory(
+        history,
+        integration,
+        recording,
+        priorSessionId,
+        () => {
+          adoptionAttempted = true;
+        },
+      );
+      this.recordingLifetime.recording = recording;
+      this.recordingLifetime.integration = integration;
+      this.recordingLifetime.currentLockHandle = lockHandle;
+      this.recordingLifetime.recordingSessionId = recording.getSessionId();
     } catch (error: unknown) {
-      const rollbackFailures = await rollbackPreparedSessionArtifacts({
+      const failures = await rollbackPreparedSessionArtifacts({
         integration,
         recording,
         lockHandle,
       });
-      this.recording = priorRecording;
-      this.integration = priorIntegration;
-      this.integrationNeedsSubscribe = priorNeedsSubscribe;
-      this.currentLockHandle = priorLockHandle;
-      await captureRollbackFailure(rollbackFailures, () =>
-        this.deps.config.setSessionRecordingService(
-          priorRecording ?? undefined,
-        ),
+      await this.undoIdentity(priorSessionId, adoptionAttempted, failures);
+      this.recordingLifetime.recording = priorRecording;
+      this.recordingLifetime.integration = priorIntegration;
+      this.recordingLifetime.integrationNeedsSubscribe = priorNeedsSubscribe;
+      this.recordingLifetime.currentLockHandle = priorLockHandle;
+      await this.recordingLifetime.restoreRecordingHistory(
+        priorHistory,
+        startup,
+        historyReplacementAttempted,
+        priorIntegrationUnsubscribed,
+        failures,
       );
-      if (historyReplacementAttempted) {
-        await captureRollbackFailure(rollbackFailures, () =>
-          client.setHistory(priorHistory),
+      if (
+        startup &&
+        historyReplacementAttempted &&
+        !historyReplacementCompleted &&
+        failures.length === 0
+      )
+        onStartupRestoreFailure?.(
+          recording.getSessionId(),
+          error instanceof Error ? error.message : String(error),
         );
-      }
-      if (priorIntegrationUnsubscribed && priorIntegration !== null) {
-        this.integrationNeedsSubscribe = true;
-        await captureRollbackFailure(rollbackFailures, () => {
-          this.integrationNeedsSubscribe =
-            !this.attachIntegrationToHistory(priorIntegration);
-        });
-      }
-      if (rollbackFailures.length > 0) {
-        throw new AggregateError(
-          [error, ...rollbackFailures],
-          'Session transition and rollback both failed',
-        );
-      }
-      throw error;
+      rethrowSessionTransitionFailure(error, failures);
     }
 
-    const cleanupFailures = await cleanupSessionResources(
+    this.adoptedPath = recording.getFilePath();
+    await cleanupPreviousSession(
       priorIntegration,
       priorRecording,
       priorLockHandle,
     );
-    if (cleanupFailures.length === 1) throw cleanupFailures[0];
-    if (cleanupFailures.length > 1) {
-      throw new AggregateError(
-        cleanupFailures,
-        'Previous session cleanup failed after transition',
-      );
+  }
+
+  private prepareRecording(
+    recording: SessionRecordingService,
+    lockHandle: LockHandle,
+  ): ReturnType<typeof prepareSessionArtifacts> {
+    return prepareSessionArtifacts(
+      recording,
+      lockHandle,
+      this.persistence.forRecording(recording.getSessionId()),
+      this.nativeHistory.getHistory,
+    );
+  }
+
+  private async replacePreparedHistory(
+    history: readonly IContent[],
+    startup: boolean,
+  ): Promise<void> {
+    if (startup) {
+      if (history.length > 0)
+        await this.nativeHistory.restoreHistory(history, this);
+    } else {
+      await this.nativeHistory.setHistory(history, { historyOrigin: this });
     }
   }
 
-  /**
-   * Re-attempts a previously-deferred integration subscription (FINDING A3).
-   * When a prior startRecording/resume committed an integration but could not
-   * subscribe it (the client HistoryService was unavailable at attach time,
-   * leaving continuous recording dead), the next state-mutating operation calls
-   * this at its start (inside {@link runExclusive}) to re-attach it now that the
-   * HistoryService may exist. No-op when nothing is pending or the service is
-   * still unavailable (the flag is kept for a later attempt). A subscribe throw
-   * is self-healing: the dead integration is disposed + cleared and the flag
-   * reset so the operation can proceed to build a fresh subscription rather than
-   * failing permanently on a poisoned listener.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private async ensureSubscribed(): Promise<void> {
-    if (!this.integrationNeedsSubscribe) {
-      return;
-    }
-    const integration = this.integration;
-    if (integration === null) {
-      this.integrationNeedsSubscribe = false;
-      return;
-    }
-    const historyService = this.deps.resolveClient().getHistoryService();
-    if (historyService === null) {
-      return;
-    }
-    try {
-      integration.subscribeToHistory(historyService);
-      this.integrationNeedsSubscribe = false;
-    } catch (error) {
-      const deadRecording = this.recording;
-      const deadLockHandle = this.currentLockHandle;
-      this.recording = null;
-      this.integration = null;
-      this.integrationNeedsSubscribe = false;
-      this.currentLockHandle = null;
-      this.deps.config.setSessionRecordingService(undefined);
-      const cleanupFailures = await cleanupSessionResources(
-        integration,
-        deadRecording,
-        deadLockHandle,
-      );
-      logger.warn(
-        () =>
-          `ensureSubscribed: re-attach failed for session ${this.deps.sessionId()}; ` +
-          `dropped the dead integration so the operation can rebuild it: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-      );
-      if (cleanupFailures.length > 0) {
-        throw new AggregateError(
-          [error, ...cleanupFailures],
-          'Session re-subscription and cleanup failed',
-        );
-      }
-      throw error;
-    }
+  private undoIdentity(
+    priorSessionId: string,
+    adoptionAttempted: boolean,
+    failures: unknown[],
+  ): Promise<void> {
+    return restoreConfigSessionId(
+      this.readOwnedSessionId,
+      this.adoptOwnedSessionId,
+      this.sessionIdentityOwnership,
+      priorSessionId,
+      adoptionAttempted,
+      failures,
+    );
   }
 
-  async createCheckpoint(name: string): Promise<CheckpointInfo> {
+  private publishPreparedHistory(
+    history: readonly IContent[],
+    integration: RecordingIntegration,
+    recording: SessionRecordingService,
+    priorSessionId: string,
+    adoptionStarted: () => void,
+  ): void {
+    integration.rememberRecordedHistory(history);
+    this.recordingLifetime.integrationNeedsSubscribe =
+      !this.recordingLifetime.attachHistory(integration);
+    adoptRecordingSessionId(
+      this.readOwnedSessionId,
+      this.adoptOwnedSessionId,
+      this.sessionIdentityOwnership,
+      priorSessionId,
+      recording,
+      adoptionStarted,
+    );
+  }
+
+  flushRecording = (event?: SessionRecordingEvent): Promise<void> =>
+    this.runExclusive(async () => {
+      await this.recordingLifetime.ensureSubscribed();
+      recordSessionEvent(this.recordingLifetime.integration, event);
+      await this.recordingLifetime.integration?.flushAtTurnBoundary();
+    });
+
+  recordRecordingEvent = this.flushRecording;
+
+  /** Internal refusal journaling (issue #4036); not on the public surface. */
+  recordRefusal = (refusal: RefusalPayload): Promise<void> =>
+    this.recordingLifetime.recordRefusal(refusal);
+
+  prepareRefusalRewrite = (
+    rewrite: RefusalRewritePayload,
+  ): Promise<PreparedHistoryBatchEffect | undefined> =>
+    this.recordingLifetime.prepareRefusalRewrite(rewrite);
+
+  async createCheckpoint(
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<CheckpointInfo> {
     return this.runExclusive(async () => {
-      await this.ensureSubscribed();
-      if (this.recording === null) {
+      await this.recordingLifetime.ensureSubscribed();
+      if (this.recordingLifetime.recording === null) {
         await this.startRecording();
       }
-      const recording = this.requireRecording();
-      await this.integration?.flushAtTurnBoundary();
+      const recording = this.recordingLifetime.requireRecording();
+      await this.recordingLifetime.integration?.flushAtTurnBoundary();
       const created = await this.getCheckpointService().createCheckpoint(
         recording,
         this.persistenceProjectHash(),
         name,
+        options?.overwrite === true,
       );
       const replay = await this.replayRecording(recording);
-      const checkpoint = replay.checkpoints?.find(
-        (candidate) => candidate.checkpointId === created.checkpointId,
+      return checkpointInfoFromReplay(
+        replay,
+        created.checkpointId,
+        recording.getSessionId(),
       );
-      if (checkpoint === undefined) {
-        throw new Error('Created checkpoint was not durable');
-      }
-      return {
-        checkpointId: checkpoint.checkpointId,
-        name: checkpoint.name,
-        sessionId: recording.getSessionId(),
-        sequence: checkpoint.sequence,
-        createdAt: checkpoint.createdAt,
-      };
     });
   }
 
   async forkFromCheckpoint(ref: string): Promise<SessionInfo> {
     return this.runExclusive(async () => {
-      await this.ensureSubscribed();
+      await this.recordingLifetime.ensureSubscribed();
       const target = await this.resolveCheckpointTarget(ref);
       return this.forkTarget(target);
     });
   }
 
   async listCheckpoints(): Promise<readonly CheckpointInfo[]> {
-    return this.runExclusive(async () => {
-      const targets = await this.continueTargets();
-      const checkpoints: CheckpointInfo[] = [];
-      const replayByFilePath = new Map<string, ReplayResult>();
-      for (const target of targets) {
-        if (target.kind !== 'checkpoint') continue;
-        let replay = replayByFilePath.get(target.source.filePath);
-        if (replay === undefined) {
-          replay = await replaySession(
-            target.source.filePath,
-            this.persistenceProjectHash(),
-            { mediaStore: this.deps.config.getLocalMediaStore() },
-          );
-          replayByFilePath.set(target.source.filePath, replay);
-        }
-        const checkpoint = replay.ok
-          ? replay.checkpoints?.find(
-              (candidate) => candidate.checkpointId === target.checkpointId,
-            )
-          : undefined;
-        if (checkpoint !== undefined && !checkpoint.deleted) {
-          checkpoints.push({
-            checkpointId: checkpoint.checkpointId,
-            name: checkpoint.name,
-            sessionId: target.source.sessionId,
-            sequence: checkpoint.sequence,
-            createdAt: checkpoint.createdAt,
-          });
-        }
-      }
-      return checkpoints;
-    });
+    return this.runExclusive(async () =>
+      this.getCheckpointService().listDiscoveredCheckpoints(
+        await this.continueTargets(),
+        this.persistenceProjectHash(),
+      ),
+    );
   }
 
-  async renameCheckpoint(ref: string, name: string): Promise<void> {
-    await this.runExclusive(async () => {
-      const target = await this.resolveCheckpointTarget(ref);
-      const trimmedName = name.trim();
-      if (target.checkpointName === trimmedName) return;
-      if (this.recording?.getSessionId() === target.source.sessionId) {
-        await this.getCheckpointService().renameCheckpoint(
-          this.recording,
-          this.persistenceProjectHash(),
-          target.checkpointId,
-          trimmedName,
-        );
-        return;
-      }
-      const validatedName = await SessionDiscovery.validateAvailableName(
-        trimmedName,
-        this.chatsDir(),
-        this.persistenceProjectHash(),
-      );
-      await this.getCheckpointService().renameCheckpointClosed(
-        target.source.filePath,
+  async renameCheckpoint(
+    ref: string,
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<void> {
+    await this.runExclusive(async () =>
+      this.getCheckpointService().renameCheckpointTarget(
+        await this.resolveCheckpointTarget(ref),
+        this.recordingLifetime.recording,
         this.persistenceProjectHash(),
         this.chatsDir(),
-        target.source.sessionId,
-        target.checkpointId,
-        validatedName,
-      );
-    });
+        name,
+        options,
+      ),
+    );
   }
 
   async deleteCheckpoint(ref: string): Promise<void> {
-    await this.runExclusive(async () => {
-      const target = await this.resolveCheckpointTarget(ref);
-      if (this.recording?.getSessionId() === target.source.sessionId) {
-        await this.getCheckpointService().deleteCheckpoint(
-          this.recording,
-          this.persistenceProjectHash(),
-          target.checkpointId,
-        );
-        return;
-      }
-      await this.getCheckpointService().deleteCheckpointClosed(
-        target.source.filePath,
+    await this.runExclusive(async () =>
+      this.getCheckpointService().deleteCheckpointTarget(
+        await this.resolveCheckpointTarget(ref),
+        this.recordingLifetime.recording,
         this.persistenceProjectHash(),
         this.chatsDir(),
-        target.source.sessionId,
-        target.checkpointId,
-      );
-    });
+      ),
+    );
   }
 
-  async nameCurrentSession(name: string): Promise<void> {
+  async nameCurrentSession(
+    name: string,
+    options?: { readonly overwrite?: boolean },
+  ): Promise<void> {
     await this.runExclusive(async () => {
-      if (this.recording === null) await this.startRecording();
-      const recording = this.requireRecording();
+      if (this.recordingLifetime.recording === null)
+        await this.startRecording();
+      const recording = this.recordingLifetime.requireRecording();
       const normalizedName = name.trim();
       const replay = await this.replayRecording(recording);
       if (replay.sessionName === normalizedName) return;
@@ -563,6 +577,7 @@ export class SessionControl implements AgentSessionControl {
         recording,
         this.persistenceProjectHash(),
         normalizedName,
+        options?.overwrite === true,
       );
     });
   }
@@ -583,66 +598,41 @@ export class SessionControl implements AgentSessionControl {
   async listSessions(): Promise<readonly SessionInfo[]> {
     return this.runExclusive(async () => {
       const targets = await this.continueTargets();
-      const sessions: SessionInfo[] = [];
-      for (const target of targets) {
-        if (target.kind !== 'session') continue;
-        sessions.push(await this.sessionInfoFor(target.session));
-      }
-      return sessions;
+      return Promise.all(
+        targets
+          .filter((target) => target.kind === 'session')
+          .map((target) => this.sessionInfoFor(target.session)),
+      );
     });
   }
 
+  listBrowserTargets = () => this.runExclusive(() => this.continueTargets());
+  listBrowserTargetsDetailed = () =>
+    this.runExclusive(() => this.discoverContinueTargets());
   async deleteSession(ref: string): Promise<void> {
     await this.runExclusive(async () => {
-      const chatsDir = this.chatsDir();
-      const projectHash = this.persistenceProjectHash();
-      const targets = await SessionDiscovery.listContinueTargets(
-        chatsDir,
-        projectHash,
-        this.deps.config.getLocalMediaStore(),
+      await deleteDiscoveredSession(
+        ref,
+        await this.continueTargets(),
+        this.recordingLifetime.recording?.getSessionId(),
+        this.chatsDir(),
+        this.persistenceProjectHash(),
       );
-      const resolved = SessionDiscovery.resolveContinueRef(ref, targets);
-      if ('error' in resolved) throw new Error(resolved.error);
-      if (resolved.target.kind !== 'session') {
-        throw new Error(`Continue target '${ref}' is not a session`);
-      }
-      if (
-        this.recording?.getSessionId() === resolved.target.session.sessionId
-      ) {
-        throw new Error('Cannot delete the active session');
-      }
-      const result = await deleteRecordedSession(
-        resolved.target.session.sessionId,
-        chatsDir,
-        projectHash,
-      );
-
-      if (!result.ok) throw new Error(result.error);
     });
   }
 
   async exportSession(ref: string, destination: string): Promise<void> {
-    await this.runExclusive(async () => {
-      const targets = await this.continueTargets();
-      const resolved = SessionDiscovery.resolveContinueRef(ref, targets);
-      if ('error' in resolved) throw new Error(resolved.error);
-      const source =
-        resolved.target.kind === 'session'
-          ? resolved.target.session
-          : resolved.target.source;
-      if (this.recording?.getSessionId() === source.sessionId) {
-        if (this.integration !== null) {
-          await this.integration.flushAtTurnBoundary();
-        }
-        await this.recording.flush();
-      }
-      await exportSessionMediaPackage(
-        source.filePath,
-        this.persistenceProjectHash(),
-        this.deps.config.getLocalMediaStore(),
+    await this.runExclusive(async () =>
+      exportRecordedSession(
+        ref,
         destination,
-      );
-    });
+        await this.discoverContinueTargets(),
+        this.persistenceProjectHash(),
+        this.mediaStore,
+        this.recordingLifetime.recording,
+        this.recordingLifetime.integration,
+      ),
+    );
   }
 
   async importSession(packageDirectory: string): Promise<SessionInfo> {
@@ -651,7 +641,7 @@ export class SessionControl implements AgentSessionControl {
         packageDirectory,
         this.chatsDir(),
         this.persistenceProjectHash(),
-        this.deps.config.getLocalMediaStore(),
+        this.mediaStore,
         async (imported) => {
           await this.resumeInternal(imported.sessionId);
           return this.currentSessionInfo();
@@ -660,62 +650,141 @@ export class SessionControl implements AgentSessionControl {
     );
   }
 
-  async clearHistory(): Promise<void> {
-    await this.runExclusive(async () => {
-      const client = this.deps.resolveClient();
-      const history = await client.getHistory();
-      const recording = this.requireRecording();
-      const result = await new HistoryMutationService().clear(
-        history,
-        recording,
-        async (remainingHistory) => {
-          const admission = new MediaAdmissionService(
-            this.deps.config.getLocalMediaStore(),
-          );
-          const context = {
-            turnId: 'clear-history-preflight',
-            source: 'clear-history-preflight',
-          };
-          const admitted = await admission.admitContents(
-            remainingHistory,
-            context,
-          );
-          await admission.releaseContents(admitted, context);
-        },
+  async restoreTurns(turns: number): Promise<{
+    readonly remainingHistory: readonly IContent[];
+    readonly itemsRemoved: number;
+  }> {
+    return this.runExclusive(async () => {
+      await this.recordingLifetime.ensureSubscribed();
+      return restoreOwnerTurns(
+        turns,
+        this.nativeHistory,
+        this.recordingLifetime.requireRecording(),
+        this.recordingLifetime.integration,
+        this,
+        () => this.recordingLifetime.resubscribeIntegration(),
       );
-      if (!result.ok) throw new Error(result.error);
-      this.integration?.unsubscribeFromHistory();
-      const mutationFailures: unknown[] = [];
-      try {
-        await client.resetChat();
-        await client.restoreHistory(result.remainingHistory);
-      } catch (error: unknown) {
-        mutationFailures.push(error);
-        try {
-          await client.setHistory(history);
-        } catch (rollbackError: unknown) {
-          mutationFailures.push(rollbackError);
-        }
-        try {
-          await this.restoreRecordedHistory(
-            recording,
-            history.slice(result.remainingHistory.length),
-          );
-        } catch (rollbackError: unknown) {
-          mutationFailures.push(rollbackError);
-        }
-      }
-      const resubscribeError = this.resubscribeIntegration();
-      if (resubscribeError !== undefined)
-        mutationFailures.push(resubscribeError);
-      if (mutationFailures.length > 1) {
-        throw new AggregateError(
-          mutationFailures,
-          'History mutation, rollback, or recording resubscription failed',
-        );
-      }
-      if (mutationFailures.length === 1) throw mutationFailures[0];
     });
+  }
+  readonly readHistorySnapshot: AgentSessionControl['readHistorySnapshot'] =
+    () => this.nativeHistory.readHistorySnapshot();
+
+  readonly isHistoryInitialized = (): boolean =>
+    this.nativeHistory.hasChatInitialized();
+
+  readonly readInitializedHistory = (): readonly IContent[] | null =>
+    this.nativeHistory.readInitializedHistory();
+
+  readonly replaceHistory = (history: readonly IContent[]): Promise<void> =>
+    this.runExclusive(() =>
+      this.nativeHistory.replaceNativeHistory(history, this, () =>
+        this.recordingLifetime.ensureSubscribed(),
+      ),
+    );
+
+  private readonly historyObservers = new Set<() => void>();
+
+  readonly subscribeHistoryTokens = (
+    publish: (count: number) => void,
+  ): (() => void) => {
+    if (this.admissionClosed) throw new Error('Session disposed');
+    return this.nativeHistory.subscribeHistoryTokens(
+      this.historyObservers,
+      publish,
+    );
+  };
+
+  readonly attachRecordingHistory = (recording: RecordingIntegration): void =>
+    this.nativeHistory.attachRecordingHistory(recording);
+
+  readonly connectRecordingHistory = (
+    readRecording: () => RecordingIntegration | null,
+  ): (() => void) => {
+    if (this.admissionClosed) throw new Error('Session disposed');
+    return this.nativeHistory.connectRecordingHistory(
+      this.historyObservers,
+      readRecording,
+    );
+  };
+
+  getHistory = (): Promise<readonly IContent[]> =>
+    this.runExclusive(() => this.nativeHistory.getHistory());
+
+  getSessionId = (): string => this.recordingLifetime.recordingSessionId;
+
+  startNewSession = (): Promise<void> =>
+    this.withSessionTransition(() =>
+      this.runExclusive(() => this.startNewSessionTransition()),
+    );
+  private async startNewSessionTransition(): Promise<void> {
+    const ownsConfig = this.sessionIdentityOwnership === 'config';
+    if (ownsConfig && this.readOwnedSessionId() !== this.getSessionId()) {
+      throw new Error('Cannot replace a session owned by another facade');
+    }
+    const nextSessionId = crypto.randomUUID();
+    const candidate = await this.prepareNewSessionClient(nextSessionId);
+    let recording: SessionRecordingService | null = null;
+    let integration: RecordingIntegration | null = null;
+    let retirementStarted = false;
+    try {
+      if (this.getRecording().enabled) {
+        recording = await SessionRecordingService.createLocked({
+          sessionId: nextSessionId,
+          projectHash: basename(this.paths.projectTempDir),
+          chatsDir: this.paths.projectChatsDir,
+          workspaceDirs: [...this.directories()],
+          cwd: this.paths.projectRoot,
+          provider: this.getProvider(),
+          model: this.getModel(),
+          mediaStore: this.mediaStore,
+          maxQueueBytes: this.readRecordingQueueLimit(),
+        });
+        integration = new RecordingIntegration(
+          recording,
+          this.persistence.forRecording(nextSessionId),
+        );
+        candidate.attachRecording(integration, this);
+      }
+      retirementStarted = true;
+      await this.recordingLifetime.teardownActiveSession();
+      await candidate.retire();
+      candidate.publish();
+      if (ownsConfig) this.adoptOwnedSessionId(nextSessionId);
+      this.recordingLifetime.recordingSessionId = nextSessionId;
+      this.adoptedPath = null;
+      this.recordingLifetime.recording = recording;
+      this.recordingLifetime.integration = integration;
+    } catch (error) {
+      if (retirementStarted) {
+        this.closeAdmission();
+        this.closeSessionAdmission();
+      }
+      const failures = await cleanupSessionResources(
+        integration,
+        recording,
+        null,
+      );
+      await captureRollbackFailure(failures, () => candidate.discard());
+      if (failures.length > 0)
+        throw new AggregateError(
+          [error, ...failures],
+          'New session transition and cleanup failed',
+        );
+      throw error;
+    }
+  }
+
+  async clearHistory(): Promise<void> {
+    await this.runExclusive(() =>
+      clearOwnerHistory(
+        this.nativeHistory,
+        this.recordingLifetime.requireRecording(),
+        this.recordingLifetime.integration,
+        this,
+        this.mediaStore,
+        () => this.recordingLifetime.resubscribeIntegration(),
+      ),
+    );
   }
 
   /**
@@ -735,7 +804,7 @@ export class SessionControl implements AgentSessionControl {
         await this.startRecording();
         return;
       }
-      await this.stopRecording();
+      await this.recordingLifetime.teardownActiveSession();
     });
   }
 
@@ -747,81 +816,80 @@ export class SessionControl implements AgentSessionControl {
    * @requirement:REQ-010
    */
   getRecording(): SessionRecordingState {
-    const service = this.recording;
-    const enabled = service?.isActive() ?? false;
-    const path = service?.getFilePath() ?? null;
-    return {
-      enabled,
-      format: RECORDING_FORMAT,
-      ...(path !== null ? { path } : {}),
-    };
+    return readRecordingState(
+      this.recordingLifetime.recording,
+      RECORDING_FORMAT,
+    );
   }
 
-  private requireRecording(): SessionRecordingService {
-    if (this.recording?.isActive() !== true) {
-      throw new Error('No active recording');
-    }
-    return this.recording;
+  getRecordingTitle(): string | null | undefined {
+    return this.recordingLifetime.recording?.getSessionMetadataTitle();
+  }
+
+  async recordRecordingTitle(title: string | null): Promise<void> {
+    await this.runExclusive(async () => {
+      if (this.recordingLifetime.recording?.isActive() !== true) return;
+      this.recordingLifetime.recording.recordSessionMetadata(title);
+      await this.recordingLifetime.recording.flush();
+    });
   }
 
   private async replayRecording(
     recording: SessionRecordingService,
   ): Promise<Extract<ReplayResult, { ok: true }>> {
-    const filePath = recording.getFilePath();
-    if (filePath === null) throw new Error('Recording is not materialized');
-    const replay = await replaySession(
-      filePath,
+    return replayOwnerRecording(
+      recording.getFilePath(),
       this.persistenceProjectHash(),
-      {
-        mediaStore: this.deps.config.getLocalMediaStore(),
-      },
+      this.mediaStore,
     );
-    if (!replay.ok) throw new Error(replay.error);
-    return replay;
   }
 
-  private continueTargets(): Promise<ContinueTarget[]> {
-    return SessionDiscovery.listContinueTargets(
+  /** Readable continue targets; skipped recordings go to the module logger. */
+  private continueTargets = async (): Promise<ContinueTarget[]> =>
+    (await this.discoverContinueTargets()).targets;
+
+  /** Targets plus the unreadable recordings discovery skipped. */
+  private async discoverContinueTargets() {
+    const listing = await SessionDiscovery.listContinueTargetsDetailed(
       this.chatsDir(),
       this.persistenceProjectHash(),
-      this.deps.config.getLocalMediaStore(),
+      this.mediaStore,
     );
+    warnSkippedRecordings(logger(), listing.unreadableRecordings);
+    return listing;
   }
 
   private async resolveCheckpointTarget(
     ref: string,
   ): Promise<Extract<ContinueTarget, { kind: 'checkpoint' }>> {
-    const targets = await this.continueTargets();
-    const exact = targets.filter(
-      (target): target is Extract<ContinueTarget, { kind: 'checkpoint' }> =>
-        target.kind === 'checkpoint' &&
-        (target.checkpointId === ref || target.checkpointName === ref),
-    );
-    if (exact.length === 1) return exact[0];
-    if (exact.length > 1)
-      throw new Error(`Ambiguous checkpoint reference '${ref}'`);
-    throw new Error(`Checkpoint '${ref}' not found`);
+    return resolveCheckpointTarget(ref, await this.continueTargets());
   }
 
   private async forkTarget(
     target: Extract<ContinueTarget, { kind: 'checkpoint' }>,
+    startup = false,
+    onStartupRestoreFailure?: (sessionId: string, reason: string) => void,
   ): Promise<SessionInfo> {
-    if (this.recording?.getSessionId() === target.source.sessionId) {
-      await this.recording.flush();
+    if (
+      this.recordingLifetime.recording?.getSessionId() ===
+      target.source.sessionId
+    ) {
+      await this.recordingLifetime.recording.flush();
     }
     const activeSource =
-      this.recording?.getSessionId() === target.source.sessionId
-        ? this.recording
+      this.recordingLifetime.recording?.getSessionId() ===
+      target.source.sessionId
+        ? this.recordingLifetime.recording
         : undefined;
     const result = await new SessionTransitionService({
-      mediaStore: this.deps.config.getLocalMediaStore(),
-      maxQueueBytes: this.deps.config.getSessionRecordingQueueByteLimit(),
+      mediaStore: this.mediaStore,
+      maxQueueBytes: this.readRecordingQueueLimit(),
     }).forkFromCheckpoint(
       target,
       this.chatsDir(),
       this.persistenceProjectHash(),
-      this.deps.getProvider(),
-      this.deps.getModel(),
+      this.getProvider(),
+      this.getModel(),
       this.workspaceDirs(),
       activeSource,
     );
@@ -830,62 +898,23 @@ export class SessionControl implements AgentSessionControl {
       result.recording,
       result.lockHandle,
       result.history,
+      startup,
+      onStartupRestoreFailure,
     );
     return this.currentSessionInfo();
   }
 
   private async currentSessionInfo(): Promise<SessionInfo> {
-    const recording = this.requireRecording();
-    const targets = await this.continueTargets();
-    const target = targets.find(
-      (candidate) =>
-        candidate.kind === 'session' &&
-        candidate.session.sessionId === recording.getSessionId(),
-    );
-    if (target?.kind === 'session') return this.sessionInfoFor(target.session);
-    const replay = await this.replayRecording(recording);
-    return this.sessionInfoFromReplay(
-      recording.getSessionId(),
-      replay,
-      new Date().toISOString(),
-    );
-  }
-
-  private async sessionInfoFor(summary: SessionSummary): Promise<SessionInfo> {
-    const replay = await replaySession(
-      summary.filePath,
+    return currentSessionInfo(
+      this.recordingLifetime.requireRecording(),
+      await this.continueTargets(),
       this.persistenceProjectHash(),
-      { mediaStore: this.deps.config.getLocalMediaStore() },
-    );
-    if (!replay.ok) throw new Error(replay.error);
-    return this.sessionInfoFromReplay(
-      summary.sessionId,
-      replay,
-      summary.lastModified.toISOString(),
+      this.mediaStore,
     );
   }
 
-  private sessionInfoFromReplay(
-    id: string,
-    replay: Extract<ReplayResult, { ok: true }>,
-    modifiedAt: string,
-  ): SessionInfo {
-    return {
-      id,
-      name: replay.sessionName ?? null,
-      title: replay.metadata.title,
-      createdAt: replay.metadata.startTime,
-      modifiedAt,
-      ...(replay.ancestry === undefined
-        ? {}
-        : {
-            parentSessionId: replay.ancestry.parentSessionId,
-            parentSequence: replay.ancestry.parentSequence,
-            checkpointId: replay.ancestry.checkpointId,
-            checkpointName: replay.ancestry.checkpointName,
-          }),
-    };
-  }
+  private sessionInfoFor = (summary: SessionSummary): Promise<SessionInfo> =>
+    readSessionInfo(summary, this.persistenceProjectHash(), this.mediaStore);
 
   // ─── Recording helpers ───────────────────────────────────────────────────
 
@@ -893,10 +922,8 @@ export class SessionControl implements AgentSessionControl {
    * Starts a fresh recording service for this session, replacing any prior one
    * (the prior service + integration are flushed + disposed first). The current
    * history is recorded as content events so the file materializes and
-   * getRecording().path is defined. The freshly built service is installed on
-   * Config via setSessionRecordingService so the rest of the system (which reads
-   * the active recording via config.getSessionRecordingService) observes the
-   * swap. A RecordingIntegration is then subscribed to the client's
+   * getRecording().path is defined. The freshly built service belongs to this
+   * session owner. A RecordingIntegration is subscribed to the client's
    * HistoryService so EVERY subsequent turn's 'contentAdded' event is appended
    * to the JSONL file — this is what makes recording continuous rather than a
    * one-shot snapshot.
@@ -907,7 +934,7 @@ export class SessionControl implements AgentSessionControl {
    * stored service), so getHistoryService() is non-null here and the single
    * subscription established now captures all future turns. If it is
    * nonetheless null at this moment (no client/chat), the integration is still
-   * created and Config still owns the service; the subscription is deferred
+   * created and this owner retains the service; the subscription is deferred
    * (integrationNeedsSubscribe) and the next startRecording/resume re-attempts
    * it via {@link ensureSubscribed} (FINDING A3).
    *
@@ -920,37 +947,41 @@ export class SessionControl implements AgentSessionControl {
     // FINDING A3: re-attach any previously-dead integration before replacing it,
     // so a pending-subscribe flag from an earlier null-history enable does not
     // survive across the fresh service swap.
-    await this.ensureSubscribed();
-    await this.stopRecording();
+    await this.recordingLifetime.ensureSubscribed();
+    await this.recordingLifetime.teardownActiveSession();
     const service = await SessionRecordingService.createLocked({
-      sessionId: this.deps.sessionId(),
+      sessionId: this.recordingLifetime.recordingSessionId,
       projectHash: this.persistenceProjectHash(),
       chatsDir: this.chatsDir(),
       workspaceDirs: this.workspaceDirs(),
-      cwd: this.deps.config.getProjectRoot(),
-      provider: this.deps.getProvider(),
-      model: this.deps.getModel(),
-      mediaStore: this.deps.config.getLocalMediaStore(),
-      maxQueueBytes: this.deps.config.getSessionRecordingQueueByteLimit(),
+      cwd: this.paths.projectRoot,
+      provider: this.getProvider(),
+      model: this.getModel(),
+      resolveProviderModel: () => ({
+        provider: this.getProvider(),
+        model: this.getModel(),
+      }),
+      mediaStore: this.mediaStore,
+      maxQueueBytes: this.readRecordingQueueLimit(),
     });
-    const history = await this.deps.resolveClient().getHistory();
-    for (const item of history) {
-      service.recordContent(item);
-    }
-    await service.flush();
-    // FINDING F8: build + subscribe the integration BEFORE committing
-    // this.recording and the Config recording service, so a subscribe failure
-    // cannot leave recording PARTIALLY enabled (fields/Config set with no live
-    // integration). On failure dispose the integration AND the freshly built
-    // service (neither is referenced by any field yet) and rethrow; the instance
-    // fields stay untouched so recording remains cleanly disabled.
-    const integration = new RecordingIntegration(
-      service,
-      this.deps.config.createSessionPersistenceService(service.getSessionId()),
-    );
-    let subscribed: boolean;
+    let integration: RecordingIntegration | null = null;
     try {
-      subscribed = this.attachIntegrationToHistory(integration);
+      const history = await this.nativeHistory.getHistory();
+      await restartRecording(service, this.adoptedPath, this.mediaStore);
+      this.nativeHistory.seedRecording(service, history, this);
+      await service.flush();
+      integration = new RecordingIntegration(
+        service,
+        this.persistence.forRecording(service.getSessionId()),
+      );
+      // The seed was just written to the journal. History held outside the
+      // HistoryService (set before the chat starts) reaches the service later,
+      // when the chat starts; the integration must treat it as recorded then.
+      integration.rememberRecordedHistory(history);
+      const subscribed = this.recordingLifetime.attachHistory(integration);
+      this.recordingLifetime.recording = service;
+      this.recordingLifetime.integration = integration;
+      this.recordingLifetime.integrationNeedsSubscribe = !subscribed;
     } catch (error: unknown) {
       const cleanupFailures = await cleanupSessionResources(
         integration,
@@ -965,126 +996,17 @@ export class SessionControl implements AgentSessionControl {
       }
       throw error;
     }
-    this.recording = service;
-    this.deps.config.setSessionRecordingService(service);
-    this.integration = integration;
-    // FINDING A3: when the HistoryService was unavailable the integration is
-    // committed but dead; flag it so a later operation re-attaches it rather
-    // than leaving continuous recording permanently off.
-    this.integrationNeedsSubscribe = !subscribed;
   }
 
-  private async restoreRecordedHistory(
-    recording: SessionRecordingService,
-    removedHistory: readonly IContent[],
+  async persistSemanticMediaPurge(
+    history: readonly IContent[],
+    frontier: SemanticMediaPurgeFrontier,
   ): Promise<void> {
-    for (const content of removedHistory) recording.recordContent(content);
-    await recording.flush();
-    if (!recording.isActive()) {
-      throw new Error('Recording failed during history rollback');
-    }
-  }
-
-  private resubscribeIntegration(): Error | undefined {
-    const integration = this.integration;
-    if (integration === null) return undefined;
-    try {
-      this.integrationNeedsSubscribe =
-        !this.attachIntegrationToHistory(integration);
-      return undefined;
-    } catch (error: unknown) {
-      this.integrationNeedsSubscribe = true;
-      return error instanceof Error ? error : new Error(String(error));
-    }
-  }
-
-  /**
-   * Subscribes `integration` to the client's HistoryService so future
-   * 'contentAdded'/compression events are appended continuously; when no
-   * HistoryService is available yet the integration is left unsubscribed and a
-   * warning is logged (a later start/resume re-attempts the subscription via
-   * {@link ensureSubscribed}, FINDING A3). Pure attach step shared by
-   * startRecording and resumeInternal; it commits NO instance state so callers
-   * control ownership/rollback. Returns true when the subscription was
-   * established, false when it was deferred (no HistoryService yet) so the
-   * caller can set integrationNeedsSubscribe.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private attachIntegrationToHistory(
-    integration: RecordingIntegration,
-  ): boolean {
-    const historyService = this.deps.resolveClient().getHistoryService();
-    if (historyService !== null) {
-      integration.subscribeToHistory(historyService);
-      return true;
-    }
-    // No HistoryService yet: the integration is left unsubscribed, so NO
-    // subsequent turn is appended until a later start/resume re-attempts the
-    // subscription. Left silent this is an invisible continuous-recording
-    // loss; warn so it is diagnosable AND flag it for bounded re-attach.
-    logger.warn(
-      () =>
-        `attachIntegrationToHistory: HistoryService unavailable for session ${this.deps.sessionId()}; ` +
-        `recording integration left unsubscribed (subsequent turns will not be recorded until re-subscribed)`,
+    return persistPurge(
+      this.recordingLifetime.requireRecording(),
+      history,
+      frontier,
     );
-    return false;
-  }
-
-  /**
-   * Flushes + disposes the live recording service (if any), clears it from
-   * Config (so the system no longer sees an active recording), and releases any
-   * session lock held by a prior resume. Each teardown step is guarded so a
-   * single failure does not skip the others.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private async stopRecording(): Promise<void> {
-    await this.teardownActiveSession();
-  }
-
-  /**
-   * Disposes the live RecordingIntegration (unsubscribing its HistoryService
-   * listeners) and the live recording service (if any), clears the private
-   * fields, and clears the service from Config. The integration is disposed
-   * FIRST so no 'contentAdded' event can reach a service mid-disposal. No-op
-   * when no recording is active.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private async releaseRecording(): Promise<void> {
-    const integration = this.integration;
-    const service = this.recording;
-    this.integration = null;
-    this.integrationNeedsSubscribe = false;
-    this.recording = null;
-    this.deps.config.setSessionRecordingService(undefined);
-    const errors: unknown[] = [];
-    if (integration !== null) {
-      await captureRollbackFailure(errors, () => integration.dispose());
-    }
-    await captureRollbackFailure(errors, async () => {
-      if (service !== null) await service.dispose();
-    });
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) {
-      throw new AggregateError(errors, 'Recording cleanup failed');
-    }
-  }
-
-  /**
-   * Releases the on-disk session lock held by a prior resume (if any) and clears
-   * the field. No-op when no lock is held.
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private async releaseLockHandle(): Promise<void> {
-    const handle = this.currentLockHandle;
-    if (handle === null) {
-      return;
-    }
-    this.currentLockHandle = null;
-    await handle.release();
   }
 
   // ─── Surface teardown ──────────────────────────────────────────────────────
@@ -1097,33 +1019,23 @@ export class SessionControl implements AgentSessionControl {
    * @plan:PLAN-20260617-COREAPI.P20
    * @requirement:REQ-010
    */
-  async dispose(): Promise<void> {
+  closeAdmission(): void {
+    this.admissionClosed = true;
+    for (const stop of this.historyObservers) stop();
+  }
+
+  dispose(): Promise<void> {
+    this.closeAdmission();
     // FINDING A1: serialize teardown through the op-chain mutex so dispose never
     // races a concurrent resume()/setRecording() adopting resources it is
     // releasing (double-dispose / released-then-adopted lock).
-    await this.runExclusive(() => this.teardownActiveSession());
-  }
-
-  /**
-   * Releases the active recording service and the held session lock, guarding
-   * each step so a single failure does not skip the others and rethrowing the
-   * first collected failure after all steps run. Shared by stopRecording (the
-   * setRecording(false) / pre-resume path) and dispose (agent teardown).
-   * @plan:PLAN-20260617-COREAPI.P20
-   * @requirement:REQ-010
-   */
-  private async teardownActiveSession(): Promise<void> {
-    const errors: unknown[] = [];
-    await captureRollbackFailure(errors, () => this.releaseRecording());
-    await captureRollbackFailure(errors, () => this.releaseLockHandle());
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) {
-      throw new AggregateError(errors, 'Session teardown failed');
-    }
+    return (this.disposalPromise ??= this.opChain
+      .then(() => this.recordingLifetime.teardownActiveSession())
+      .finally(() => this.persistence.close()));
   }
 
   private persistenceProjectHash(): string {
-    return basename(this.deps.config.storage.getProjectTempDir());
+    return basename(this.paths.projectTempDir);
   }
 
   // ─── Path derivation ─────────────────────────────────────────────────────
@@ -1137,7 +1049,7 @@ export class SessionControl implements AgentSessionControl {
    * @requirement:REQ-010
    */
   private chatsDir(): string {
-    return this.deps.config.storage.getProjectChatsDir();
+    return this.paths.projectChatsDir;
   }
 
   /**
@@ -1146,6 +1058,6 @@ export class SessionControl implements AgentSessionControl {
    * @requirement:REQ-010
    */
   private workspaceDirs(): string[] {
-    return [...this.deps.config.getWorkspaceContext().getDirectories()];
+    return [...this.directories()];
   }
 }

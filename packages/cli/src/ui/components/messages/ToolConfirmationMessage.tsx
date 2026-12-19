@@ -5,17 +5,22 @@
  */
 
 import type React from 'react';
-import { useEffect, useState, useMemo, useCallback } from 'react';
-import { Box, Text } from 'ink';
+import {
+  useEffect,
+  useState,
+  useMemo,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+} from 'react';
+import { Box, Text, measureElement, type DOMElement } from 'ink';
 import { DiffRenderer } from './DiffRenderer.js';
 import { RenderInline } from '../../utils/InlineMarkdownRenderer.js';
-import type { ToolCallConfirmationDetails } from '@vybestack/llxprt-code-core';
 import {
-  IdeClient,
+  type ToolCallConfirmationDetails,
   ToolConfirmationOutcome,
   hasRedirection,
 } from '@vybestack/llxprt-code-core';
-import type { CliUiRuntime } from '../../cliUiRuntime.js';
 import type { RadioSelectItem } from '../shared/RadioButtonSelect.js';
 import { RadioButtonSelect } from '../shared/RadioButtonSelect.js';
 import { MaxSizedBox, MINIMUM_MAX_HEIGHT } from '../shared/MaxSizedBox.js';
@@ -39,7 +44,7 @@ import { getBorderStyle } from '../../contexts/UnicodeRenderingContext.js';
 function buildEditOptions(
   isTrustedFolder: boolean,
   allowPermanentApproval: boolean,
-  config: CliUiRuntime,
+  ideMode: boolean,
   isDiffingEnabled: boolean | null,
 ): Array<RadioSelectItem<ToolConfirmationOutcome>> {
   const options: Array<RadioSelectItem<ToolConfirmationOutcome>> = [];
@@ -65,7 +70,7 @@ function buildEditOptions(
     }
   }
 
-  if (!config.getIdeMode() || isDiffingEnabled === false) {
+  if (!ideMode || isDiffingEnabled === false) {
     options.push({
       label: 'Modify with external editor',
       value: ToolConfirmationOutcome.ModifyWithEditor,
@@ -179,7 +184,7 @@ function buildQuestionAndOptions(
   confirmationDetails: ToolCallConfirmationDetails,
   isTrustedFolder: boolean,
   allowPermanentApproval: boolean,
-  config: CliUiRuntime,
+  ideMode: boolean,
   isDiffingEnabled: boolean | null,
 ): {
   question: string;
@@ -192,7 +197,7 @@ function buildQuestionAndOptions(
         options: buildEditOptions(
           isTrustedFolder,
           allowPermanentApproval,
-          config,
+          ideMode,
           isDiffingEnabled,
         ),
       };
@@ -481,33 +486,21 @@ function buildBodyContent(
 /**
  * Hook to manage IDE client state.
  */
-function useIdeClientState(config: CliUiRuntime): {
-  ideClient: IdeClient | null;
-  isDiffingEnabled: boolean | null;
-} {
-  const [ideClient, setIdeClient] = useState<IdeClient | null>(null);
+function useIdeDiffingState(
+  ideMode: boolean,
+  readIdeDiffingEnabled: () => boolean | null,
+  subscribeIdeDiffing: (listener: () => void) => () => void,
+): boolean | null {
   const [isDiffingEnabled, setIsDiffingEnabled] = useState<boolean | null>(
-    config.getIdeMode() ? null : false,
+    ideMode ? null : false,
   );
-
   useEffect(() => {
-    let isMounted = true;
-    if (config.getIdeMode()) {
-      const getIdeClient = async () => {
-        const client = await IdeClient.getInstance();
-        if (isMounted) {
-          setIdeClient(client);
-          setIsDiffingEnabled(client.isDiffingEnabled());
-        }
-      };
-      void getIdeClient();
-    }
-    return () => {
-      isMounted = false;
-    };
-  }, [config]);
-
-  return { ideClient, isDiffingEnabled };
+    const update = (): void =>
+      setIsDiffingEnabled(ideMode ? readIdeDiffingEnabled() : false);
+    update();
+    return subscribeIdeDiffing(update);
+  }, [ideMode, readIdeDiffingEnabled, subscribeIdeDiffing]);
+  return isDiffingEnabled;
 }
 
 /**
@@ -515,16 +508,17 @@ function useIdeClientState(config: CliUiRuntime): {
  */
 function useConfirmationContent(
   confirmationDetails: ToolCallConfirmationDetails,
-  config: CliUiRuntime,
+  ideMode: boolean,
+  isTrustedFolder: boolean,
   isDiffingEnabled: boolean | null,
   availableTerminalHeight: number | undefined,
   terminalWidth: number,
+  { boundExecBody, isFocused }: { boundExecBody: boolean; isFocused: boolean },
 ): {
   question: string;
   bodyContent: React.ReactNode | null;
   options: Array<RadioSelectItem<ToolConfirmationOutcome>>;
 } {
-  const isTrustedFolder = config.isTrustedFolder();
   const isAlternateBuffer = useAlternateBuffer();
   const settings = useSettings();
   const allowPermanentApproval =
@@ -535,7 +529,7 @@ function useConfirmationContent(
       confirmationDetails,
       isTrustedFolder,
       allowPermanentApproval,
-      config,
+      ideMode,
       isDiffingEnabled,
     );
 
@@ -544,23 +538,38 @@ function useConfirmationContent(
       options.length,
     );
 
-    const bodyContent = buildBodyContent(
+    const body = buildBodyContent(
       confirmationDetails,
       terminalWidth,
       availableBodyContentHeight,
       isAlternateBuffer,
     );
+    const bodyContent =
+      boundExecBody &&
+      confirmationDetails.type === 'exec' &&
+      availableBodyContentHeight !== undefined ? (
+        <ScrollableExecBody
+          maxHeight={availableBodyContentHeight}
+          isFocused={isFocused}
+        >
+          {body}
+        </ScrollableExecBody>
+      ) : (
+        body
+      );
 
     return { question, bodyContent, options };
   }, [
     confirmationDetails,
     isTrustedFolder,
-    config,
+    ideMode,
     isDiffingEnabled,
     availableTerminalHeight,
     terminalWidth,
     isAlternateBuffer,
     allowPermanentApproval,
+    boundExecBody,
+    isFocused,
   ]);
 }
 
@@ -584,9 +593,18 @@ function useCancelKeypress(
 
 export interface ToolConfirmationMessageProps {
   confirmationDetails: ToolCallConfirmationDetails;
-  config: CliUiRuntime;
+  isTrustedFolder: boolean;
+  readIdeMode: () => boolean;
+  readIdeDiffingEnabled: () => boolean | null;
+  subscribeIdeDiffing: (listener: () => void) => () => void;
+  resolveIdeDiff: (
+    filePath: string,
+    outcome: 'accepted' | 'rejected',
+  ) => Promise<void>;
+
   isFocused?: boolean;
   availableTerminalHeight?: number;
+  boundExecBody?: boolean;
   terminalWidth: number;
 }
 
@@ -597,22 +615,19 @@ export interface ToolConfirmationMessageProps {
 async function performConfirm(
   outcome: ToolConfirmationOutcome,
   confirmationDetails: ToolCallConfirmationDetails,
-  config: CliUiRuntime,
-  ideClient: IdeClient | null,
+  ideMode: boolean,
+  resolveIdeDiff: ToolConfirmationMessageProps['resolveIdeDiff'],
   isDiffingEnabled: boolean | null,
   onConfirm: (outcome: ToolConfirmationOutcome) => Promise<void>,
 ): Promise<void> {
   if (
     confirmationDetails.type === 'edit' &&
-    config.getIdeMode() &&
+    ideMode &&
     isDiffingEnabled === true
   ) {
     const cliOutcome =
       outcome === ToolConfirmationOutcome.Cancel ? 'rejected' : 'accepted';
-    await ideClient?.resolveDiffFromCli(
-      confirmationDetails.filePath,
-      cliOutcome,
-    );
+    await resolveIdeDiff(confirmationDetails.filePath, cliOutcome);
   }
   await onConfirm(outcome);
 }
@@ -621,26 +636,36 @@ export const ToolConfirmationMessage: React.FC<
   ToolConfirmationMessageProps
 > = ({
   confirmationDetails,
-  config,
+  isTrustedFolder,
+  readIdeMode,
+  readIdeDiffingEnabled,
+  subscribeIdeDiffing,
+  resolveIdeDiff,
   isFocused = true,
   availableTerminalHeight,
+  boundExecBody = false,
   terminalWidth,
 }) => {
   const { onConfirm } = confirmationDetails;
-  const { ideClient, isDiffingEnabled } = useIdeClientState(config);
+  const ideMode = readIdeMode();
+  const isDiffingEnabled = useIdeDiffingState(
+    ideMode,
+    readIdeDiffingEnabled,
+    subscribeIdeDiffing,
+  );
 
   const handleConfirm = useCallback(
     async (outcome: ToolConfirmationOutcome) => {
       await performConfirm(
         outcome,
         confirmationDetails,
-        config,
-        ideClient,
+        ideMode,
+        resolveIdeDiff,
         isDiffingEnabled,
         onConfirm,
       );
     },
-    [confirmationDetails, config, ideClient, isDiffingEnabled, onConfirm],
+    [confirmationDetails, ideMode, resolveIdeDiff, isDiffingEnabled, onConfirm],
   );
 
   useCancelKeypress(isFocused, handleConfirm);
@@ -654,32 +679,19 @@ export const ToolConfirmationMessage: React.FC<
 
   const { question, bodyContent, options } = useConfirmationContent(
     confirmationDetails,
-    config,
+    ideMode,
+    isTrustedFolder,
     isDiffingEnabled,
     availableTerminalHeight,
     terminalWidth,
+    { boundExecBody, isFocused },
   );
 
   if (
     confirmationDetails.type === 'edit' &&
     confirmationDetails.isModifying === true
   ) {
-    return (
-      <Box
-        width={terminalWidth}
-        borderStyle={getBorderStyle('round')}
-        borderColor={theme.border.default}
-        justifyContent="space-around"
-        paddingTop={1}
-        paddingBottom={1}
-        overflow="hidden"
-      >
-        <Text color={theme.text.primary}>Modify in progress: </Text>
-        <Text color={theme.status.success}>
-          Save and close external editor to continue
-        </Text>
-      </Box>
-    );
+    return <ModifyingConfirmation terminalWidth={terminalWidth} />;
   }
 
   return (
@@ -700,3 +712,85 @@ export const ToolConfirmationMessage: React.FC<
     </Box>
   );
 };
+
+function ScrollableExecBody({
+  children,
+  maxHeight,
+  isFocused,
+}: React.PropsWithChildren<{
+  maxHeight: number;
+  isFocused: boolean;
+}>): React.ReactNode {
+  const contentRef = useRef<DOMElement>(null);
+  const [contentHeight, setContentHeight] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const overflowing = contentHeight > maxHeight;
+  const viewportHeight = overflowing ? Math.max(1, maxHeight - 1) : maxHeight;
+  const maxScrollTop = Math.max(0, contentHeight - viewportHeight);
+
+  useLayoutEffect(() => {
+    if (contentRef.current) {
+      setContentHeight(measureElement(contentRef.current).height);
+    }
+  }, [children]);
+
+  useKeypress(
+    (key) => {
+      if (key.name === 'paste') return;
+      if (key.sequence !== '[' && key.sequence !== ']') return;
+      const delta = key.sequence === '[' ? -viewportHeight : viewportHeight;
+      setScrollTop((top) =>
+        Math.max(
+          0,
+          Math.min(maxScrollTop, Math.min(top, maxScrollTop) + delta),
+        ),
+      );
+    },
+    { isActive: isFocused && overflowing },
+  );
+
+  return (
+    <Box flexDirection="column" flexShrink={0}>
+      <Box
+        maxHeight={viewportHeight}
+        flexDirection="column"
+        flexShrink={0}
+        overflowY="scroll"
+        paddingRight={1}
+        scrollTop={Math.min(scrollTop, maxScrollTop)}
+      >
+        <Box ref={contentRef} flexDirection="column" flexShrink={0}>
+          {children}
+        </Box>
+      </Box>
+      {overflowing && (
+        <Text color={theme.text.secondary} wrap="truncate">
+          [ / ] to scroll command details
+        </Text>
+      )}
+    </Box>
+  );
+}
+
+function ModifyingConfirmation({
+  terminalWidth,
+}: {
+  terminalWidth: number;
+}): React.ReactNode {
+  return (
+    <Box
+      width={terminalWidth}
+      borderStyle={getBorderStyle('round')}
+      borderColor={theme.border.default}
+      justifyContent="space-around"
+      paddingTop={1}
+      paddingBottom={1}
+      overflow="hidden"
+    >
+      <Text color={theme.text.primary}>Modify in progress: </Text>
+      <Text color={theme.status.success}>
+        Save and close external editor to continue
+      </Text>
+    </Box>
+  );
+}

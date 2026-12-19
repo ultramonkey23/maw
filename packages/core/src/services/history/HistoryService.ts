@@ -17,6 +17,7 @@
 import { invalidateResponsesStatefulChainForRetainedRewrite as invalidateRetainedRewrite } from './IContent.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { IContent, ToolCallBlock, ToolResponseBlock } from './IContent.js';
+import type { CompressionAuditProvenance } from '../../core/compression/types.js';
 import { estimateContentTokens as estimateContentTokensImpl } from './historyTokenEstimation.js';
 import {
   computeStatistics,
@@ -36,11 +37,15 @@ import {
   summarizeOldHistory as summarizeOldHistoryHelper,
 } from './historyContextWindow.js';
 import {
+  ChronologyStamper,
   buildChronologyTrace,
   type ChronologyTraceEntry,
 } from './historyChronology.js';
 import { HistoryServiceCore } from './HistoryServiceCore.js';
+import { notifyObservers } from './historyMutationFailure.js';
 import { sanitizeProviderHistoryForSerialization } from './historyCloneUtils.js';
+import { validateHistoryBatch } from './history-batch-validation.js';
+import type { HistoryEffectFactory } from './HistoryServiceCore.js';
 
 export type {
   CompressionConfig,
@@ -48,9 +53,62 @@ export type {
   HistoryBatchParticipant,
   HistoryBatchPublication,
   HistoryMediaOwner,
+  HistoryEffectFactory,
   HistoryOwnedMediaReservation,
   PreparedHistoryBatchEffect,
 } from './HistoryServiceCore.js';
+
+/** A guarded whole-history rewrite; see {@link HistoryService.replaceIfUnchanged}. */
+export interface HistoryRewriteRequest {
+  /** The history the rewrite was decided from; compared entry by entry. */
+  readonly expected: readonly IContent[];
+  /** Maps the live history to its replacement. Runs inside the mutation queue. */
+  readonly rewrite: (current: readonly IContent[]) => readonly IContent[];
+  readonly modelName?: string;
+  /** A caller-owned effect that commits together with the history. */
+  readonly prepareEffect?: HistoryEffectFactory;
+  /**
+   * Commit the prepared effect even when the rewrite changes no entry, for a
+   * rewrite whose substance lies outside the history (and is journaled).
+   */
+  readonly commitUnchanged?: boolean;
+  /**
+   * Cancels the rewrite until its commit point. The signal is checked after
+   * every awaited step and right before the effect finalizers (the last of
+   * which, the caller-owned effect, is the commit point); an abort before then
+   * rolls the rewrite back and rejects with the abort reason. Once the commit
+   * point is passed the rewrite stays committed.
+   */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * `stale`: the history is no longer the expected one and nothing changed.
+ * `unchanged`: the rewrite returned the same entries and nothing was committed
+ * (unless the request asked to commit the unchanged history with its effect).
+ */
+export type HistoryRewriteOutcome = 'applied' | 'stale' | 'unchanged';
+
+function sameEntries(
+  left: readonly IContent[],
+  right: readonly IContent[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => entry === right[index])
+  );
+}
+
+function firstDifference(
+  before: readonly IContent[],
+  after: readonly IContent[],
+): number | undefined {
+  const shared = Math.min(before.length, after.length);
+  for (let index = 0; index < shared; index += 1) {
+    if (before[index] !== after[index]) return index;
+  }
+  return before.length === after.length ? undefined : shared;
+}
 
 /**
  * Provider-neutral conversation history service.
@@ -60,6 +118,48 @@ export type {
  * compression coordination, and serialization.
  */
 export class HistoryService extends HistoryServiceCore {
+  getContentOrigin(content: IContent): object | undefined {
+    return this.contentOrigins.get(content);
+  }
+
+  async prepareProfileAdoption(candidate: HistoryService): Promise<() => void> {
+    await Promise.all([
+      this.waitForTokenUpdates(),
+      candidate.waitForTokenUpdates(),
+      this.waitForOwnershipSettlement(),
+      candidate.waitForOwnershipSettlement(),
+    ]);
+    if (
+      this.historyMutationInProgress ||
+      candidate.historyMutationInProgress ||
+      this.isCompressing ||
+      candidate.isCompressing
+    ) {
+      throw new Error('Profile history adoption requires idle histories');
+    }
+    return () => {
+      this.invalidatePendingSyncs();
+      candidate.invalidatePendingSyncs();
+      this.history = candidate.history;
+      this.totalTokens = candidate.totalTokens;
+      this.baseTokenOffset = candidate.baseTokenOffset;
+      this.tokenizerFactory = candidate.tokenizerFactory;
+      this.tokenizerCache = candidate.tokenizerCache;
+      this.activeTokenizationModel = candidate.activeTokenizationModel;
+      this.activeTokenizationProvider = candidate.activeTokenizationProvider;
+      this.chronology = candidate.chronology;
+      this.cacheAnchorSeq = candidate.cacheAnchorSeq;
+      this.mediaOwner = candidate.mediaOwner;
+      candidate.mediaOwner = undefined;
+      candidate.history = [];
+      candidate.totalTokens = 0;
+      candidate.baseTokenOffset = 0;
+      candidate.tokenizerCache = new Map();
+      candidate.chronology = new ChronologyStamper();
+      candidate.cacheAnchorSeq = 0;
+    };
+  }
+
   /**
    * Immutably replace a single tool_response block with a replacement
    * tool_response block, preserving callId/toolName invariants.
@@ -150,7 +250,73 @@ export class HistoryService extends HistoryServiceCore {
       }
       throw error;
     }
+    notifyObservers(this.logger, 'toolResponseReplaced', () =>
+      this.emit('toolResponseReplaced', oldHistory, this.history),
+    );
     return true;
+  }
+
+  /**
+   * Replaces the history in one queued commit, but only when it is still the
+   * history the caller decided from. Entries committed by anyone else since
+   * `expected` was read make the call a no-op reporting `stale`, so a rewrite
+   * can never overwrite a concurrent write. A rewrite that touches content
+   * retained by a stored Responses parent drops those parent markers, and one
+   * that reaches the cache-anchored head resets the anchor. The optional
+   * effect (for example a journal record) is part of the same commit and rolls
+   * the history back if it fails.
+   */
+  async replaceIfUnchanged(
+    request: HistoryRewriteRequest,
+  ): Promise<HistoryRewriteOutcome> {
+    let outcome: HistoryRewriteOutcome = 'stale';
+    await this.enqueueAsynchronousHistoryMutation(async () => {
+      outcome = await this.replaceIfUnchangedInQueue(request);
+    });
+    return outcome;
+  }
+
+  private async replaceIfUnchangedInQueue(
+    request: HistoryRewriteRequest,
+  ): Promise<HistoryRewriteOutcome> {
+    request.signal?.throwIfAborted();
+    const current = this.history;
+    if (!sameEntries(current, request.expected)) return 'stale';
+    const rewritten = [...request.rewrite([...current])];
+    validateHistoryBatch(rewritten);
+    const firstChanged = firstDifference(current, rewritten);
+    if (firstChanged === undefined && request.commitUnchanged !== true) {
+      return 'unchanged';
+    }
+    const anchorIndex = current.findIndex(
+      (entry) => entry.metadata?.chronology?.seq === this.cacheAnchorSeq,
+    );
+    const nextHistory =
+      firstChanged === undefined
+        ? rewritten
+        : invalidateRetainedRewrite(rewritten, firstChanged);
+    await this.waitForTokenUpdates();
+    request.signal?.throwIfAborted();
+    const nextHistoryTokens = await this.estimateTokensForContents(
+      nextHistory,
+      request.modelName,
+    );
+    request.signal?.throwIfAborted();
+    await this.commitHistoryMutation({
+      nextHistory,
+      nextHistoryTokens,
+      options: {},
+      prepareEffect: request.prepareEffect,
+      signal: request.signal,
+    });
+    if (
+      firstChanged !== undefined &&
+      this.cacheAnchorSeq > 0 &&
+      anchorIndex >= firstChanged
+    ) {
+      this.cacheAnchorSeq = 0;
+    }
+    return 'applied';
   }
 
   /**
@@ -224,6 +390,7 @@ export class HistoryService extends HistoryServiceCore {
     }
 
     this.history = [];
+    this.contentOrigins.clear();
     this.totalTokens = 0;
     this.baseTokenOffset = 0;
     this.isCompressing = false;
@@ -266,6 +433,7 @@ export class HistoryService extends HistoryServiceCore {
 
     const previousTokens = this.totalTokens;
     this.history = [];
+    this.contentOrigins.clear();
     this.totalTokens = 0;
     // Chronology counters are intentionally NOT reset on clear (NG8): seq must
     // never be reused so items added after a clear never collide with earlier ones.
@@ -305,6 +473,7 @@ export class HistoryService extends HistoryServiceCore {
     if (last === content) {
       const previous = [...this.history];
       this.history.pop();
+      this.contentOrigins.delete(content);
       this.enqueueSynchronousOwnershipReconcile(previous, () => this.history);
       return true;
     }
@@ -316,6 +485,7 @@ export class HistoryService extends HistoryServiceCore {
     const previous = [...this.history];
     const removed = this.history.pop();
     if (removed) {
+      this.contentOrigins.delete(removed);
       this.enqueueSynchronousOwnershipReconcile(previous, () => this.history);
       // Recalculate tokens since we removed content
       // This is less efficient but ensures accuracy
@@ -511,10 +681,10 @@ export class HistoryService extends HistoryServiceCore {
    * Mark compression as starting
    * This will cause add() operations to queue until compression completes
    */
-  startCompression(): void {
+  startCompression(origin?: object): void {
     this.logger.debug('Starting compression - locking history');
     this.isCompressing = true;
-    this.emit('compressionStarted');
+    this.emit('compressionStarted', origin);
   }
 
   /**
@@ -523,7 +693,12 @@ export class HistoryService extends HistoryServiceCore {
    * When summary and itemsCompressed are provided, emits a compressionEnded
    * event so the recording service can log the compression.
    */
-  endCompression(summary?: IContent, itemsCompressed?: number): void {
+  endCompression(
+    summary?: IContent,
+    itemsCompressed?: number,
+    origin?: object,
+    provenance?: CompressionAuditProvenance,
+  ): void {
     this.logger.debug('Compression complete - unlocking history', {
       pendingCount: this.pendingOperations.length,
     });
@@ -537,10 +712,16 @@ export class HistoryService extends HistoryServiceCore {
       // suppression window), then the streaming content after them (#3264). When
       // nothing is in flight this executes inline, behavior unchanged.
       this.runSynchronousHistoryMutation(() => {
-        this.emit('compressionLockReleased');
+        this.emit('compressionLockReleased', origin);
 
         if (summary && itemsCompressed !== undefined) {
-          this.emit('compressionEnded', summary, itemsCompressed);
+          this.emit(
+            'compressionEnded',
+            summary,
+            itemsCompressed,
+            origin,
+            provenance,
+          );
         }
       });
     });

@@ -36,6 +36,8 @@ export interface GenericReasoningSettings {
 
 export interface ReasoningResolverInput {
   readonly nativeAdapter: NativeReasoningAdapter;
+  /** Preserve Anthropic effort when the selected thinking-off mode allows it. */
+  readonly allowEffortWhenDisabled?: boolean;
   readonly chatBaseUrl?: string;
   readonly reasoning: GenericReasoningSettings;
   readonly effortWireFormat: ReasoningEffortWireFormat;
@@ -211,6 +213,28 @@ function validateSelectorCompatibility(input: ReasoningResolverInput): void {
       `enabled wire format '${input.enabledWireFormat}' is incompatible with the ${input.nativeAdapter} adapter`,
     );
   }
+}
+
+/**
+ * Effort wire formats a user can select explicitly to put reasoning effort on
+ * the wire for an adapter: every accepted selector except 'auto' (detection)
+ * and 'none' (suppression).
+ */
+export function emittingEffortWireFormats(
+  adapter: NativeReasoningAdapter,
+): readonly ReasoningEffortWireFormat[] {
+  return [...adapterFormats(EFFORT_FORMATS_BY_ADAPTER, adapter)].filter(
+    (format) => format !== 'auto' && format !== 'none',
+  );
+}
+
+/** Enabled wire formats that put reasoning enablement on the wire. */
+export function emittingEnabledWireFormats(
+  adapter: NativeReasoningAdapter,
+): readonly ReasoningEnabledWireFormat[] {
+  return [...adapterFormats(ENABLED_FORMATS_BY_ADAPTER, adapter)].filter(
+    (format) => format !== 'auto' && format !== 'none',
+  );
 }
 
 function adapterFormats<T extends string>(
@@ -410,7 +434,12 @@ function resolveEffort(
     return { state: 'absent' };
   }
 
-  if (enabled === false) {
+  const preserveAnthropicEffort =
+    input.nativeAdapter === 'anthropic' &&
+    input.allowEffortWhenDisabled === true &&
+    input.effortWireFormat === 'anthropic' &&
+    input.enabledWireFormat === 'thinking';
+  if (enabled === false && !preserveAnthropicEffort) {
     return { state: 'suppressed', reason: 'reasoning-disabled' };
   }
 

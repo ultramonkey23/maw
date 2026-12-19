@@ -4,14 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { Agent } from '@vybestack/llxprt-code-agents';
+
 import type { MessageActionReturn, OpenDialogActionReturn } from './types.js';
-import { getRuntimeApi } from '../contexts/RuntimeContext.js';
 import {
   getProtectedSettingKeys,
   isInternalSettingKey,
   type LoadBalancerProfile,
 } from '@vybestack/llxprt-code-settings';
-import { createTokenStore } from '@vybestack/llxprt-code-providers/auth.js';
+import type { OAuthControl } from '../contexts/OAuthControlContext.js';
 import { validateBucketName, validateProfileName } from './profileSchemas.js';
 
 /**
@@ -172,11 +173,11 @@ export function createLoadBalancerProfileDefinition(
 
 async function verifyBucketsExist(
   bucketArgs: readonly string[],
+  readProvider: () => string | null | undefined,
+  listBuckets: OAuthControl['listBuckets'],
 ): Promise<MessageActionReturn | null> {
   try {
-    const runtime = getRuntimeApi();
-    const status = runtime.getActiveProviderStatus();
-    const provider = status.providerName;
+    const provider = readProvider();
 
     if (!provider) {
       return {
@@ -186,8 +187,7 @@ async function verifyBucketsExist(
       };
     }
 
-    const tokenStore = createTokenStore();
-    const availableBuckets = await tokenStore.listBuckets(provider);
+    const availableBuckets = await listBuckets(provider);
 
     for (const bucket of bucketArgs) {
       if (!availableBuckets.includes(bucket)) {
@@ -224,15 +224,31 @@ function validateBucketArgs(
   return null;
 }
 
+function createModelAuthConfig(
+  selectsAllBuckets: boolean,
+  bucketNames: readonly string[],
+): Parameters<Agent['saveProfileSnapshot']>[1] {
+  if (selectsAllBuckets) {
+    return { auth: { type: 'oauth', bucketSelector: 'all' } };
+  }
+  if (bucketNames.length > 0) {
+    return { auth: { type: 'oauth', buckets: [...bucketNames] } };
+  }
+  return undefined;
+}
+
 export async function saveModelProfile(
   parts: readonly string[],
+  readProvider: () => string | null | undefined,
+  saveSnapshot: Agent['saveProfileSnapshot'],
+  listBuckets: OAuthControl['listBuckets'],
 ): Promise<MessageActionReturn | OpenDialogActionReturn> {
   if (parts.length < 2) {
     return {
       type: 'message',
       messageType: 'error',
       content:
-        'Usage: /profile save model "<profile-name>" [bucket1] [bucket2] ...',
+        'Usage: /profile save model "<profile-name>" [{all} | bucket1 [bucket2] ...]',
     };
   }
 
@@ -255,7 +271,7 @@ export async function saveModelProfile(
       type: 'message',
       messageType: 'error',
       content:
-        'Usage: /profile save model "<profile-name>" [bucket1] [bucket2] ...',
+        'Usage: /profile save model "<profile-name>" [{all} | bucket1 [bucket2] ...]',
     };
   }
 
@@ -264,26 +280,37 @@ export async function saveModelProfile(
     return nameError;
   }
 
-  const bucketValidationError = validateBucketArgs(bucketArgs);
+  const selectsAllBuckets = bucketArgs.includes('{all}');
+  if (selectsAllBuckets && bucketArgs.length !== 1) {
+    return {
+      type: 'message',
+      messageType: 'error',
+      content: '{all} cannot be combined with ordered bucket names',
+    };
+  }
+  const orderedBucketArgs = selectsAllBuckets ? [] : bucketArgs;
+  const bucketValidationError = validateBucketArgs(orderedBucketArgs);
   if (bucketValidationError) {
     return bucketValidationError;
   }
 
-  if (bucketArgs.length > 0) {
-    const bucketError = await verifyBucketsExist(bucketArgs);
+  if (orderedBucketArgs.length > 0) {
+    const bucketError = await verifyBucketsExist(
+      orderedBucketArgs,
+      readProvider,
+      listBuckets,
+    );
     if (bucketError) {
       return bucketError;
     }
   }
 
   try {
-    const runtime = getRuntimeApi();
-    const authConfig =
-      bucketArgs.length > 0
-        ? { auth: { type: 'oauth' as const, buckets: bucketArgs } }
-        : undefined;
-
-    await runtime.saveProfileSnapshot(profileName, authConfig);
+    const authConfig = createModelAuthConfig(
+      selectsAllBuckets,
+      orderedBucketArgs,
+    );
+    await saveSnapshot(profileName, authConfig);
     return {
       type: 'message',
       messageType: 'info',
@@ -312,6 +339,9 @@ function findMissingProfile(
 
 export async function saveLoadBalancerProfile(
   parts: readonly string[],
+  listProfiles: () => Promise<readonly string[]>,
+  readEphemerals: () => Readonly<Record<string, unknown>>,
+  saveProfile: (name: string, profile: LoadBalancerProfile) => Promise<void>,
 ): Promise<MessageActionReturn | OpenDialogActionReturn> {
   if (parts.length < 5) {
     return {
@@ -365,8 +395,7 @@ export async function saveLoadBalancerProfile(
   }
 
   try {
-    const runtime = getRuntimeApi();
-    const availableProfiles = await runtime.listSavedProfiles();
+    const availableProfiles = await listProfiles();
 
     const missing = findMissingProfile(selectedProfiles, availableProfiles);
     if (missing !== null) {
@@ -377,7 +406,7 @@ export async function saveLoadBalancerProfile(
       };
     }
 
-    const currentEphemerals = runtime.getEphemeralSettings();
+    const currentEphemerals = readEphemerals();
     const filteredEphemerals =
       buildLoadBalancerEphemeralSettings(currentEphemerals);
     const contextLimit =
@@ -390,7 +419,7 @@ export async function saveLoadBalancerProfile(
       contextLimit,
     );
 
-    await runtime.saveLoadBalancerProfile(lbProfileName, lbProfile);
+    await saveProfile(lbProfileName, lbProfile);
 
     return {
       type: 'message',

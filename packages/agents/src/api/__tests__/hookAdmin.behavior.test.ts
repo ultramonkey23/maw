@@ -1,9 +1,17 @@
+import { MessageBusType } from '@vybestack/llxprt-code-core/confirmation-bus/types.js';
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { WorkspaceTrustLifecycle } from '@vybestack/llxprt-code-core/services/workspace-trust-lifecycle.js';
 
+import { SessionHookOwner } from '@vybestack/llxprt-code-core/hooks/session-hook-owner.js';
+import {
+  hookSessionRuntime,
+  readHookDefinitions,
+} from '@vybestack/llxprt-code-core/hooks/hook-configuration.js';
 /**
  * @plan:PLAN-20260622-COREAPIGAP.P09
  * @requirement:REQ-004
@@ -25,11 +33,20 @@
  */
 
 import { describe, it, expect } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import fc from 'fast-check';
-import { buildAgent, internalConfig } from './helpers/agentHarness.js';
+import { buildAgent, drain } from './helpers/agentHarness.js';
+import { physicalHookCommand } from './helpers/physicalHookCommand.js';
 import { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
-import { HookEventName } from '@vybestack/llxprt-code-core/hooks/types.js';
+import {
+  HookEventName,
+  HookType,
+  SessionStartSource,
+} from '@vybestack/llxprt-code-core/hooks/types.js';
 import { HookControl } from '../control/hooks.js';
 
 describe('agent.hooks hooks-administration control @plan:PLAN-20260622-COREAPIGAP.P09 @requirement:REQ-004', () => {
@@ -71,14 +88,43 @@ describe('agent.hooks hooks-administration control @plan:PLAN-20260622-COREAPIGA
   });
 
   it('T12a undefined-safe listHooks: a plain agent (hooks disabled) -> agent.hooks.listHooks() === [] and does not throw @requirement:REQ-004 @scenario:undefined-safe-listHooks @given:a real agent via buildAgent with hooks disabled (getHookSystem() returns undefined) @when:agent.hooks.listHooks() is called @then:the result is an empty array []', async () => {
-    const { agent, cleanup } = await buildAgent('plain-text.jsonl');
+    const directory = mkdtempSync(join(tmpdir(), 'hook-admin-disabled-'));
+    const marker = join(directory, 'hook-fired');
+    const script = join(directory, 'hook.ts');
+    writeFileSync(
+      script,
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(marker)}, 'fired');
+`,
+    );
     try {
-      // The harness agent has enableHooks=false -> getHookSystem() is undefined.
-      expect(internalConfig(agent).getHookSystem()).toBeUndefined();
-      const list = agent.hooks.listHooks();
-      expect(list).toStrictEqual([]);
+      // The configured command works: running it directly writes the marker.
+      const direct = spawnSync(process.execPath, [script]);
+      expect(direct.status).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      rmSync(marker);
+
+      const command = physicalHookCommand(script);
+      const definitions = [{ hooks: [{ type: HookType.Command, command }] }];
+      const { agent, cleanup } = await buildAgent('plain-text.jsonl', {
+        workingDir: directory,
+        hooks: {
+          [HookEventName.SessionStart]: definitions,
+          [HookEventName.BeforeModel]: definitions,
+        },
+      });
+      try {
+        // The harness agent has hooks disabled: configured hooks never fire,
+        // not at session start and not before the model request of a turn.
+        await drain(agent.stream('does a disabled hook fire'));
+        expect(existsSync(marker)).toBe(false);
+        const list = agent.hooks.listHooks();
+        expect(list).toStrictEqual([]);
+      } finally {
+        await cleanup();
+      }
     } finally {
-      await cleanup();
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
@@ -108,12 +154,37 @@ describe('agent.hooks hooks-administration control @plan:PLAN-20260622-COREAPIGA
     // Defensive guard (NOT a non-null `!` assertion on the value): the seeded
     // config has enableHooks:true so the system is present, but assert anyway
     // so a future regression fails clearly rather than passing silently.
-    const system = config.getHookSystem();
+    const bus = new MessageBus();
+    const system = new SessionHookOwner(
+      readHookDefinitions(config),
+      hookSessionRuntime(
+        config,
+        new WorkspaceTrustLifecycle({
+          localTrust: config.initialWorkspaceTrust,
+        }),
+        RootTelemetry.prepare({
+          enabled: false,
+          sessionId: 'isolated-caller-fixture',
+          maxBytes: 1024,
+          maxFiles: 1,
+        }),
+      ),
+      true,
+      bus,
+    );
     expect(system).toBeDefined();
-    await system!.initialize();
+    await system
+      .execution({
+        sessionId: () => config.getSessionId(),
+        transcriptPath: () => undefined,
+      })
+      .sessionStart?.(SessionStartSource.Startup);
     const control = new HookControl({
-      config,
-      messageBus: new MessageBus(),
+      hookOperations: system,
+      observeRequests: (listener) =>
+        bus.subscribe(MessageBusType.HOOK_EXECUTION_REQUEST, listener),
+      observeResponses: (listener) =>
+        bus.subscribe(MessageBusType.HOOK_EXECUTION_RESPONSE, listener),
       sessionId: () => 'hooks-admin-test',
       cwd: () => '/tmp',
     });
@@ -124,6 +195,8 @@ describe('agent.hooks hooks-administration control @plan:PLAN-20260622-COREAPIGA
     expect(entry!.name).toBe('fake-session-start');
     expect(entry!.eventName).toBe(HookEventName.SessionStart);
     expect(entry!.enabled).toBe(true);
+    control.detach();
+    await system.dispose();
   });
 
   it('PROP disabled-set round-trip: for a generated unique string[] (len 0..5), setDisabledHooks(arr) then getDisabledHooks() deep-equals arr @requirement:REQ-004 @scenario:property-round-trip @given:a real agent and a generated unique string[] of length 0..5 @when:setDisabledHooks(arr) then getDisabledHooks() @then:the result deep-equals arr (R-HOOKS-ROUNDTRIP); MIN-2 distinct cases exercised by the generator', async () => {

@@ -17,25 +17,34 @@
  */
 
 import { useEffect } from 'react';
+import type { OAuthUIBridge } from '@vybestack/llxprt-code-auth';
 import type { AppAction } from '../reducers/appReducer.js';
 import type { DialogOpeners } from '../stores/dialog/dialogOpeners.js';
-import {
-  getOAuthGlobalState,
-  getPendingOAuthProvider,
-} from '../oauthGlobalState.js';
+
+/** The slice of the root's OAuth control this hook reads and acknowledges. */
+export type OAuthOrchestrationControl = Pick<
+  OAuthUIBridge,
+  | 'takeAuthOutcome'
+  | 'getCodeRequest'
+  | 'clearCodeRequest'
+  | 'getDialog'
+  | 'dismissDialog'
+>;
 
 interface UseOAuthOrchestrationOptions {
   appDispatch: React.Dispatch<AppAction>;
   dialogs: DialogOpeners;
   isOAuthCodeDialogOpen: boolean;
   getActiveProviderName?: () => string;
+  /** Undefined only when the root has no OAuth manager, so nothing to poll. */
+  oauth: OAuthOrchestrationControl | undefined;
   setAuthError: (error: string | null) => void;
 }
 
 function oauthProviderMatchesActive(
+  pendingProvider: string | undefined,
   getActiveProviderName: (() => string) | undefined,
 ): boolean {
-  const pendingProvider = getPendingOAuthProvider();
   if (pendingProvider === undefined) {
     return true;
   }
@@ -51,55 +60,71 @@ function oauthProviderMatchesActive(
   return pendingProvider === activeProviderName;
 }
 
+function hasMatchingDialogAttempt(oauth: OAuthOrchestrationControl): boolean {
+  const attempt = oauth.getDialog();
+  return (
+    attempt !== undefined &&
+    (oauth.getCodeRequest().provider ?? attempt.provider) === attempt.provider
+  );
+}
+
 export function useOAuthOrchestration({
   appDispatch,
   dialogs,
   isOAuthCodeDialogOpen,
   getActiveProviderName,
+  oauth,
   setAuthError,
 }: UseOAuthOrchestrationOptions): void {
   useEffect(() => {
+    if (oauth === undefined) return undefined;
     const checkOAuthFlag = setInterval(() => {
-      const oauthState = getOAuthGlobalState();
-      if (oauthState.__oauth_needs_code === true) {
-        if (!oauthProviderMatchesActive(getActiveProviderName)) {
+      const request = oauth.getCodeRequest();
+      if (request.needsCode) {
+        if (
+          !oauthProviderMatchesActive(request.provider, getActiveProviderName)
+        ) {
           return;
         }
-        oauthState.__oauth_needs_code = false;
+        oauth.clearCodeRequest();
         dialogs.oauthCode.open({});
       }
     }, 100);
 
     return () => clearInterval(checkOAuthFlag);
-  }, [dialogs, getActiveProviderName]);
+  }, [dialogs, getActiveProviderName, oauth]);
 
-  // Auto-dismiss OAuth dialog when auth completes via browser callback
-  // Issue #1404: Dialog should automatically hide after auth completes
   useEffect(() => {
-    if (!isOAuthCodeDialogOpen) return undefined;
-    // Poll for the browser-auth-success signal (global flag, not React state)
-    // This polling approach is necessary because the global flag is set outside React
+    if (oauth === undefined) return undefined;
     const interval = setInterval(() => {
-      const oauthState = getOAuthGlobalState();
-      if (oauthState.__oauth_browser_auth_complete === true) {
-        oauthState.__oauth_browser_auth_complete = false;
+      const attempt = oauth.getDialog();
+      if (
+        isOAuthCodeDialogOpen &&
+        attempt?.status === 'succeeded' &&
+        hasMatchingDialogAttempt(oauth)
+      ) {
         dialogs.oauthCode.close();
+        oauth.dismissDialog(attempt.id);
       }
     }, 100);
     return () => clearInterval(interval);
-  }, [isOAuthCodeDialogOpen, dialogs]);
+  }, [dialogs, isOAuthCodeDialogOpen, oauth]);
 
   useEffect(() => {
+    if (oauth === undefined) return undefined;
     const interval = setInterval(() => {
-      const oauthState = getOAuthGlobalState();
-      if (oauthState.__oauth_auth_complete === true) {
-        oauthState.__oauth_auth_complete = false;
+      const outcome = oauth.takeAuthOutcome();
+      if (outcome.error !== undefined && !hasMatchingDialogAttempt(oauth)) {
+        setAuthError(outcome.error);
+        dialogs.oauthCode.close();
+      }
+      if (outcome.complete) {
         setAuthError(null);
         appDispatch({ type: 'SET_NEEDS_RELOGIN', payload: false });
         dialogs.auth.close();
-        dialogs.oauthCode.close();
+        if (!hasMatchingDialogAttempt(oauth)) dialogs.oauthCode.close();
       }
     }, 100);
     return () => clearInterval(interval);
-  }, [appDispatch, dialogs, setAuthError]);
+  }, [appDispatch, dialogs, oauth, setAuthError]);
 }

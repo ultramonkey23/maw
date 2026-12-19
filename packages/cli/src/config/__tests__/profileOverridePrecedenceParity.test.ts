@@ -3,6 +3,17 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+/**
+ * @license
+ * Copyright 2025 Vybestack LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+const retainedActivationOperations: Array<{ dispose(): void | Promise<void> }> =
+  [];
+
+const retainedSettingsOwners: SessionSettingsOwner[] = [];
 
 /**
  * @plan:PLAN-20260603-ISSUE1584.P13
@@ -21,6 +32,21 @@
  *     (only when --provider is NOT explicit)
  */
 
+/**
+ * @plan:PLAN-20260603-ISSUE1584.P13
+ * @requirement:REQ-API-001
+ * @pseudocode consumer-migration.md lines 10-18
+ */
+/**
+ * Task 1.6 – Profile + CLI override precedence parity tests
+ *
+ * Locks:
+ *   - --provider with --key/--keyfile/--baseurl creates synthetic profile
+ *   - Profile ephemeral settings are skipped when --provider is explicit
+ *   - CLI model override is re-applied after provider switch (observable via config.getModel())
+ *   - Profile source chain: --profile-load CLI > LLXPRT_PROFILE env > settings.defaultProfile
+ *     (only when --provider is NOT explicit)
+ */
 import { restoreEnv, setEnv } from '@vybestack/llxprt-code-test-utils';
 import {
   describe,
@@ -33,24 +59,19 @@ import {
 } from 'bun:test';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import * as ServerConfig from '@vybestack/llxprt-code-core';
+import type { Config } from '@vybestack/llxprt-code-core';
+import type { AgentProfilePreflight } from '@vybestack/llxprt-code-agents';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ProviderManager } from '@vybestack/llxprt-code-providers';
-import { loadCliConfig } from '../config.js';
 import { parseArguments } from '../cliArgParser.js';
 import type { Settings } from '../settings.js';
 import { ExtensionStorage } from '../extension.js';
 import { ExtensionEnablementManager } from '../extensions/extensionEnablement.js';
+import { loadPrecedenceProviderContributions } from './precedenceProviderContributions.js';
+import { loadCliConfigWithPreflight } from '../../__tests__/load-cli-config-fixture.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
 const realTrustedFoldersModule = { ...(await import('../trustedFolders.js')) };
-const realProfileBootstrapModule = {
-  ...(await import('../profileBootstrap.js')),
-};
-const realLlxprtCodeSettingsModule = {
-  ...(await import('@vybestack/llxprt-code-settings')),
-};
 const realLlxprtCodeCoreModule = {
   ...(await import('@vybestack/llxprt-code-core')),
 };
@@ -73,11 +94,12 @@ void vi.mock('fs', () => {
     ...actualFs,
     mkdirSync: vi.fn(),
     writeFileSync: vi.fn(),
-    existsSync: vi.fn((p) => mockPaths.has(p.toString())),
+    existsSync: vi.fn(
+      (p) => mockPaths.has(p.toString()) || actualFs.existsSync(p),
+    ),
     statSync: vi.fn((p) => {
-      if (mockPaths.has(p.toString()))
-        return { isDirectory: () => true } as unknown as import('fs').Stats;
-      return actualFs.statSync(p as unknown as string);
+      if (mockPaths.has(p.toString())) return actualFs.statSync(process.cwd());
+      return actualFs.statSync(p.toString());
     }),
     realpathSync: vi.fn((p) => p),
   };
@@ -96,316 +118,6 @@ void vi.mock('read-package-up', () => ({
   ),
 }));
 
-void vi.mock('../profileBootstrap.js', () => {
-  const actual = realProfileBootstrapModule;
-  const { SettingsService: RealSettingsService } = realLlxprtCodeSettingsModule;
-  return {
-    ...actual,
-    prepareRuntimeForProfile: vi.fn(async () => ({
-      runtime: {
-        settingsService: new RealSettingsService(),
-        config: null,
-        runtimeId: 'mock-runtime',
-        metadata: {},
-      },
-      runtimeMessageBus: undefined,
-      providerManager: {
-        listProviders: vi.fn(() => []),
-        getActiveProviderName: vi.fn(() => null),
-        setActiveProvider: vi.fn(),
-        getActiveProvider: vi.fn(() => undefined),
-        getAvailableModels: vi.fn(async () => []),
-        getProviderByName: vi.fn(() => ({
-          getDefaultModel: () => 'gemini-2.5-pro',
-        })),
-      },
-      oauthManager: undefined,
-    })),
-  };
-});
-
-// Track applyProfileSnapshot calls — path must match config.ts's import source
-// config.ts imports applyProfileSnapshot from
-// '@vybestack/llxprt-code-providers/runtime/profileSnapshot.js', which resolves
-// to packages/providers/src/runtime/profileSnapshot.js
-const profileSnapshotCalls = [] as Array<{
-  provider?: string;
-  profileName?: string;
-}>;
-
-void vi.mock(
-  '@vybestack/llxprt-code-providers/runtime/profileSnapshot.js',
-  () => ({
-    applyProfileSnapshot: vi.fn(
-      async (
-        profile: { provider?: string; model?: string; baseUrl?: string },
-        opts?: { profileName?: string },
-      ) => {
-        profileSnapshotCalls.push({
-          provider: profile.provider,
-          profileName: opts?.profileName,
-        });
-        return {
-          providerName: profile.provider ?? '',
-          modelName: profile.model ?? '',
-          baseUrl: profile.baseUrl,
-          warnings: [],
-        };
-      },
-    ),
-  }),
-);
-
-// Track switchActiveProvider calls
-// config.ts: import { switchActiveProvider } from '@vybestack/llxprt-code-providers/runtime/providerSwitch.js'
-const switchProviderCalls = [] as string[];
-
-void vi.mock(
-  '@vybestack/llxprt-code-providers/runtime/providerSwitch.js',
-  () => ({
-    switchActiveProvider: vi.fn(async (providerName: string) => {
-      switchProviderCalls.push(providerName);
-      return {
-        changed: true,
-        previousProvider: null,
-        nextProvider: providerName,
-        infoMessages: [],
-      };
-    }),
-  }),
-);
-
-// config.ts: import { setCliRuntimeContext } from '@vybestack/llxprt-code-providers/runtime/runtimeLifecycle.js'
-const runtimeSettingsState = {
-  context: null as {
-    settingsService: SettingsService;
-    config: ServerConfig.Config | null;
-    runtimeId: string;
-    metadata?: Record<string, unknown>;
-  } | null,
-  providerManager: null as ProviderManager | null,
-  oauthManager: null as unknown,
-};
-
-void vi.mock(
-  '@vybestack/llxprt-code-providers/runtime/runtimeLifecycle.js',
-  () => ({
-    resetCliProviderInfrastructure: vi.fn(),
-    setCliRuntimeContext: vi.fn(
-      (
-        svc: SettingsService,
-        cfg?: ServerConfig.Config,
-        opts: { metadata?: Record<string, unknown>; runtimeId?: string } = {},
-      ) => {
-        runtimeSettingsState.context = {
-          settingsService: svc,
-          config: cfg ?? null,
-          runtimeId: opts.runtimeId ?? 'mock-runtime',
-          metadata: opts.metadata ?? {},
-        };
-      },
-    ),
-    registerCliProviderInfrastructure: vi.fn(
-      (
-        mgr: ProviderManager,
-        oauth: unknown,
-        _options?: {
-          messageBus?: unknown;
-          runtimeId?: string;
-          metadata?: Record<string, unknown>;
-        },
-      ) => {
-        runtimeSettingsState.providerManager = mgr;
-        runtimeSettingsState.oauthManager = oauth ?? null;
-      },
-    ),
-  }),
-);
-
-// config.ts: import { getCliRuntimeContext } from '@vybestack/llxprt-code-providers/runtime/runtimeAccessors.js'
-void vi.mock(
-  '@vybestack/llxprt-code-providers/runtime/runtimeAccessors.js',
-  () => ({
-    getCliRuntimeContext: vi.fn(() => runtimeSettingsState.context),
-    getCliRuntimeConfig: vi.fn(
-      () => runtimeSettingsState.context?.config ?? null,
-    ),
-    getCliRuntimeServices: vi.fn(() => ({
-      config: runtimeSettingsState.context?.config ?? null,
-      settingsService:
-        runtimeSettingsState.context?.settingsService ?? new SettingsService(),
-      providerManager:
-        runtimeSettingsState.providerManager ??
-        ({
-          listProviders: vi.fn(() => []),
-          getActiveProviderName: vi.fn(() => null),
-          setActiveProvider: vi.fn(),
-          getActiveProvider: vi.fn(() => undefined),
-          getAvailableModels: vi.fn(async () => []),
-        } as unknown as ProviderManager),
-    })),
-    getCliProviderManager: vi.fn(() => runtimeSettingsState.providerManager),
-    getCliOAuthManager: vi.fn(() => {
-      if (runtimeSettingsState.oauthManager === null) {
-        throw new Error('OAuthManager missing from runtime registration');
-      }
-      return runtimeSettingsState.oauthManager;
-    }),
-    getActiveProviderStatus: vi.fn(() => ({ name: null })),
-    listProviders: vi.fn(() => []),
-    getActiveProviderName: vi.fn(() => null),
-    getActiveModelName: vi.fn(() => null),
-    getEphemeralSettings: vi.fn(() => ({})),
-    getEphemeralSetting: vi.fn(() => undefined),
-  }),
-);
-
-void vi.mock('@vybestack/llxprt-code-providers/runtime.js', () => {
-  const getProviderManager = () =>
-    runtimeSettingsState.providerManager ??
-    ({
-      listProviders: vi.fn(() => []),
-      getActiveProviderName: vi.fn(() => null),
-      setActiveProvider: vi.fn(),
-      getActiveProvider: vi.fn(() => undefined),
-      getAvailableModels: vi.fn(async () => []),
-      getProviderByName: vi.fn(() => ({
-        getDefaultModel: () => 'gemini-2.5-pro',
-      })),
-    } as unknown as ProviderManager);
-
-  return {
-    ephemeralSettingHelp: {},
-    parseEphemeralSettingValue: vi.fn((_key: string, rawValue: string) => ({
-      success: true,
-      value: rawValue,
-    })),
-    applyCliSetArguments: vi.fn(() => ({ modelParams: {} })),
-    applyProfileSnapshot: vi.fn(
-      async (
-        profile: { provider?: string; model?: string; baseUrl?: string },
-        opts?: { profileName?: string },
-      ) => {
-        profileSnapshotCalls.push({
-          provider: profile.provider,
-          profileName: opts?.profileName,
-        });
-        return {
-          providerName: profile.provider ?? '',
-          modelName: profile.model ?? '',
-          baseUrl: profile.baseUrl,
-          warnings: [],
-        };
-      },
-    ),
-    getCliRuntimeContext: vi.fn(() => runtimeSettingsState.context),
-    setCliRuntimeContext: vi.fn(
-      (
-        svc: SettingsService,
-        cfg?: ServerConfig.Config,
-        opts: { metadata?: Record<string, unknown>; runtimeId?: string } = {},
-      ) => {
-        runtimeSettingsState.context = {
-          settingsService: svc,
-          config: cfg ?? null,
-          runtimeId: opts.runtimeId ?? 'mock-runtime',
-          metadata: opts.metadata ?? {},
-        };
-      },
-    ),
-    switchActiveProvider: vi.fn(async (providerName: string) => {
-      switchProviderCalls.push(providerName);
-      return {
-        changed: true,
-        previousProvider: null,
-        nextProvider: providerName,
-        infoMessages: [],
-      };
-    }),
-    registerCliProviderInfrastructure: vi.fn(
-      (
-        mgr: ProviderManager,
-        oauth: unknown,
-        _options?: {
-          messageBus?: unknown;
-          runtimeId?: string;
-          metadata?: Record<string, unknown>;
-        },
-      ) => {
-        runtimeSettingsState.providerManager = mgr;
-        runtimeSettingsState.oauthManager = oauth ?? null;
-      },
-    ),
-    applyCliArgumentOverrides: vi.fn(async () => {}),
-    getCliRuntimeConfig: vi.fn(
-      () => runtimeSettingsState.context?.config ?? null,
-    ),
-    getCliRuntimeServices: vi.fn(() => ({
-      config: runtimeSettingsState.context?.config ?? null,
-      settingsService:
-        runtimeSettingsState.context?.settingsService ?? new SettingsService(),
-      providerManager: getProviderManager(),
-    })),
-    getCliProviderManager: vi.fn(() => runtimeSettingsState.providerManager),
-    getCliOAuthManager: vi.fn(() => {
-      if (runtimeSettingsState.oauthManager === null) {
-        throw new Error('OAuthManager missing from runtime registration');
-      }
-      return runtimeSettingsState.oauthManager;
-    }),
-    getActiveProviderStatus: vi.fn(() => ({ name: null })),
-    listProviders: vi.fn(() => []),
-    getActiveProviderName: vi.fn(() => null),
-    setActiveModel: vi.fn(async () => ({
-      changed: false,
-      previousModel: null,
-      nextModel: null,
-      infoMessages: [],
-    })),
-    listAvailableModels: vi.fn(async () => []),
-    getActiveModelName: vi.fn(() => null),
-    getActiveProfileName: vi.fn(() => null),
-    getActiveModelParams: vi.fn(() => ({})),
-    getEphemeralSettings: vi.fn(() => ({})),
-    getEphemeralSetting: vi.fn(() => undefined),
-    setEphemeralSetting: vi.fn(),
-    setActiveModelParam: vi.fn(),
-    clearActiveModelParam: vi.fn(),
-    saveProfileSnapshot: vi.fn(async () => undefined),
-    saveLoadBalancerProfile: vi.fn(async () => undefined),
-    loadProfileByName: vi.fn(async () => undefined),
-    deleteProfileByName: vi.fn(async () => undefined),
-    listSavedProfiles: vi.fn(() => []),
-    getProfileByName: vi.fn(() => undefined),
-    setDefaultProfileName: vi.fn(),
-    updateActiveProviderBaseUrl: vi.fn(async () => undefined),
-    updateActiveProviderApiKey: vi.fn(async () => undefined),
-    getRuntimeDiagnosticsSnapshot: vi.fn(() => ({})),
-    getActiveToolFormatState: vi.fn(() => ({})),
-    setActiveToolFormatOverride: vi.fn(),
-    getActiveProviderMetrics: vi.fn(() => undefined),
-    getSessionTokenUsage: vi.fn(() => undefined),
-    assembleCliProviderRuntime: vi.fn(
-      (input: {
-        settingsService: unknown;
-        config: unknown;
-        runtimeId: string;
-        metadata?: Record<string, unknown>;
-      }) => ({
-        runtime: {
-          settingsService: input.settingsService,
-          config: input.config,
-          runtimeId: input.runtimeId,
-          metadata: input.metadata,
-        },
-        runtimeMessageBus: { kind: 'session-bus' },
-        providerManager: getProviderManager(),
-        oauthManager: { id: 'oauth-manager' },
-      }),
-    ),
-  };
-});
-
 void vi.mock('@vybestack/llxprt-code-core', () => {
   const actual = realLlxprtCodeCoreModule;
   return {
@@ -417,18 +129,6 @@ void vi.mock('@vybestack/llxprt-code-core', () => {
         shutdown: vi.fn(),
       }),
     },
-    ProfileManager: vi.fn(() => ({
-      loadProfile: vi.fn(async (profileName: string) => {
-        if (profileName === 'env-profile') {
-          return {
-            provider: 'gemini',
-            model: 'gemini-1.5-flash',
-            ephemeralSettings: {},
-          };
-        }
-        throw new Error(`Profile '${profileName}' not found`);
-      }),
-    })),
     loadEnvironment: vi.fn(),
     loadServerHierarchicalMemory: vi.fn().mockResolvedValue({
       memoryContent: '',
@@ -449,36 +149,92 @@ void vi.mock('@vybestack/llxprt-code-core', () => {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function makeExtMgr() {
+function makeExtMgr(): ExtensionEnablementManager {
   return new ExtensionEnablementManager(
     ExtensionStorage.getUserExtensionsDir(),
   );
 }
 
-async function runConfig(settings: Settings, argv: string[] = []) {
+async function runConfig(
+  settings: Settings,
+  argv: string[] = [],
+  runtimeSettingsService = new SettingsService(),
+): Promise<{
+  config: Config;
+  settingsOwner: SessionSettingsOwner;
+  preflight: AgentProfilePreflight;
+  profileNames: string[];
+  providerSelections: string[];
+}> {
   process.argv = ['node', 'script.js', ...argv];
   const parsedArgv = await parseArguments(settings);
-  const runtimeSettingsService = new SettingsService();
-  return loadCliConfig(
+  const settingsOwner = new SessionSettingsOwner(runtimeSettingsService);
+  retainedSettingsOwners.push(settingsOwner);
+  let preflight: AgentProfilePreflight | undefined;
+  const profileNames: string[] = [];
+  const providerSelections: string[] = [];
+  runtimeSettingsService.on('change', ({ key, oldValue, newValue }) => {
+    if (key === 'currentProfile' && typeof newValue === 'string')
+      profileNames.push(newValue);
+    if (
+      key === 'activeProvider' &&
+      typeof newValue === 'string' &&
+      newValue !== oldValue
+    )
+      providerSelections.push(newValue);
+  });
+
+  const config = await loadCliConfigWithPreflight({
     settings,
-    [],
-    makeExtMgr(),
-    'test-session',
-    parsedArgv,
-    undefined,
-    { settingsService: runtimeSettingsService },
-  );
+    extensions: [],
+    extensionEnablementManager: makeExtMgr(),
+    sessionId: 'test-session',
+    argv: parsedArgv,
+    settingsService: runtimeSettingsService,
+    settingsOwner,
+    authority: new CredentialAuthority(),
+    contributions: await loadPrecedenceProviderContributions(),
+    onActivationBootstrapReady: (operation) => {
+      retainedActivationOperations.push(operation);
+    },
+    onPreflightReady: (root) => {
+      preflight = root;
+    },
+  });
+  if (preflight === undefined)
+    throw new Error('CLI startup did not publish its preflight');
+  return {
+    config,
+    settingsOwner,
+    preflight,
+    profileNames,
+    providerSelections,
+  };
 }
 
 // ─── Suite ────────────────────────────────────────────────────────────────────
 
 describe('profileOverridePrecedenceParity: synthetic profile for CLI auth', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    for (const owner of retainedSettingsOwners.splice(0)) await owner.dispose();
+  });
+
   const originalArgv = process.argv;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    profileSnapshotCalls.length = 0;
-    switchProviderCalls.length = 0;
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue(
       path.resolve(path.sep, 'mock', 'home', 'user'),
     );
@@ -491,9 +247,6 @@ describe('profileOverridePrecedenceParity: synthetic profile for CLI auth', () =
     // Provide a fallback model so non-gemini providers don't fail with model.missing
     setEnv('LLXPRT_DEFAULT_MODEL', 'mock-default-model');
     process.argv = ['node', 'script.js'];
-    runtimeSettingsState.context = null;
-    runtimeSettingsState.providerManager = null;
-    runtimeSettingsState.oauthManager = null;
   });
 
   afterEach(() => {
@@ -502,44 +255,57 @@ describe('profileOverridePrecedenceParity: synthetic profile for CLI auth', () =
     vi.restoreAllMocks();
   });
 
-  it('--provider with --key creates synthetic profile (applyProfileSnapshot called)', async () => {
-    await runConfig({}, ['--provider', 'openai', '--key', 'sk-test-key']);
-    const syntheticCall = profileSnapshotCalls.find(
-      (c) => c.profileName === 'cli-args',
+  it('--provider with --key applies the CLI credential to the selected provider', async () => {
+    const { config: config, settingsOwner: configSettingsOwner } =
+      await runConfig({}, ['--provider', 'openai', '--key', 'sk-test-key']);
+    expect(config.getProvider()).toBe('openai');
+    expect(configSettingsOwner.readNamedParameter('auth-key')).toBe(
+      'sk-test-key',
     );
-    expect(syntheticCall).toBeDefined();
-    expect(syntheticCall?.provider).toBe('openai');
   });
 
-  it('--provider with --baseurl creates synthetic profile', async () => {
-    await runConfig({}, [
-      '--provider',
-      'openai',
-      '--baseurl',
+  it('--provider with --baseurl applies the CLI endpoint to the selected provider', async () => {
+    const { config: config, settingsOwner: configSettingsOwner } =
+      await runConfig({}, [
+        '--provider',
+        'openai',
+        '--baseurl',
+        'https://custom.api.com',
+      ]);
+    expect(config.getProvider()).toBe('openai');
+    expect(configSettingsOwner.readNamedParameter('base-url')).toBe(
       'https://custom.api.com',
-    ]);
-    const syntheticCall = profileSnapshotCalls.find(
-      (c) => c.profileName === 'cli-args',
     );
-    expect(syntheticCall).toBeDefined();
   });
 
   it('--provider alone (no key/keyfile/baseurl) does NOT create synthetic profile', async () => {
-    await runConfig({}, ['--provider', 'openai']);
-    const syntheticCall = profileSnapshotCalls.find(
-      (c) => c.profileName === 'cli-args',
-    );
+    const { profileNames } = await runConfig({}, ['--provider', 'openai']);
+    const syntheticCall = profileNames.find((name) => name === 'cli-args');
     expect(syntheticCall).toBeUndefined();
   });
 });
 
 describe('profileOverridePrecedenceParity: --provider skips profile ephemeral settings', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    for (const owner of retainedSettingsOwners.splice(0)) await owner.dispose();
+  });
+
   const originalArgv = process.argv;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    profileSnapshotCalls.length = 0;
-    switchProviderCalls.length = 0;
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue(
       path.resolve(path.sep, 'mock', 'home', 'user'),
     );
@@ -552,9 +318,6 @@ describe('profileOverridePrecedenceParity: --provider skips profile ephemeral se
     // Provide a fallback model so non-gemini providers don't fail with model.missing
     setEnv('LLXPRT_DEFAULT_MODEL', 'mock-default-model');
     process.argv = ['node', 'script.js'];
-    runtimeSettingsState.context = null;
-    runtimeSettingsState.providerManager = null;
-    runtimeSettingsState.oauthManager = null;
   });
 
   afterEach(() => {
@@ -565,33 +328,35 @@ describe('profileOverridePrecedenceParity: --provider skips profile ephemeral se
 
   it('with --provider, profile from LLXPRT_PROFILE env is skipped (no crash)', async () => {
     setEnv('LLXPRT_PROFILE', 'nonexistent-profile');
-    const config = await runConfig({}, ['--provider', 'gemini']);
+    const { config: config } = await runConfig({}, ['--provider', 'gemini']);
     expect(config).toBeDefined();
     expect(config.getProvider()).toBe('gemini');
   });
 
   it('without --provider, settings.defaultProfile is attempted (non-crash on not-found)', async () => {
     const settings: Settings = { defaultProfile: 'nonexistent-default' };
-    const config = await runConfig(settings);
+    const { config: config } = await runConfig(settings);
     expect(config).toBeDefined();
   });
 
   it('with --provider, settings.defaultProfile is NOT applied as file-based profile', async () => {
     const settings: Settings = { defaultProfile: 'some-profile' };
-    await runConfig(settings, ['--provider', 'gemini']);
-    const fileBasedCall = profileSnapshotCalls.find(
-      (c) => c.profileName === 'some-profile',
-    );
+    const { profileNames } = await runConfig(settings, [
+      '--provider',
+      'gemini',
+    ]);
+    const fileBasedCall = profileNames.find((name) => name === 'some-profile');
     expect(fileBasedCall).toBeUndefined();
   });
 
   it('without --provider, explicit profile load is attempted before settings.defaultProfile', async () => {
     const settings: Settings = { defaultProfile: 'default-profile' };
+    const service = new SettingsService();
     await expect(
-      runConfig(settings, ['--profile-load', 'missing-cli-profile']),
+      runConfig(settings, ['--profile-load', 'missing-cli-profile'], service),
     ).rejects.toThrow("Profile 'missing-cli-profile' not found");
-    const defaultProfileCall = profileSnapshotCalls.find(
-      (c) => c.profileName === 'default-profile',
+    const defaultProfileCall = [service.getCurrentProfileName()].find(
+      (name) => name === 'default-profile',
     );
     expect(defaultProfileCall).toBeUndefined();
   });
@@ -606,9 +371,37 @@ describe('profileOverridePrecedenceParity: --provider skips profile ephemeral se
       },
     };
 
-    const config = await runConfig({}, ['--profile', JSON.stringify(profile)]);
+    const { settingsOwner: configSettingsOwner } = await runConfig({}, [
+      '--profile',
+      JSON.stringify(profile),
+    ]);
 
-    expect(config.getEphemeralSetting('socket-timeout')).toBe(300000);
+    expect(configSettingsOwner.readNamedParameter('socket-timeout')).toBe(
+      300000,
+    );
+  });
+
+  it('applies the profile shell inactivity timeout at startup to the session policy and the direct shell path (issue #4094)', async () => {
+    const profile = {
+      version: 1,
+      provider: 'openai',
+      model: 'local-model.gguf',
+      ephemeralSettings: {
+        'shell-inactivity-timeout-seconds': 900,
+      },
+    };
+
+    const { config, settingsOwner: configSettingsOwner } = await runConfig({}, [
+      '--profile',
+      JSON.stringify(profile),
+    ]);
+
+    expect(
+      configSettingsOwner.readToolExecutionPolicy()[
+        'shell-inactivity-timeout-seconds'
+      ],
+    ).toBe(900);
+    expect(config.getShellExecutionConfig().inactivityTimeoutMs).toBe(900_000);
   });
 
   it('skips profile socket-timeout when --provider is explicit', async () => {
@@ -621,25 +414,42 @@ describe('profileOverridePrecedenceParity: --provider skips profile ephemeral se
       },
     };
 
-    const config = await runConfig({}, [
-      '--profile',
-      JSON.stringify(profile),
-      '--provider',
-      'gemini',
-    ]);
+    const { config: config, settingsOwner: configSettingsOwner } =
+      await runConfig({}, [
+        '--profile',
+        JSON.stringify(profile),
+        '--provider',
+        'gemini',
+      ]);
 
     expect(config.getProvider()).toBe('gemini');
-    expect(config.getEphemeralSetting('socket-timeout')).toBeUndefined();
+    expect(
+      configSettingsOwner.readNamedParameter('socket-timeout'),
+    ).toBeUndefined();
   });
 });
 
 describe('profileOverridePrecedenceParity: CLI model override after provider switch', () => {
+  afterEach(async () => {
+    const results = await Promise.allSettled(
+      retainedActivationOperations
+        .splice(0)
+        .map(async (operation) => operation.dispose()),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Activation fixture cleanup');
+  });
+  afterEach(async () => {
+    for (const owner of retainedSettingsOwners.splice(0)) await owner.dispose();
+  });
+
   const originalArgv = process.argv;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    profileSnapshotCalls.length = 0;
-    switchProviderCalls.length = 0;
     (os.homedir as Mock<typeof os.homedir>).mockReturnValue(
       path.resolve(path.sep, 'mock', 'home', 'user'),
     );
@@ -652,9 +462,6 @@ describe('profileOverridePrecedenceParity: CLI model override after provider swi
     // Provide a fallback model so non-gemini providers don't fail with model.missing
     setEnv('LLXPRT_DEFAULT_MODEL', 'mock-default-model');
     process.argv = ['node', 'script.js'];
-    runtimeSettingsState.context = null;
-    runtimeSettingsState.providerManager = null;
-    runtimeSettingsState.oauthManager = null;
   });
 
   afterEach(() => {
@@ -664,12 +471,15 @@ describe('profileOverridePrecedenceParity: CLI model override after provider swi
   });
 
   it('--model override is reflected in final config model', async () => {
-    const config = await runConfig({}, ['--model', 'my-custom-model']);
+    const { config: config } = await runConfig({}, [
+      '--model',
+      'my-custom-model',
+    ]);
     expect(config.getModel()).toBe('my-custom-model');
   });
 
   it('--model combined with --provider: model set on final config', async () => {
-    const config = await runConfig({}, [
+    const { config: config } = await runConfig({}, [
       '--provider',
       'openai',
       '--model',
@@ -678,13 +488,22 @@ describe('profileOverridePrecedenceParity: CLI model override after provider swi
     expect(config.getModel()).toBe('gpt-4');
   });
 
-  it('switchActiveProvider is called with the specified --provider', async () => {
-    await runConfig({}, ['--provider', 'openai']);
-    expect(switchProviderCalls).toContain('openai');
+  it('selects the specified --provider in the real manager and settings owner', async () => {
+    const { preflight, settingsOwner, providerSelections } = await runConfig(
+      {},
+      ['--provider', 'openai'],
+    );
+    expect(providerSelections).toContain('openai');
+    expect(preflight.getActiveProviderName()).toBe('openai');
+    expect(settingsOwner.readSelectedProvider()).toBe('openai');
   });
 
-  it('switchActiveProvider is not called when no provider is configured', async () => {
-    await runConfig({});
-    expect(switchProviderCalls).toHaveLength(0);
+  it('does not select a provider when none is configured', async () => {
+    const { preflight, settingsOwner, providerSelections } = await runConfig(
+      {},
+    );
+    expect(providerSelections).toHaveLength(0);
+    expect(preflight.getActiveProviderName()).toBeUndefined();
+    expect(settingsOwner.readSelectedProvider()).toBeUndefined();
   });
 });

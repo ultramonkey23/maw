@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -69,10 +71,18 @@ describe('LoadBalancingProvider TPM Tracking - Phase 4', () => {
   beforeEach(() => {
     {
       const settingsService = new SettingsService();
-      providerManager = new ProviderManager({
+      const config = createRuntimeConfigStub(settingsService);
+      providerManager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         settingsService,
-        config: createRuntimeConfigStub(settingsService),
-      });
+        config,
+        undefined,
+        undefined,
+        fixtureOwnersBorrowedSettings(config, settingsService),
+      );
     }
     config = {
       profileName: 'test-lb',

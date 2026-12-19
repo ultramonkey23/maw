@@ -3,6 +3,7 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { ShellPromptOperations } from './prompt-processors/shellProcessor.js';
 
 import { promises as fs } from 'fs';
 import path from 'path';
@@ -13,13 +14,15 @@ import { Storage } from '@vybestack/llxprt-code-settings';
 import { debugLogger } from '@vybestack/llxprt-code-telemetry';
 import type { ICommandLoader } from './types.js';
 import type {
-  CommandContext,
   SlashCommand,
   SlashCommandActionReturn,
 } from '../ui/commands/types.js';
 import { CommandKind } from '../ui/commands/types.js';
 import { DefaultArgumentProcessor } from './prompt-processors/argumentProcessor.js';
-import type { IPromptProcessor } from './prompt-processors/types.js';
+import type {
+  IPromptProcessor,
+  PromptInvocation,
+} from './prompt-processors/types.js';
 import {
   SHORTHAND_ARGS_PLACEHOLDER,
   SHELL_INJECTION_TRIGGER,
@@ -36,7 +39,8 @@ interface CommandDirectory {
 }
 
 export interface FileCommandRuntime {
-  readonly storage?: Storage;
+  readonly userCommandsDir: string;
+  readonly projectCommandsDir: string;
   getProjectRoot(): string;
   getExtensions(): Array<{
     name: string;
@@ -73,10 +77,18 @@ const TomlCommandDefSchema = z.object({
  * - Handling file system errors and malformed files gracefully.
  */
 export class FileCommandLoader implements ICommandLoader {
-  private readonly projectRoot: string;
+  private readonly userCommandsDir: string;
+  private readonly projectCommandsDir: string;
 
-  constructor(private readonly config: FileCommandRuntime | null) {
-    this.projectRoot = config?.getProjectRoot() ?? process.cwd();
+  constructor(
+    private readonly config: FileCommandRuntime | null,
+    private readonly shellOperations: ShellPromptOperations | null,
+  ) {
+    this.userCommandsDir =
+      config?.userCommandsDir ?? Storage.getUserCommandsDir();
+    this.projectCommandsDir =
+      config?.projectCommandsDir ??
+      path.join(process.cwd(), '.llxprt', 'commands');
   }
 
   /**
@@ -158,13 +170,11 @@ export class FileCommandLoader implements ICommandLoader {
   private getCommandDirectories(): CommandDirectory[] {
     const dirs: CommandDirectory[] = [];
 
-    const storage = this.config?.storage ?? new Storage(this.projectRoot);
-
     // 1. User commands
-    dirs.push({ path: Storage.getUserCommandsDir() });
+    dirs.push({ path: this.userCommandsDir });
 
     // 2. Project commands (override user commands)
-    dirs.push({ path: storage.getProjectCommandsDir() });
+    dirs.push({ path: this.projectCommandsDir });
 
     // 3. Extension commands (processed last to detect all conflicts)
     if (this.config) {
@@ -298,7 +308,9 @@ export class FileCommandLoader implements ICommandLoader {
     const usesShellInjection = prompt.includes(SHELL_INJECTION_TRIGGER);
 
     if (usesShellInjection || usesArgs) {
-      processors.push(new ShellProcessor(baseCommandName));
+      processors.push(
+        new ShellProcessor(baseCommandName, this.shellOperations),
+      );
     }
     if (!usesArgs) {
       processors.push(new DefaultArgumentProcessor());
@@ -311,11 +323,11 @@ export class FileCommandLoader implements ICommandLoader {
     prompt: string,
     processors: IPromptProcessor[],
   ): (
-    context: CommandContext,
+    context: PromptInvocation,
     _args: string,
   ) => Promise<SlashCommandActionReturn> {
     return async (
-      context: CommandContext,
+      context: PromptInvocation,
       _args: string,
     ): Promise<SlashCommandActionReturn> => {
       if (!this.canUseFileCommands()) {
@@ -339,7 +351,13 @@ export class FileCommandLoader implements ICommandLoader {
       try {
         let processedPrompt = prompt;
         for (const processor of processors) {
-          processedPrompt = await processor.process(processedPrompt, context);
+          processedPrompt = await processor.process(processedPrompt, {
+            signal: context.signal,
+            invocation: context.invocation,
+            session: {
+              sessionShellAllowlist: context.session.sessionShellAllowlist,
+            },
+          });
         }
         return {
           type: 'submit_prompt',

@@ -1,3 +1,5 @@
+import { parseToolOutputMaxTokens } from '@vybestack/llxprt-code-tools/utils/toolOutputMaxTokens.js';
+import type { ToolExecutionPolicy } from '@vybestack/llxprt-code-tools';
 /**
  * @license
  * Copyright 2025 Google LLC
@@ -19,7 +21,7 @@
 import type { ToolCallResponseInfo } from '../core/turn.js';
 import type { ToolResult } from '@vybestack/llxprt-code-tools';
 import { ToolErrorType } from '@vybestack/llxprt-code-tools/types/tool-error.js';
-import { DEFAULT_AGENT_ID } from '../core/turn.js';
+import { DEFAULT_AGENT_ID } from '@vybestack/llxprt-code-core/core/turn.js';
 import {
   convertToFunctionResponse,
   extractAgentIdFromMetadata,
@@ -29,7 +31,6 @@ import {
 import {
   ESCAPE_BUFFER_PERCENTAGE,
   estimateTokens,
-  getOutputLimits,
   type ToolOutputSettingsProvider,
 } from '@vybestack/llxprt-code-core/utils/toolOutputLimiter.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
@@ -68,7 +69,7 @@ interface BufferedEntry {
 }
 
 interface BatchOutputBudget {
-  readonly baseEphemeral: Record<string, unknown>;
+  readonly baseEphemeral: ToolExecutionPolicy;
   remainingTokens: number;
 }
 
@@ -92,7 +93,7 @@ function estimateModelFacingToolTokens(
 }
 
 // ---- ResultAggregator -------------------------------------------------------
-function hasTruthyTruncateMode(ephemeral: Record<string, unknown>): boolean {
+function hasTruthyTruncateMode(ephemeral: ToolExecutionPolicy): boolean {
   const value = ephemeral['tool-output-truncate-mode'];
   if (typeof value === 'number') {
     return value !== 0 && !Number.isNaN(value);
@@ -469,13 +470,11 @@ export class ResultAggregator {
 
     try {
       const fallback = this.callbacks.getFallbackOutputConfig();
-      const ephemeral =
-        typeof fallback.getEphemeralSettings === 'function'
-          ? fallback.getEphemeralSettings()
-          : {};
-      const { tokenLimit } = getOutputLimits(fallback);
-
-      if (tokenLimit.kind === 'disabled') {
+      const ephemeral = fallback.readExecutionPolicy();
+      const limit = parseToolOutputMaxTokens(
+        ephemeral['tool-output-max-tokens'],
+      );
+      if (limit.kind === 'disabled') {
         this.batchOutputBudget = null;
         if (logger.enabled) {
           logger.debug(
@@ -488,14 +487,14 @@ export class ResultAggregator {
 
       this.batchOutputBudget = {
         baseEphemeral: ephemeral,
-        remainingTokens: tokenLimit.maxTokens,
+        remainingTokens: limit.maxTokens,
       };
 
       if (logger.enabled) {
         logger.debug(
           () =>
             `Batch of ${batchSize} tools: initialized circulating output budget ` +
-            `of ${tokenLimit.maxTokens} tokens.`,
+            `of ${limit.maxTokens} tokens.`,
         );
       }
     } catch (error) {

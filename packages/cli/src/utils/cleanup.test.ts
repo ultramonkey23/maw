@@ -16,7 +16,7 @@ import {
   registerSyncCleanup,
   runBestEffortSyncCleanup,
   runExitCleanup,
-} from './cleanup';
+} from './cleanup.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 
@@ -143,11 +143,11 @@ describe('cleanup', () => {
   it('should tolerate duplicate destroyAllPtys calls when also registered as manual cleanup', async () => {
     const destroyAllSpy = vi
       .spyOn(ShellExecutionService, 'destroyAllPtys')
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
 
     // Simulate legacy code that also registers destroyAllPtys manually
-    registerCleanup(() => {
-      ShellExecutionService.destroyAllPtys();
+    registerCleanup(async () => {
+      await ShellExecutionService.destroyAllPtys();
     });
 
     await runExitCleanup();
@@ -160,7 +160,7 @@ describe('cleanup', () => {
   it('should invoke ShellExecutionService.destroyAllPtys automatically without manual registration', async () => {
     const destroyAllSpy = vi
       .spyOn(ShellExecutionService, 'destroyAllPtys')
-      .mockImplementation(() => {});
+      .mockResolvedValue(undefined);
 
     // No registerCleanup call — runExitCleanup should invoke destroyAllPtys itself
     await runExitCleanup();
@@ -383,7 +383,7 @@ describe('cleanup-state module owns the reset state', () => {
 
     // Import the state module's reset — must clear state owned by cleanup.ts
     const { __resetCleanupStateForTesting: resetFromState } = await import(
-      './cleanup-state'
+      './cleanup-state.js'
     );
     resetFromState();
 
@@ -408,7 +408,7 @@ describe('cleanup-state module owns the reset state', () => {
     expect(count).toBe(1);
 
     const { __resetCleanupStateForTesting: resetFromState } = await import(
-      './cleanup-state'
+      './cleanup-state.js'
     );
     resetFromState();
 

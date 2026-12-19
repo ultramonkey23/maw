@@ -12,7 +12,7 @@
  * self-contained diagnostics concern with no callers outside the executor.
  */
 
-import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
+import type { ResponsesRequest } from './responses-request.js';
 import {
   shouldDumpSDKContext,
   dumpSDKRequestContext,
@@ -57,7 +57,7 @@ export async function dumpFinalizedRequest(
   requestContext: RequestContext,
   invocationEphemerals: Record<string, unknown>,
   deps: ResponsesExecutorDeps,
-  options: NormalizedGenerateChatOptions,
+  options: ResponsesRequest,
   sentOverHttp = false,
 ): Promise<DumpFinalizedResult> {
   const dumpMode = invocationEphemerals['dumpcontext'] as DumpMode | undefined;
@@ -75,17 +75,19 @@ export async function dumpFinalizedRequest(
   try {
     if (transportActive) {
       dumpMetadata = {
-        headers: await buildWebSocketHandshakeHeaders(
-          { apiKey: requestContext.apiKey, normalizedOptions: options },
-          deps,
-        ),
+        headers: buildWebSocketHandshakeHeaders({
+          apiKey: requestContext.apiKey,
+          accountId: requestContext.accountId,
+          normalizedOptions: options,
+        }),
         transport: { type: 'websocket', frameType: 'response.create' },
       };
       baseURLForDump = toWebSocketDumpURL(requestContext.baseURL);
     } else {
-      dumpMetadata = await buildHttpDumpMetadata(
+      dumpMetadata = buildHttpDumpMetadata(
         {
           apiKey: requestContext.apiKey,
+          accountId: requestContext.accountId,
           isCodex: requestContext.isCodex,
           normalizedOptions: options,
         },
@@ -136,21 +138,26 @@ export async function dumpFinalizedRequest(
  * way (executor -> dump): the dump has to record the exact headers the
  * handshake will send, and the executor needs the same values to perform it.
  */
-export async function buildWebSocketHandshakeHeaders(
-  params: Pick<StreamResponsesParams, 'apiKey' | 'normalizedOptions'>,
-  deps: ResponsesExecutorDeps,
-): Promise<Record<string, string>> {
+export function buildWebSocketHandshakeHeaders(
+  params: Pick<
+    StreamResponsesParams,
+    'apiKey' | 'accountId' | 'normalizedOptions'
+  >,
+): Record<string, string> {
+  if (params.accountId === undefined || params.accountId === '') {
+    throw new Error('Codex request has no account identity for its credential');
+  }
   const headers: Record<string, string> = {
     Authorization: `Bearer ${params.apiKey}`,
-    ...(deps.getCustomHeaders(params.normalizedOptions) ?? {}),
+    ...params.normalizedOptions.headers,
   };
-  headers['ChatGPT-Account-ID'] = await deps.getCodexAccountId();
+  headers['ChatGPT-Account-ID'] = params.accountId;
   headers['originator'] = 'codex_cli_rs';
-  const invocationSessionId = params.normalizedOptions.invocation.runtimeId;
+  const invocationSessionId = params.normalizedOptions.invocation.sessionId;
   const sessionId =
     typeof invocationSessionId === 'string' && invocationSessionId.trim() !== ''
       ? invocationSessionId
-      : params.normalizedOptions.runtime?.runtimeId;
+      : undefined;
   if (typeof sessionId === 'string' && sessionId.trim() !== '') {
     headers['session-id'] = sessionId;
     headers['thread-id'] = sessionId;

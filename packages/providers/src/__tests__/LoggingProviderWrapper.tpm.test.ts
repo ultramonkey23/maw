@@ -7,10 +7,10 @@
  * Split from LoggingProviderWrapper.apiTelemetry.test.ts for max-lines compliance.
  */
 
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import { describe, expect, it, vi, beforeEach } from 'bun:test';
 import { LoggingProviderWrapper } from '../LoggingProviderWrapper.js';
 import type { GenerateChatOptions, IContent, IProvider } from '../IProvider.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
 import { createProviderCallOptions } from '@vybestack/llxprt-code-test-utils/core/providerCallOptions.js';
 import {
@@ -18,6 +18,7 @@ import {
   StubRedactor,
   createConfigStub,
   createRuntimeContext,
+  createSettingsOwner,
 } from './LoggingProviderWrapper.test-helpers.js';
 
 describe('LoggingProviderWrapper Metrics', () => {
@@ -54,11 +55,17 @@ describe('LoggingProviderWrapper Metrics', () => {
 
     it('should record performance metrics even when provider emits no token usage metadata', async () => {
       const provider = new NoUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // Logging disabled → processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -88,11 +95,17 @@ describe('LoggingProviderWrapper Metrics', () => {
 
     it('should estimate output tokens from streamed text when provider emits no usage metadata', async () => {
       const provider = new NoUsageProvider(); // yields 'Hello from no-usage provider'
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -121,11 +134,17 @@ describe('LoggingProviderWrapper Metrics', () => {
 
     it('should record performance metrics when provider emits token usage metadata', async () => {
       const provider = new StubProvider(); // StubProvider DOES emit metadata.usage
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false); // Logging disabled → processStreamForMetrics path
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -153,17 +172,23 @@ describe('LoggingProviderWrapper Metrics', () => {
 
     it('should still accumulate token usage when usage metadata is present', async () => {
       const provider = new StubProvider(); // StubProvider emits metadata.usage
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () =>
+          captureProviderRequestDiagnostics(
+            config,
+            settingsOwner,
+            accumulateMock,
+          ),
+      );
 
       const settings = new SettingsService();
       const accumulateMock = vi.fn();
-      const config = {
-        ...createConfigStub(false),
-        getProviderManager: () => ({
-          accumulateSessionTokens: accumulateMock,
-        }),
-      } as unknown as Config;
-      const runtime = createRuntimeContext(settings, config);
+      const config = createConfigStub(false);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -190,17 +215,23 @@ describe('LoggingProviderWrapper Metrics', () => {
 
     it('should NOT accumulate token usage when provider emits no usage metadata', async () => {
       const provider = new NoUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () =>
+          captureProviderRequestDiagnostics(
+            config,
+            settingsOwner,
+            accumulateMock,
+          ),
+      );
 
       const settings = new SettingsService();
       const accumulateMock = vi.fn();
-      const config = {
-        ...createConfigStub(false),
-        getProviderManager: () => ({
-          accumulateSessionTokens: accumulateMock,
-        }),
-      } as unknown as Config;
-      const runtime = createRuntimeContext(settings, config);
+      const config = createConfigStub(false);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -254,11 +285,17 @@ describe('LoggingProviderWrapper Metrics', () => {
       }
 
       const provider = new MultiChunkNoUsageProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false);
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({
@@ -312,11 +349,17 @@ describe('LoggingProviderWrapper Metrics', () => {
       }
 
       const provider = new ToolOnlyProvider();
-      const wrapper = new LoggingProviderWrapper(provider, new StubRedactor());
+      const wrapper = new LoggingProviderWrapper(
+        provider,
+        new StubRedactor(),
+        undefined,
+        () => captureProviderRequestDiagnostics(config, settingsOwner),
+      );
 
       const settings = new SettingsService();
       const config = createConfigStub(false);
-      const runtime = createRuntimeContext(settings, config);
+      const runtime = createRuntimeContext();
+      const settingsOwner = createSettingsOwner(settings, config);
 
       const iterator = wrapper.generateChatCompletion(
         createProviderCallOptions({

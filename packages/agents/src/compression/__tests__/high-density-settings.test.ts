@@ -1,3 +1,6 @@
+import { afterEach as closePolicyFixtures } from 'bun:test';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { createProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -34,10 +37,16 @@ import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/c
 import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
 import { SettingsService } from '@vybestack/llxprt-code-settings';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
+
+const policyRoots: SessionSettingsOwner[] = [];
 
 function findSettingSpec(key: string): SettingSpec | undefined {
   return SETTINGS_REGISTRY.find((s) => s.key === key);
@@ -67,7 +76,19 @@ function buildRuntimeContext(
     }
   }
 
+  const settingsOwner = new SessionSettingsOwner(settingsService);
+  policyRoots.push(settingsOwner);
   return createAgentRuntimeContext({
+    readRuntimeSettings: () => settingsOwner.readRuntimePolicy(),
+    prepareProviderInvocation: (name, parameters, signal) =>
+      settingsOwner.prepareProviderInvocation(
+        runtimeState.runtimeId,
+        name,
+        parameters,
+        signal,
+        undefined,
+        requestFetch,
+      ),
     state: runtimeState,
     settings: {
       compressionThreshold: 0.85,
@@ -99,11 +120,9 @@ function buildRuntimeContext(
       listToolNames: vi.fn(() => []),
       getToolMetadata: vi.fn(() => undefined),
     },
-    providerRuntime: {
-      runtimeId: 'test-runtime',
-      settingsService,
-      config: {} as never,
-    },
+    providerRuntime: createProviderRuntimeContext({
+      runtimeId: runtimeState.runtimeId,
+    }),
   });
 }
 
@@ -112,6 +131,10 @@ function buildRuntimeContext(
 // ---------------------------------------------------------------------------
 
 describe('COMPRESSION_STRATEGIES @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-004.1 */
   it("COMPRESSION_STRATEGIES includes 'high-density'", () => {
     expect(
@@ -132,15 +155,31 @@ describe('COMPRESSION_STRATEGIES @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Factory @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-004.2 */
   it("getCompressionStrategy('high-density') returns HighDensityStrategy", () => {
-    const strategy = getCompressionStrategy('high-density');
+    const strategy = getCompressionStrategy(
+      'high-density',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     expect(strategy.name).toBe('high-density');
   });
 
   /** @requirement REQ-HD-004.3 */
   it('HighDensityStrategy from factory has correct properties', () => {
-    const strategy = getCompressionStrategy('high-density');
+    const strategy = getCompressionStrategy(
+      'high-density',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     expect(strategy.name).toBe('high-density');
     expect(strategy.requiresLLM).toBe(false);
     expect(strategy.trigger.mode).toBe('continuous');
@@ -149,13 +188,25 @@ describe('Factory @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 
   /** @requirement REQ-HD-004.2 */
   it('HighDensityStrategy from factory has optimize method', () => {
-    const strategy = getCompressionStrategy('high-density');
+    const strategy = getCompressionStrategy(
+      'high-density',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     expect(typeof strategy.optimize).toBe('function');
   });
 
   /** @requirement REQ-HD-004.2 */
   it('HighDensityStrategy from factory has compress method', () => {
-    const strategy = getCompressionStrategy('high-density');
+    const strategy = getCompressionStrategy(
+      'high-density',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     expect(typeof strategy.compress).toBe('function');
   });
 });
@@ -165,6 +216,10 @@ describe('Factory @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Settings Enum @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-004.4 */
   it("compression.strategy setting includes 'high-density' in enumValues", () => {
     const spec = findSettingSpec('compression.strategy');
@@ -187,6 +242,10 @@ describe('Settings Enum @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Settings Registry Specs @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-009.1 */
   it('compression.density.readWritePruning setting exists with correct spec', () => {
     const spec = findSettingSpec('compression.density.readWritePruning');
@@ -233,6 +292,10 @@ describe('Settings Registry Specs @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Runtime Accessors @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-009.5 */
   it('densityReadWritePruning returns configured value', () => {
     const ctx = buildRuntimeContext({
@@ -289,6 +352,10 @@ describe('Runtime Accessors @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Threshold Precedence @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   /** @requirement REQ-HD-009.5 */
   it('live settings service value overrides snapshot setting', () => {
     const ctx = buildRuntimeContext(
@@ -325,6 +392,10 @@ describe('Threshold Precedence @plan PLAN-20260211-HIGHDENSITY.P16', () => {
 // ---------------------------------------------------------------------------
 
 describe('Property-based tests @plan PLAN-20260211-HIGHDENSITY.P16', () => {
+  closePolicyFixtures(async () => {
+    for (const owner of policyRoots.splice(0)) await owner.dispose();
+  });
+
   it("all density settings have 'cli-behavior' category", () => {
     fc.assert(
       fc.property(
@@ -401,7 +472,13 @@ describe('Property-based tests @plan PLAN-20260211-HIGHDENSITY.P16', () => {
       fc.property(
         fc.constantFrom(...COMPRESSION_STRATEGIES),
         (name: CompressionStrategyName) => {
-          const strategy = getCompressionStrategy(name);
+          const strategy = getCompressionStrategy(
+            name,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+          );
           expect(strategy.name).toBe(name);
         },
       ),

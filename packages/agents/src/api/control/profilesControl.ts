@@ -30,7 +30,8 @@ import type {
 } from '../agent.js';
 
 import { parseProfileJson } from '@vybestack/llxprt-code-settings';
-import type { AgentProviderState } from '../agentImpl.js';
+import type { AgentProfileApplication } from '../profileApplicationAssembly.js';
+import type { AgentProviderState } from './authState.js';
 
 /**
  * Reads a directory's entry names, returning an empty array when the directory
@@ -51,27 +52,6 @@ function safeReadDir(dir: string): readonly string[] {
  * @plan:PLAN-20260617-COREAPI.P16
  * @requirement:REQ-009
  */
-export interface ProfilesControlDeps {
-  /** Reads the mutable per-agent provider/model/param state. */
-  readonly getState: () => AgentProviderState;
-  /**
-   * Applies a provider (+optional model) switch preserving context (the same
-   * path setProvider uses). Returns a promise whose result is discarded.
-   */
-  readonly applySwitch: (provider: string, model?: string) => Promise<unknown>;
-  /**
-   * Applies a record of model params via the lazy runtime mutators and updates
-   * the per-agent map.
-   */
-  readonly applyParams: (params: Readonly<Record<string, unknown>>) => void;
-  /** Sets the per-agent keyName (authKeyName from a profile). */
-  readonly setKeyName: (keyName: string | undefined) => void;
-  /** Sets the per-agent load-balancer flag. */
-  readonly setLoadBalancer: (isLb: boolean) => void;
-  /** The agent's working directory (config.getTargetDir()). */
-  readonly workingDir: string;
-}
-
 /** A parsed public-shape profile candidate (loosely validated). */
 interface PublicProfileCandidate {
   readonly name: string;
@@ -117,7 +97,20 @@ export class ProfilesControl implements AgentProfileControl {
    */
   private defaultName: string | undefined;
 
-  constructor(private readonly deps: ProfilesControlDeps) {}
+  constructor(
+    private readonly getState: () => AgentProviderState,
+    private readonly application: AgentProfileApplication,
+    private readonly captureEphemerals: () => Record<string, unknown>,
+    private readonly workingDir: string,
+  ) {}
+
+  load: AgentProfileApplication['load'] = (name) => this.application.load(name);
+  applySnapshot: AgentProfileApplication['applySnapshot'] = (
+    profile,
+    options,
+  ) => this.application.applySnapshot(profile, options);
+  isApplying = (): boolean => this.application.isApplying();
+  cancelAndJoin = (): Promise<void> => this.application.cancelAndJoin();
 
   /**
    * Returns resolvable profile summaries, merging in-memory saved profiles
@@ -217,7 +210,7 @@ export class ProfilesControl implements AgentProfileControl {
    * @requirement:REQ-008
    */
   async saveCurrent(name: string): Promise<void> {
-    const s = this.deps.getState();
+    const s = this.getState();
     const detail: ProfileDetail = {
       name,
       provider: s.provider,
@@ -279,19 +272,27 @@ export class ProfilesControl implements AgentProfileControl {
     }
     const detail: ProfileDetail =
       saved ?? (candidate as PublicProfileCandidate).detail;
-    // Apply provider + model via the context-preserving switch path.
-    await this.deps.applySwitch(detail.provider, detail.model);
-    // Apply model params (lazy runtime mutator + per-agent map update).
-    if (detail.modelParams !== undefined) {
-      this.deps.applyParams(detail.modelParams);
-    }
-    // Record authKeyName so getProviderStatus().keyName reflects it.
-    this.deps.setKeyName(detail.authKeyName);
-    // Record the load-balancer flag (LB uses targets[]; the fixture's
-    // provider/model fields ARE the active selection).
-    const detailRecord = detail as unknown as Readonly<Record<string, unknown>>;
-    const isLb = detail.isLoadBalancer ?? detailRecord['targets'] !== undefined;
-    this.deps.setLoadBalancer(isLb);
+    await this.application.applySnapshot(
+      {
+        version: 1,
+        provider: detail.provider,
+        model: detail.model,
+        modelParams: structuredClone(detail.modelParams ?? {}),
+        ephemeralSettings: {
+          ...this.captureEphemerals(),
+          ...(detail.baseUrl !== undefined
+            ? { 'base-url': detail.baseUrl }
+            : {}),
+          ...(detail.authKeyName !== undefined
+            ? { 'auth-key-name': detail.authKeyName }
+            : {}),
+          ...(detail.authKeyFile !== undefined
+            ? { 'auth-keyfile': detail.authKeyFile }
+            : {}),
+        },
+      },
+      { profileName: name },
+    );
   }
 
   /**
@@ -390,7 +391,7 @@ export class ProfilesControl implements AgentProfileControl {
    * @requirement:REQ-009
    */
   private scanPublicProfiles(): readonly PublicProfileCandidate[] {
-    const dirs = [join(this.deps.workingDir, 'fixtures'), this.deps.workingDir];
+    const dirs = [join(this.workingDir, 'fixtures'), this.workingDir];
     const candidates: PublicProfileCandidate[] = [];
     const seenPaths = new Set<string>();
     const seenNames = new Set<string>();

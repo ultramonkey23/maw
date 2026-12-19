@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'bun:test';
 import type { ExtendedLoadBalancerStats } from '@vybestack/llxprt-code-providers';
-import { diagnosticsCommand } from './diagnosticsCommand.js';
+import { registerDiagnosticsCommand } from '../../__tests__/diagnostics-command-test-owner.js';
 import type { MessageActionReturn } from './types.js';
 import {
   setupDiagnosticsTest,
@@ -17,10 +17,6 @@ import {
 const runtimeMocks = {
   getRuntimeApiMock: vi.fn(),
 };
-
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: runtimeMocks.getRuntimeApiMock,
-}));
 
 function makeLbStats(
   overrides: Partial<ExtendedLoadBalancerStats>,
@@ -43,10 +39,6 @@ function setupLoadBalancerRuntime(options: {
   runtimeProfileName: string | null;
   lbStats: ExtendedLoadBalancerStats;
 }) {
-  const lbProvider = {
-    getStats: vi.fn(() => options.lbStats),
-  };
-
   runtimeMocks.getRuntimeApiMock.mockReturnValue({
     getRuntimeDiagnosticsSnapshot: vi.fn(() => ({
       providerName: 'load-balancer',
@@ -55,16 +47,12 @@ function setupLoadBalancerRuntime(options: {
       modelParams: {},
       ephemeralSettings: {},
     })),
-    getActiveProviderStatus: vi.fn(() => ({
+    providerStatus: vi.fn(() => ({
       providerName: 'load-balancer',
       modelName: options.lbStats.profileName,
     })),
-    getCliProviderManager: vi.fn(() => ({
-      getProviderByName: vi.fn((name: string) =>
-        name === 'load-balancer' ? lbProvider : null,
-      ),
-    })),
-    maybeGetCliOAuthManager: vi.fn(() => null),
+    getLoadBalancerStats: () => options.lbStats,
+    getLoadBalancerTokenAccounting: () => undefined,
   });
 }
 
@@ -74,6 +62,9 @@ describe('diagnosticsCommand load-balancer identity (issue #2193)', () => {
 
   beforeEach(() => {
     setup = setupDiagnosticsTest();
+    Object.defineProperty(setup.mockContext, 'runtimeApi', {
+      get: () => runtimeMocks.getRuntimeApiMock(),
+    });
     mockContext = setup.mockContext;
   });
 
@@ -94,7 +85,10 @@ describe('diagnosticsCommand load-balancer identity (issue #2193)', () => {
       }),
     });
 
-    const result = await diagnosticsCommand.action?.(mockContext, '');
+    const result = await registerDiagnosticsCommand(mockContext).action!(
+      mockContext,
+      '',
+    );
     const content = (result as MessageActionReturn).content;
 
     // Runtime profile loaded by the CLI.
@@ -121,7 +115,10 @@ describe('diagnosticsCommand load-balancer identity (issue #2193)', () => {
       }),
     });
 
-    const result = await diagnosticsCommand.action?.(mockContext, '');
+    const result = await registerDiagnosticsCommand(mockContext).action!(
+      mockContext,
+      '',
+    );
     const content = (result as MessageActionReturn).content;
 
     expect(content).toContain('- Active Sub-Profile: none');
@@ -142,7 +139,10 @@ describe('diagnosticsCommand load-balancer identity (issue #2193)', () => {
       }),
     });
 
-    const result = await diagnosticsCommand.action?.(mockContext, '');
+    const result = await registerDiagnosticsCommand(mockContext).action!(
+      mockContext,
+      '',
+    );
     const content = (result as MessageActionReturn).content;
 
     // Both "Current Profile" and "Load Balancer Profile" legitimately print
@@ -172,7 +172,10 @@ describe('diagnosticsCommand load-balancer identity (issue #2193)', () => {
       }),
     });
 
-    const result = await diagnosticsCommand.action?.(mockContext, '');
+    const result = await registerDiagnosticsCommand(mockContext).action!(
+      mockContext,
+      '',
+    );
     const content = (result as MessageActionReturn).content;
 
     // "Active Sub-Profile" must denote the sub-profile name, not the model.

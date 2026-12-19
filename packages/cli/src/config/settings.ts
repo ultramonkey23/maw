@@ -131,6 +131,9 @@ export interface SessionRetentionSettings {
 
   /** Machine-wide aggregate size limit in MiB (defaults to 4096 = 4 GiB). */
   maxTotalSizeMB?: number;
+
+  /** Machine-wide size limit in MiB for token-usage logs (defaults to 1024). */
+  tokenUsageMaxTotalSizeMB?: number;
 }
 
 export interface SettingsError {
@@ -468,7 +471,7 @@ function shouldLoadEnvVar(
   isProjectEnvFile: boolean,
   isUserGlobal: boolean,
 ): boolean {
-  if (!Object.hasOwn(parsedEnv, key)) {
+  if (!Object.prototype.hasOwnProperty.call(parsedEnv, key)) {
     return false;
   }
   // A sandbox launcher control is never accepted from a repo-controlled env
@@ -481,7 +484,7 @@ function shouldLoadEnvVar(
     return false;
   }
   // Load variable only if it's not already set in the environment.
-  return !Object.hasOwn(process.env, key);
+  return !Object.prototype.hasOwnProperty.call(process.env, key);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

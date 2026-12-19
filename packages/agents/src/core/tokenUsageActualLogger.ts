@@ -5,12 +5,14 @@
  */
 
 import type { TokenUsageLogger } from './TokenUsageLogger.js';
+import { isRefusalFinishReason } from '../refusal/refusalDetection.js';
 import type {
   TokenUsageActualInput,
   TokenUsageAttemptOutcome,
 } from './tokenUsageRecords.js';
 import type { UsageStats } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
+import { isStreamTimeoutAbort } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
 
 /**
  * Neutral token-usage input for actual-usage recording. Accepts the full set
@@ -38,6 +40,14 @@ export interface ActualTokenUsageInput {
   cache_creation_input_tokens?: number;
   attemptIndex?: number;
   attemptOutcome?: TokenUsageAttemptOutcome;
+  retryReason?: string;
+  finishReason?: string;
+  rawStopReason?: string;
+  refusalCategory?: string | null;
+  refusalExplanation?: string | null;
+  recommendedModel?: string;
+  requestId?: string | null;
+  dumpBaseId?: string;
 }
 
 interface ActualTokenUsageRecorder {
@@ -57,6 +67,13 @@ export function usageStatsToActualInput(
   attempt?: {
     attemptIndex: number;
     attemptOutcome: TokenUsageAttemptOutcome;
+    finishReason?: string;
+    rawStopReason?: string;
+    refusalCategory?: string | null;
+    refusalExplanation?: string | null;
+    recommendedModel?: string;
+    requestId?: string | null;
+    dumpBaseId?: string;
   },
 ): ActualTokenUsageInput {
   const base: ActualTokenUsageInput = {
@@ -75,6 +92,23 @@ export function usageStatsToActualInput(
     ...base,
     attemptIndex: attempt.attemptIndex,
     attemptOutcome: attempt.attemptOutcome,
+    ...(attempt.finishReason !== undefined && {
+      finishReason: attempt.finishReason,
+    }),
+    ...(attempt.rawStopReason !== undefined && {
+      rawStopReason: attempt.rawStopReason,
+    }),
+    ...(attempt.refusalCategory !== undefined && {
+      refusalCategory: attempt.refusalCategory,
+    }),
+    ...(attempt.refusalExplanation !== undefined && {
+      refusalExplanation: attempt.refusalExplanation,
+    }),
+    ...(attempt.recommendedModel !== undefined && {
+      recommendedModel: attempt.recommendedModel,
+    }),
+    ...(attempt.requestId !== undefined && { requestId: attempt.requestId }),
+    ...(attempt.dumpBaseId !== undefined && { dumpBaseId: attempt.dumpBaseId }),
   };
 }
 
@@ -99,6 +133,12 @@ export async function syncAndRecordTurnUsage(input: {
   lastPromptTokenCount: number | null;
   attemptIndex: number;
   promptId?: string;
+  finishReason?: string;
+  rawStopReason?: string;
+  refusalCategory?: string | null;
+  refusalExplanation?: string | null;
+  recommendedModel?: string;
+  requestId?: string | null;
 }): Promise<void> {
   const { history, usage, lastPromptTokenCount } = input;
   await history.waitForTokenUpdates();
@@ -116,12 +156,16 @@ export async function syncAndRecordTurnUsage(input: {
   await recordActualTokenUsage(
     input.usageLogger,
     input.promptId,
-    buildSuccessfulTurnUsage(usage, fallback, input.attemptIndex),
+    buildSuccessfulTurnUsage(usage, fallback, input.attemptIndex, {
+      finishReason: input.finishReason,
+      rawStopReason: input.rawStopReason,
+    }),
   );
 }
 
 /**
- * Build the actual-usage input for a turn that completed successfully.
+ * Build the actual-usage input for a turn that completed. A turn whose
+ * finish reason is `refusal` is recorded as a refusal attempt, not a success.
  *
  * Prefers the provider-reported usage; falls back to the last observed prompt
  * token count when the provider reported none. Returns `undefined` when
@@ -132,8 +176,22 @@ export function buildSuccessfulTurnUsage(
   usage: UsageStats | undefined,
   lastPromptTokenCount: number | null,
   attemptIndex: number,
+  finish: {
+    finishReason?: string;
+    rawStopReason?: string;
+    refusalCategory?: string | null;
+    refusalExplanation?: string | null;
+    recommendedModel?: string;
+    requestId?: string | null;
+  } = {},
 ): ActualTokenUsageInput | undefined {
-  const attempt = { attemptIndex, attemptOutcome: 'success' as const };
+  const attempt = {
+    attemptIndex,
+    attemptOutcome: isRefusalFinishReason(finish.finishReason)
+      ? ('refusal' as const)
+      : ('success' as const),
+    ...finish,
+  };
   if (usage !== undefined) {
     return usageStatsToActualInput(usage, attempt);
   }
@@ -198,6 +256,26 @@ export async function recordActualTokenUsage(
       ...(usage.attemptOutcome !== undefined && {
         attemptOutcome: usage.attemptOutcome,
       }),
+      ...(usage.retryReason !== undefined && {
+        retryReason: usage.retryReason,
+      }),
+      ...(usage.finishReason !== undefined && {
+        finishReason: usage.finishReason,
+      }),
+      ...(usage.rawStopReason !== undefined && {
+        rawStopReason: usage.rawStopReason,
+      }),
+      ...(usage.refusalCategory !== undefined && {
+        refusalCategory: usage.refusalCategory,
+      }),
+      ...(usage.refusalExplanation !== undefined && {
+        refusalExplanation: usage.refusalExplanation,
+      }),
+      ...(usage.recommendedModel !== undefined && {
+        recommendedModel: usage.recommendedModel,
+      }),
+      ...(usage.requestId !== undefined && { requestId: usage.requestId }),
+      ...(usage.dumpBaseId !== undefined && { dumpBaseId: usage.dumpBaseId }),
     };
 
     await usageLogger.recordActual(promptId, actual);
@@ -222,6 +300,7 @@ export async function recordAbandonedStreamAttempt(
   hasYieldedChunk: boolean,
   attemptUsage: UsageStats | undefined,
   fallbackTokens: number | null,
+  requestId?: string | null,
 ): Promise<void> {
   const promptTokens =
     attemptUsage?.promptTokens ?? fallbackTokens ?? undefined;
@@ -233,5 +312,38 @@ export async function recordAbandonedStreamAttempt(
     promptTokens,
     attemptIndex: attempt,
     attemptOutcome: hasYieldedChunk ? 'abandoned' : 'error',
+    ...(requestId === undefined ? {} : { requestId }),
   });
+}
+
+/**
+ * Logs the attempt a stream watchdog ends (issue #4093), at the moment the
+ * watchdog aborts `signal` rather than whenever the abandoned attempt gets
+ * round to noticing, so the record is written before the resend that follows.
+ * Any other abort logs nothing. The provider never finished the request, so
+ * the prompt tokens it reported, if any, are used and otherwise zero is
+ * recorded; `retry_reason` marks the attempt as a timeout. The pending entry
+ * is preserved for the resend. Returns the function that stops watching.
+ */
+export function logAttemptEndedByStreamTimeout(
+  signal: AbortSignal | undefined,
+  usageLogger: ActualTokenUsageRecorder | TokenUsageLogger | null | undefined,
+  promptId: string,
+  attempt: number,
+  readUsage: () => UsageStats | undefined,
+): () => void {
+  if (signal === undefined) return () => undefined;
+  const onAbort = (): void => {
+    if (!isStreamTimeoutAbort(signal)) return;
+    const usage = readUsage();
+    void recordActualTokenUsage(usageLogger, promptId, {
+      ...(usage === undefined ? {} : usageStatsToActualInput(usage)),
+      promptTokens: usage?.promptTokens ?? 0,
+      attemptIndex: attempt,
+      attemptOutcome: 'error',
+      retryReason: 'stream-timeout',
+    });
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  return () => signal.removeEventListener('abort', onAbort);
 }

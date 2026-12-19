@@ -20,7 +20,7 @@ import {
   type ServerAgentStreamEvent,
   type ModelInfo,
 } from './turn.js';
-import { coreEvents } from '@vybestack/llxprt-code-core/utils/events.js';
+import { createSessionPolicyFixture } from './__tests__/session-policy-fixture.js';
 import {
   fromAsync,
   setupAgentClient,
@@ -37,23 +37,23 @@ void vi.mock('@vybestack/llxprt-code-core/core/prompts.js', () => ({
     Promise.resolve('Test system instruction'),
   ),
   getCoreSystemPrompt: vi.fn(() => 'Test system instruction'),
-  getCompressionPrompt: vi.fn(() => 'Test compression prompt'),
   initializePromptSystem: vi.fn(() => Promise.resolve(undefined)),
 }));
 
 // Mock clientToolGovernance module so tests can control tool name/governance returns
 void vi.mock('./clientToolGovernance.js', () => ({
-  getToolGovernanceEphemerals: vi.fn(() => undefined),
-  readToolList: vi.fn((v: unknown) =>
+  // Plain functions: setupAgentClient resets every vi.fn() implementation
+  // (Bun 1.4), and nothing in this file asserts on these calls.
+  getToolGovernanceEphemerals: () => undefined,
+  readToolList: (v: unknown) =>
     Array.isArray(v)
       ? (v as unknown[]).filter(
           (e): e is string => typeof e === 'string' && e.trim().length > 0,
         )
       : [],
-  ),
-  buildToolDeclarationsFromView: vi.fn(() => []),
-  getEnabledToolNamesForPrompt: vi.fn(() => []),
-  shouldIncludeSubagentDelegationForConfig: vi.fn(() => Promise.resolve(false)),
+  buildToolDeclarationsFromView: () => [],
+  getEnabledToolNamesForPrompt: () => [],
+  shouldIncludeSubagentDelegationForConfig: () => Promise.resolve(false),
 }));
 
 // --- Mocks (hoisted so vi.mock factories can reference them) ---
@@ -199,15 +199,10 @@ void vi.mock('@vybestack/llxprt-code-core/core/tokenLimits.js', () => {
     ),
   };
 });
-void vi.mock('@vybestack/llxprt-code-core/telemetry/uiTelemetry.js', () => ({
-  uiTelemetryService: {
-    setLastPromptTokenCount: vi.fn(),
-    getLastPromptTokenCount: vi.fn(),
-  },
-}));
 
 describe('AgentClient (client.ts)', () => {
   let client: AgentClient;
+  let notifications: ReturnType<typeof createSessionPolicyFixture>;
 
   beforeEach(async () => {
     const ctx = await setupAgentClient({
@@ -216,6 +211,11 @@ describe('AgentClient (client.ts)', () => {
       mockEmbedContentFn,
     });
     client = ctx.client;
+    notifications = createSessionPolicyFixture();
+    notifications.owner.initializeProviderSelection('gemini', 'initial-model');
+    client.bindModelNotifications((listener) =>
+      notifications.owner.subscribeModelChanges(listener),
+    );
 
     mockTodoStoreConstructor.mockImplementation(() => ({
       readTodos: todoStoreReadMock,
@@ -239,7 +239,7 @@ describe('AgentClient (client.ts)', () => {
       expect(client.getCurrentSequenceModel()).toBe('sticky-model');
 
       // Emit ModelProfileChanged — should reset the sticky model
-      coreEvents.emitModelProfileChanged({
+      notifications.owner.publishModelProfile({
         model: 'new-model',
         providerName: 'anthropic',
         profileName: null,
@@ -272,7 +272,7 @@ describe('AgentClient (client.ts)', () => {
 
       expect(client.hasChatInitialized()).toBe(true);
 
-      coreEvents.emitModelProfileChanged({
+      notifications.owner.publishModelProfile({
         model: 'claude-opus-4-8',
         providerName: 'anthropic',
         profileName: 'opusthinking',
@@ -307,7 +307,7 @@ describe('AgentClient (client.ts)', () => {
       const executeSpy = vi
         .spyOn(client['messageStreamOrchestrator'], 'execute')
         .mockImplementation(async function* () {
-          coreEvents.emitModelProfileChanged({
+          notifications.owner.publishModelProfile({
             model: 'claude-opus-4-8',
             providerName: 'anthropic',
             profileName: 'opusthinking',
@@ -399,7 +399,9 @@ describe('AgentClient (client.ts)', () => {
     });
     it('also resets currentSequenceModel on ModelChanged', () => {
       client['currentSequenceModel'] = 'sticky-model';
-      coreEvents.emitModelChanged('other-model');
+      const publication = notifications.owner.beginModelPublication();
+      notifications.owner.chooseModel('other-model');
+      publication.commit();
       expect(client.getCurrentSequenceModel()).toBeNull();
     });
   });
@@ -407,12 +409,23 @@ describe('AgentClient (client.ts)', () => {
   describe('ModelInfo during InvalidStream continuation when model changes mid-sequence (issue #1770)', () => {
     let getModelSpy: ReturnType<typeof vi.spyOn>;
 
+    let routedModel = 'test-model';
+
     beforeEach(() => {
+      routedModel = 'test-model';
       vi.spyOn(client['config'], 'getContinueOnFailedApiCall').mockReturnValue(
         true,
       );
 
       const mockChat: Partial<ChatSession> = {
+        resolveProviderForRuntime: () => ({
+          name: 'gemini',
+          getCurrentModel: () => routedModel,
+          getModels: async () => [],
+          generateChatCompletion(): AsyncGenerator<IContent> {
+            throw new Error('Unexpected transport in model-info test');
+          },
+        }),
         addHistory: vi.fn(),
         getHistory: vi.fn().mockReturnValue([]),
         getHistoryService: vi.fn().mockReturnValue({
@@ -462,8 +475,6 @@ describe('AgentClient (client.ts)', () => {
       getModelSpy.mockReturnValue('test-model');
 
       // Intercept between stream1 and stream2 to simulate a model change.
-      // After the first Turn.run returns InvalidStream, change config.getModel
-      // so the continuation's _buildModelInfo reads a different effective model.
       mockTurnRunFn.mockReset();
       let callCount = 0;
       mockTurnRunFn.mockImplementation(() => {
@@ -473,14 +484,13 @@ describe('AgentClient (client.ts)', () => {
             yield { type: AgentEventType.InvalidStream };
           })();
           // Simulate model change before continuation
-          getModelSpy.mockReturnValue('changed-model');
-          // Reset sequence model so orchestrator re-reads from config
-          coreEvents.emitModelProfileChanged({
+          notifications.owner.publishModelProfile({
             model: 'changed-model',
             providerName: 'anthropic',
             profileName: null,
             displayLabel: 'changed-model',
           });
+          routedModel = 'changed-model';
           return stream;
         }
         return mockStream2;
@@ -574,7 +584,7 @@ describe('AgentClient (client.ts)', () => {
             },
           } as unknown as ContentGeneratorConfig);
           // Reset sequence model so orchestrator re-reads
-          coreEvents.emitModelProfileChanged({
+          notifications.owner.publishModelProfile({
             model: 'test-model',
             providerName: 'anthropic',
             profileName: null,

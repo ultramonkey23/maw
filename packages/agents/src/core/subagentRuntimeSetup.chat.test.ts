@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
 import {
-  getScopeLocalFuncDefs,
   buildChatSystemPrompt,
   createChatObject,
+  getScopeLocalFuncDefs,
   type CreateChatObjectParams,
 } from './subagentRuntimeSetup.js';
 
@@ -92,6 +92,7 @@ describe('createChatObject', () => {
     const malformedPromptConfig = {} as CreateChatObjectParams['promptConfig'];
 
     const params: CreateChatObjectParams = {
+      readMcpInstructions: () => undefined,
       promptConfig: malformedPromptConfig,
       modelConfig: { model: 'test-model', temp: 0, top_p: 1 },
       outputConfig: undefined,
@@ -106,15 +107,14 @@ describe('createChatObject', () => {
       },
       contentGenerator: {},
       environmentContextLoader: async () => [],
-      foregroundConfig: {
-        getMcpInstructions: () => undefined,
-      } as unknown as CreateChatObjectParams['foregroundConfig'],
+      foregroundConfig:
+        {} as unknown as CreateChatObjectParams['foregroundConfig'],
       context: { get: () => undefined, get_keys: () => [], set: () => {} },
     };
 
-    await expect(createChatObject(params)).rejects.toThrow(
-      'PromptConfig.systemPrompt must be a non-empty string.',
-    );
+    await expect(
+      createChatObject(params, undefined, undefined, undefined),
+    ).rejects.toThrow('PromptConfig.systemPrompt must be a non-empty string.');
   });
 
   it('should throw when systemPrompt is an empty string', async () => {
@@ -123,6 +123,7 @@ describe('createChatObject', () => {
     } as CreateChatObjectParams['promptConfig'];
 
     const params: CreateChatObjectParams = {
+      readMcpInstructions: () => undefined,
       promptConfig: emptyPromptConfig,
       modelConfig: { model: 'test-model', temp: 0, top_p: 1 },
       outputConfig: undefined,
@@ -137,15 +138,14 @@ describe('createChatObject', () => {
       },
       contentGenerator: {},
       environmentContextLoader: async () => [],
-      foregroundConfig: {
-        getMcpInstructions: () => undefined,
-      } as unknown as CreateChatObjectParams['foregroundConfig'],
+      foregroundConfig:
+        {} as unknown as CreateChatObjectParams['foregroundConfig'],
       context: { get: () => undefined, get_keys: () => [], set: () => {} },
     };
 
-    await expect(createChatObject(params)).rejects.toThrow(
-      'PromptConfig.systemPrompt must be a non-empty string.',
-    );
+    await expect(
+      createChatObject(params, undefined, undefined, undefined),
+    ).rejects.toThrow('PromptConfig.systemPrompt must be a non-empty string.');
   });
 
   it('should throw when systemPrompt is whitespace-only', async () => {
@@ -154,6 +154,7 @@ describe('createChatObject', () => {
     } as CreateChatObjectParams['promptConfig'];
 
     const params: CreateChatObjectParams = {
+      readMcpInstructions: () => undefined,
       promptConfig: whitespacePromptConfig,
       modelConfig: { model: 'test-model', temp: 0, top_p: 1 },
       outputConfig: undefined,
@@ -168,15 +169,14 @@ describe('createChatObject', () => {
       },
       contentGenerator: {},
       environmentContextLoader: async () => [],
-      foregroundConfig: {
-        getMcpInstructions: () => undefined,
-      } as unknown as CreateChatObjectParams['foregroundConfig'],
+      foregroundConfig:
+        {} as unknown as CreateChatObjectParams['foregroundConfig'],
       context: { get: () => undefined, get_keys: () => [], set: () => {} },
     };
 
-    await expect(createChatObject(params)).rejects.toThrow(
-      'PromptConfig.systemPrompt must be a non-empty string.',
-    );
+    await expect(
+      createChatObject(params, undefined, undefined, undefined),
+    ).rejects.toThrow('PromptConfig.systemPrompt must be a non-empty string.');
   });
 
   it('should throw when systemPrompt is a non-string type', async () => {
@@ -185,6 +185,7 @@ describe('createChatObject', () => {
     } as unknown as CreateChatObjectParams['promptConfig'];
 
     const params: CreateChatObjectParams = {
+      readMcpInstructions: () => undefined,
       promptConfig: numericPromptConfig,
       modelConfig: { model: 'test-model', temp: 0, top_p: 1 },
       outputConfig: undefined,
@@ -199,14 +200,13 @@ describe('createChatObject', () => {
       },
       contentGenerator: {},
       environmentContextLoader: async () => [],
-      foregroundConfig: {
-        getMcpInstructions: () => undefined,
-      } as unknown as CreateChatObjectParams['foregroundConfig'],
+      foregroundConfig:
+        {} as unknown as CreateChatObjectParams['foregroundConfig'],
       context: { get: () => undefined, get_keys: () => [], set: () => {} },
     };
 
-    await expect(createChatObject(params)).rejects.toThrow(
-      'PromptConfig.systemPrompt must be a non-empty string.',
-    );
+    await expect(
+      createChatObject(params, undefined, undefined, undefined),
+    ).rejects.toThrow('PromptConfig.systemPrompt must be a non-empty string.');
   });
 });

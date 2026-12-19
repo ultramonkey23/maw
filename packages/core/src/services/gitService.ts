@@ -10,7 +10,6 @@ import { isNodeError } from '../utils/errors.js';
 import { exec } from 'node:child_process';
 import { simpleGit, type SimpleGit, CheckRepoActions } from 'simple-git';
 import { ensureDir } from '../utils/paths.js';
-import { Storage } from '@vybestack/llxprt-code-settings';
 import { debugLogger } from '../utils/debugLogger.js';
 
 /**
@@ -33,16 +32,16 @@ function isContainerSandboxEnv(): boolean {
 
 export class GitService {
   private projectRoot: string;
-  private storage: Storage;
+  private readonly historyDir: string;
 
-  constructor(projectRoot: string, storage: Storage) {
+  constructor(projectRoot: string, historyDir: string) {
     this.projectRoot = path.resolve(projectRoot);
-    this.storage = storage;
+    this.historyDir = historyDir;
   }
 
   private getHistoryDir(): string {
-    ensureDir(Storage.getGlobalDataDir());
-    return this.storage.getHistoryDir();
+    ensureDir(this.historyDir);
+    return this.historyDir;
   }
 
   async initialize(): Promise<void> {
@@ -205,7 +204,13 @@ export class GitService {
 
   private get shadowGitRepository(): SimpleGit {
     const repoDir = this.getHistoryDir();
-    return simpleGit(this.projectRoot).env({
+    // simple-git 4 refuses GIT_* variables supplied through .env() unless they
+    // are named in allowEnvironment. GIT_DIR and GIT_WORK_TREE are how the
+    // shadow repository is attached to the project work tree.
+    return simpleGit({
+      baseDir: this.projectRoot,
+      allowEnvironment: ['GIT_DIR', 'GIT_WORK_TREE'],
+    }).env({
       GIT_DIR: path.join(repoDir, '.git'),
       GIT_WORK_TREE: this.projectRoot,
       // Prevent git from using the user's global git config.

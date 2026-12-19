@@ -1,9 +1,13 @@
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { captureProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 /**
  * Exact lifecycle tests addressing the focused lifecycle review findings #1–#10.
  *
@@ -28,7 +32,6 @@ import type {
   UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { GenerateChatOptions } from '../IProvider.js';
-import { uiTelemetryService } from '@vybestack/llxprt-code-telemetry/telemetry/uiTelemetry.js';
 import * as sdk from '@vybestack/llxprt-code-telemetry/telemetry/sdk.js';
 import { hasTokenBearingOutput } from '../logging/streamChunkUtils.js';
 import { extractTokenCountsFromTokenUsage } from '../logging/tokenCounts.js';
@@ -36,7 +39,6 @@ import { classifyTerminalStatus } from '../logging/streamProcessor.js';
 import { AttemptRecorder } from '../logging/attemptRecorder.js';
 import { ProviderPerformanceTracker } from '../logging/ProviderPerformanceTracker.js';
 import { createAbortError } from '@vybestack/llxprt-code-core/utils/delay.js';
-import * as loggers from '@vybestack/llxprt-code-core/telemetry/loggers.js';
 import * as telemetryEmitter from '../logging/telemetryEmitter.js';
 import {
   createConfig,
@@ -66,7 +68,6 @@ describe('Focused lifecycle review findings', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
-    uiTelemetryService.reset();
   });
 
   // Finding #10: Exact assertions throughout
@@ -78,7 +79,7 @@ describe('Focused lifecycle review findings', () => {
       await consumeStream(
         wrapper.generateChatCompletion(makeOptions(config, makeContent())),
       );
-      const snap = uiTelemetryService.getSessionSnapshot();
+      const snap = wrapper.metrics.getSessionSnapshot();
       expect(snap.totalApiRequests).toBe(1);
       expect(snap.totalApiErrors).toBe(0);
     });
@@ -97,7 +98,7 @@ describe('Focused lifecycle review findings', () => {
       await expect(
         consumeStream(wrapper.generateChatCompletion(options)),
       ).rejects.toThrow(/abort/i);
-      const snap = uiTelemetryService.getSessionSnapshot();
+      const snap = wrapper.metrics.getSessionSnapshot();
       // Zero attempts because pre-abort throws before any attempt is started
       expect(snap.totalApiRequests).toBe(0);
       expect(snap.totalApiErrors).toBe(0);
@@ -109,14 +110,23 @@ describe('Focused lifecycle review findings', () => {
       const config = createConfig(false);
       // Direct wrapper (no RetryOrchestrator) wrapping a provider that
       // throws synchronously from generateChatCompletion
-      const wrapper = new LoggingProviderWrapper(
-        new SyncThrowProvider(),
+      const wrapperSettings1 = fixtureOwnersBorrowedSettings(
         config,
+        new SettingsService(),
       );
-      wrapper.setRuntimeContextResolver(() => ({
+      const wrapper = Object.assign(
+        new LoggingProviderWrapper(
+          new SyncThrowProvider(),
+          config,
+          undefined,
+          () => captureProviderRequestDiagnostics(config, wrapperSettings1),
+        ),
+        { metrics: wrapperSettings1.telemetry.localMetrics },
+      );
+      wrapper.setInvocationDataReader(() => ({
         runtimeId: 'test-exact',
-        settingsService: { getConfig: () => config } as never,
-        config,
+        globalSettings: {},
+        providerSettings: {},
         metadata: {},
       }));
       await expect(
@@ -124,7 +134,7 @@ describe('Focused lifecycle review findings', () => {
           wrapper.generateChatCompletion(makeOptions(config, makeContent())),
         ),
       ).rejects.toThrow('Synchronous throw');
-      const snap = uiTelemetryService.getSessionSnapshot();
+      const snap = wrapper.metrics.getSessionSnapshot();
       // Exactly 1 error terminal record, not 0
       expect(snap.totalApiRequests).toBe(1);
       expect(snap.totalApiErrors).toBe(1);
@@ -140,11 +150,20 @@ describe('Focused lifecycle review findings', () => {
       const config = createConfig(false);
       const providerOwned = new SuccessProvider(SUCCESS_CHUNKS, 'provider');
       // Direct wrapper (no RetryOrchestrator)
-      const wrapper = new LoggingProviderWrapper(providerOwned, config);
-      wrapper.setRuntimeContextResolver(() => ({
-        runtimeId: 'test-exact',
-        settingsService: { getConfig: () => config } as never,
+      const wrapperSettings2 = fixtureOwnersBorrowedSettings(
         config,
+        new SettingsService(),
+      );
+      const wrapper = Object.assign(
+        new LoggingProviderWrapper(providerOwned, config, undefined, () =>
+          captureProviderRequestDiagnostics(config, wrapperSettings2),
+        ),
+        { metrics: wrapperSettings2.telemetry.localMetrics },
+      );
+      wrapper.setInvocationDataReader(() => ({
+        runtimeId: 'test-exact',
+        globalSettings: {},
+        providerSettings: {},
         metadata: {},
       }));
 
@@ -158,7 +177,7 @@ describe('Focused lifecycle review findings', () => {
       expect(chunks).toHaveLength(1);
       // But no telemetry was emitted because wrapper is NOT the owner
       // and the transport doesn't fire lifecycle events
-      const snap = uiTelemetryService.getSessionSnapshot();
+      const snap = wrapper.metrics.getSessionSnapshot();
       expect(snap.totalApiRequests).toBe(0);
     });
 
@@ -248,7 +267,7 @@ describe('Focused lifecycle review findings', () => {
       await consumeStream(
         wrapper.generateChatCompletion(makeOptions(config, makeContent())),
       );
-      const snap = uiTelemetryService.getSessionSnapshot();
+      const snap = wrapper.metrics.getSessionSnapshot();
       // Exactly 1 request recorded
       expect(snap.totalApiRequests).toBe(1);
     });
@@ -271,10 +290,18 @@ describe('Focused lifecycle review findings', () => {
       // Verify the error record path populates last_token_ms and token counts
       const config = createConfig(false);
 
+      const errorEvents: unknown[] = [];
+      const diagnostics = captureProviderRequestDiagnostics(
+        config,
+        fixtureOwnersBorrowedSettings(config, new SettingsService()),
+      );
       const recorder = new AttemptRecorder({
         providerName: 'test',
         defaultModelName: 'model',
-        config,
+        config: {
+          ...diagnostics,
+          recordApiError: (event) => errorEvents.push(event),
+        },
         logicalRequestId: 'req1',
         wrapperOwned: true,
       });
@@ -283,14 +310,6 @@ describe('Focused lifecycle review findings', () => {
 
       // Record a token-bearing chunk so lastTokenMs is set
       recorder.recordTokenBearingChunk(attemptId, USAGE_BASIC, 'text', 'stop');
-
-      // Spy on logApiError
-      const errorEvents: unknown[] = [];
-      vi.spyOn(loggers, 'logApiError').mockImplementation(
-        (_cfg: unknown, event: unknown) => {
-          errorEvents.push(event);
-        },
-      );
 
       recorder.finalizeAttempt('error', 'model', USAGE_BASIC, 'Test error');
 
@@ -473,7 +492,7 @@ describe('Focused lifecycle review findings', () => {
       expect(result.done).toBe(false);
       await stream.return?.(undefined);
       await waitFor(() => {
-        const snap = uiTelemetryService.getSessionSnapshot();
+        const snap = wrapper.metrics.getSessionSnapshot();
         // 1 request. The abort emits an ApiErrorEvent with error_type='consumer_abort',
         // so totalApiErrors is 1 (abort counts as a terminal error event).
         expect(snap.totalApiRequests).toBe(1);

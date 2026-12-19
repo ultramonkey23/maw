@@ -26,7 +26,7 @@ function textOf(content: IContent): string {
 }
 
 function controlledTokenizerFactory(): {
-  readonly factory: RuntimeTokenizerFactory;
+  readonly factory: Pick<RuntimeTokenizerFactory, 'getTokenizer'>;
   readonly waitUntilSecond: Promise<void>;
   readonly releaseSecond: () => void;
 } {
@@ -51,14 +51,6 @@ function controlledTokenizerFactory(): {
           return typeof value === 'string' ? value.length : 1;
         },
       }),
-      estimatePrompt: async (request) => ({
-        count: await request.legacyEstimate(),
-        method: 'exact',
-        family: 'controlled-test',
-        estimatorVersion: '1',
-        assetRevision: '1',
-        projectionRevision: request.projectionRevision,
-      }),
     },
     waitUntilSecond,
     releaseSecond: () => releaseSecond?.(),
@@ -72,14 +64,6 @@ describe('HistoryService atomic batch publication', () => {
       getTokenizer: () => ({
         fallbackPolicy: 'deny',
         countTokens: async (): Promise<number> => 3,
-      }),
-      estimatePrompt: async (request) => ({
-        count: await request.legacyEstimate(),
-        method: 'exact',
-        family: 'batch-validation-test',
-        estimatorVersion: '1',
-        assetRevision: '1',
-        projectionRevision: request.projectionRevision,
       }),
     });
     const baseline = createUserMessage('baseline');
@@ -113,14 +97,6 @@ describe('HistoryService atomic batch publication', () => {
           if (invocation === 2) throw new Error('second token estimate failed');
           return 3;
         },
-      }),
-      estimatePrompt: async (request) => ({
-        count: await request.legacyEstimate(),
-        method: 'exact',
-        family: 'failure-test',
-        estimatorVersion: '1',
-        assetRevision: '1',
-        projectionRevision: request.projectionRevision,
       }),
     });
     const first = createUserMessage('first');
@@ -225,6 +201,144 @@ describe('HistoryService atomic batch publication', () => {
     expect(events).toStrictEqual([['first', 'second', 'third']]);
     expect(tokenDeltas).toHaveLength(1);
     expect(tokenDeltas[0]).toBe(history.getTotalTokens());
+  });
+
+  it('announces a published batch that is then reverted, with the same entries', async () => {
+    const history = new HistoryService();
+    const published: IContent[][] = [];
+    const reverted: IContent[][] = [];
+    history.on('contentBatchAdded', (contents) => {
+      published.push([...contents]);
+    });
+    history.on('contentBatchRolledBack', (contents) => {
+      reverted.push([...contents]);
+    });
+    history.registerBatchParticipant(() => ({
+      publish: () => undefined,
+      rollback: () => undefined,
+      finalize: () => {
+        throw new Error('finalizer failed after publication');
+      },
+    }));
+    const batch = [createUserMessage('first'), createUserMessage('second')];
+
+    await expect(history.addBatch(batch)).rejects.toThrow(
+      'finalizer failed after publication',
+    );
+
+    expect(history.getAll()).toStrictEqual([]);
+    expect(published).toStrictEqual([batch]);
+    expect(reverted).toStrictEqual([batch]);
+  });
+
+  it('stops finalizing at the first failed finalizer and rolls every effect back', async () => {
+    const history = new HistoryService();
+    const steps: string[] = [];
+    history.registerBatchParticipant(() => ({
+      publish: () => undefined,
+      rollback: () => {
+        steps.push('first rollback');
+      },
+      finalize: () => {
+        throw new Error('first finalizer failed');
+      },
+    }));
+    history.registerBatchParticipant(() => ({
+      publish: () => undefined,
+      rollback: () => {
+        steps.push('second rollback');
+      },
+      finalize: () => {
+        steps.push('second finalize');
+      },
+    }));
+
+    await expect(
+      history.addBatch([createUserMessage('never committed')]),
+    ).rejects.toThrow('first finalizer failed');
+
+    expect({ steps, history: history.getAll() }).toStrictEqual({
+      steps: ['second rollback', 'first rollback'],
+      history: [],
+    });
+  });
+
+  it('settles every effect after all finalizers succeeded, and a failed settle keeps the batch', async () => {
+    const history = new HistoryService();
+    const steps: string[] = [];
+    history.registerBatchParticipant(() => ({
+      publish: () => undefined,
+      rollback: () => {
+        steps.push('rollback');
+      },
+      finalize: () => {
+        steps.push('first finalize');
+      },
+      settle: () => {
+        steps.push('first settle');
+        throw new Error('cleanup after commit failed');
+      },
+    }));
+    history.registerBatchParticipant(() => ({
+      publish: () => undefined,
+      rollback: () => {
+        steps.push('rollback');
+      },
+      finalize: () => {
+        steps.push('second finalize');
+      },
+      settle: () => {
+        steps.push('second settle');
+      },
+    }));
+
+    await history.addBatch([createUserMessage('committed')]);
+
+    expect({ steps, history: history.getAll().map(textOf) }).toStrictEqual({
+      steps: [
+        'first finalize',
+        'second finalize',
+        'first settle',
+        'second settle',
+      ],
+      history: ['committed'],
+    });
+  });
+
+  it('announces no reversion for a batch that never published or that committed', async () => {
+    const history = new HistoryService();
+    const reverted: IContent[][] = [];
+    history.on('contentBatchRolledBack', (contents) => {
+      reverted.push([...contents]);
+    });
+    const unregister = history.registerBatchParticipant(() => {
+      throw new Error('persistence staging failed');
+    });
+
+    await expect(
+      history.addBatch([createUserMessage('never published')]),
+    ).rejects.toThrow('persistence staging failed');
+    unregister();
+    await history.addBatch([createUserMessage('committed')]);
+
+    expect(reverted).toStrictEqual([]);
+    expect(history.getAll().map(textOf)).toStrictEqual(['committed']);
+  });
+
+  it('keeps the original failure when a reversion listener fails', async () => {
+    const history = new HistoryService();
+    history.on('contentBatchRolledBack', () => {
+      throw new Error('reversion listener failed');
+    });
+    history.on('contentBatchAdded', () => {
+      throw new Error('batch listener failed');
+    });
+
+    await expect(
+      history.addBatch([createUserMessage('first')]),
+    ).rejects.toThrow('batch listener failed');
+
+    expect(history.getAll()).toStrictEqual([]);
   });
 
   it('serializes a concurrent add after the complete batch', async () => {

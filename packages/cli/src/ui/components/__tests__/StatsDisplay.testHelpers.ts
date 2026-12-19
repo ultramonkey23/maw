@@ -6,7 +6,7 @@
 
 import { vi } from 'bun:test';
 import type { SessionMetrics } from '../../contexts/SessionContext.js';
-import type { RuntimeApi } from '../../contexts/RuntimeContext.js';
+import type { RuntimeApi } from '../../../__tests__/runtime-context-fixture.js';
 
 export const defaultTokenTracking = {
   tokensPerMinute: 0,
@@ -120,6 +120,10 @@ export const defaultZeroMetrics = (): SessionMetrics => ({
   cache: cloneCache(),
 });
 
+function unavailableSessionSetting(): never {
+  throw new Error('Session settings are unavailable in this runtime fixture');
+}
+
 /**
  * Builds a fully-typed RuntimeApi mock with every method stubbed as a vi.fn().
  * Overrides allow per-test customization without repeating incomplete runtime
@@ -138,11 +142,27 @@ export function createMockRuntimeApi(
   const stubs = {
     listProviders: vi.fn(() => []),
     getActiveProviderName: vi.fn(() => 'mock-provider'),
+    getActiveProviderDetails: () => {
+      throw new Error(
+        'Provider details are unavailable in this runtime fixture',
+      );
+    },
+    getActiveProviderAliasConfig: () => {
+      throw new Error(
+        'Provider aliases are unavailable in this runtime fixture',
+      );
+    },
+    detectProviderQuota: () => undefined,
+    getSessionSetting: unavailableSessionSetting,
+    setSessionSetting: unavailableSessionSetting,
+    getProviderDumpMetadata: () => {
+      throw new Error('Context dumps are unavailable in this runtime fixture');
+    },
     setActiveModel: vi.fn(async () => {}),
     listAvailableModels: vi.fn(() => []),
     getActiveModelName: vi.fn(() => 'mock-model'),
     getActiveProfileName: vi.fn(() => null),
-    getActiveProviderStatus: vi.fn(() => ({ status: 'ready' })),
+    providerStatus: vi.fn(() => ({ status: 'ready' })),
     getActiveModelParams: vi.fn(() => ({})),
     getEphemeralSettings: vi.fn(() => ({})),
     setEphemeralSetting: vi.fn(() => {}),
@@ -164,12 +184,7 @@ export function createMockRuntimeApi(
       totalTokens: 0,
       totalRequests: 0,
     })),
-    getCliProviderManager: vi.fn(() => null),
-    getCliOAuthManager: vi.fn(() => {
-      throw new Error('OAuthManager missing from runtime registration');
-    }),
-    maybeGetCliOAuthManager: vi.fn(() => null),
-    registerCliProviderInfrastructure: vi.fn(() => {}),
+    providerManager: vi.fn(() => null),
     getRuntimeDiagnosticsSnapshot: vi.fn(() => ({})),
     getActiveToolFormatState: vi.fn(() => ({
       format: 'default',
@@ -184,9 +199,7 @@ export function createMockRuntimeApi(
       thought: 0,
       total: 0,
     })),
-    getCliRuntimeServices: vi.fn(() => null),
-    enterRuntimeScope: vi.fn(() => {}),
-    runWithRuntimeScope: vi.fn(<T>(cb: () => T): T => cb()),
+
     setProvider: vi.fn(async () => ({
       success: true,
       provider: 'mock-provider',

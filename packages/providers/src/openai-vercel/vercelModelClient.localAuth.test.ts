@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { createRuntimeInvocationContext } from '@vybestack/llxprt-code-core/runtime/RuntimeInvocationContext.js';
 /**
  * Behavioral tests for the openai-vercel local-endpoint auth exemption (issue #2506).
  *
@@ -35,6 +36,10 @@ import { createOpenAIClient } from './vercelModelClient.js';
 import type { ProviderClientConfig } from './vercelModelClient.js';
 import type { NormalizedGenerateChatOptions } from '../BaseProvider.js';
 import type { ResolvedAuthToken } from '../types/providerRuntime.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 class RecordingLogger {
   readonly messages: string[] = [];
@@ -53,10 +58,12 @@ function buildOptions(
   authToken: ResolvedAuthToken | undefined,
 ): NormalizedGenerateChatOptions {
   return {
-    settings: {
-      get: () => undefined,
-    } as unknown as NormalizedGenerateChatOptions['settings'],
-    invocation: {} as NormalizedGenerateChatOptions['invocation'],
+    invocation: createRuntimeInvocationContext({
+      fetch: requestFetch,
+      runtimeId: 'local-auth',
+      providerName: 'openaivercel',
+      ephemeralsSnapshot: {},
+    }),
     metadata: {},
     resolved: {
       model: 'llama3',

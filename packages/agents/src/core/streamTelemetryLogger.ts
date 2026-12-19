@@ -10,19 +10,46 @@
  * usage recording after a stream attempt completes successfully.
  */
 
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
 import type {
   ContentBlock,
   IContent,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
+import type { StopDetails } from '@vybestack/llxprt-code-core/llm-types/finishReasons.js';
+import type { ModelStreamChunk } from '@vybestack/llxprt-code-core/llm-types/index.js';
 import type { TokenUsageLogger } from './TokenUsageLogger.js';
-import { logApiResponse } from './turnLogging.js';
+import { logApiResponse, type TurnTelemetryPorts } from './turnLogging.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import { safeJsonStringify } from './turnJsonUtils.js';
 import {
   recordActualTokenUsage,
   usageStatsToActualInput,
 } from './tokenUsageActualLogger.js';
+import { isRefusalFinishReason } from '../refusal/refusalDetection.js';
+
+/**
+ * Terminal finish reasons of a stream attempt, taken from the newest chunk
+ * that carried them. A refusal is recorded as its own attempt outcome.
+ */
+export interface StreamFinishInfo {
+  readonly finishReason?: string;
+  readonly rawStopReason?: string;
+  readonly stopDetails?: StopDetails;
+  readonly requestId?: string | null;
+  readonly dumpBaseId?: string;
+}
+export function accumulateStreamFinishInfo(
+  finish: StreamFinishInfo,
+  chunk: ModelStreamChunk,
+): StreamFinishInfo {
+  return {
+    finishReason: chunk.finishReason ?? finish.finishReason,
+    rawStopReason: chunk.rawStopReason ?? finish.rawStopReason,
+    stopDetails: chunk.stopDetails ?? finish.stopDetails,
+    requestId:
+      chunk.requestId !== undefined ? chunk.requestId : finish.requestId,
+    dumpBaseId: chunk.dumpBaseId ?? finish.dumpBaseId,
+  };
+}
 
 /**
  * Per-attempt provider timing measured at the agents-layer stream seam,
@@ -33,6 +60,7 @@ export interface StreamTimingMeasurement {
   readonly lastTokenMs: number | null;
   readonly providerRequestMs: number;
   readonly chunkCount: number;
+  readonly rawTimingStamped: boolean;
 }
 
 function isTokenBearingBlock(block: ContentBlock): boolean {
@@ -116,6 +144,7 @@ export class StreamTimingTracker {
       lastTokenMs: this.lastTokenMs,
       providerRequestMs: performance.now() - this.startMs,
       chunkCount: this.chunkCount,
+      rawTimingStamped: this.rawTimingStamped,
     };
   }
 }
@@ -143,14 +172,51 @@ export class RawTokenDeltaBridge {
 }
 
 /**
+ * Begin one provider attempt's token-usage observation (#4068): apply the
+ * live `token-usage-log` level to the logger and return the attempt's raw
+ * token-delta bridge, or null when the attempt is not logged.
+ *
+ * The bridge and the {@link StreamTimingTracker} it feeds exist only for the
+ * token-usage turn record: the tracker's measurement reaches nothing but
+ * {@link attachStreamTiming}. API-response telemetry times the call from its
+ * own start time, the providers' AttemptRecorder receives raw deltas through
+ * its lifecycle observer independently of this sink
+ * (`resolveRawTokenDeltaNotifier`), and refusal handling (#4036) reads finish
+ * reasons from the chunks. So an `off` attempt installs neither.
+ */
+export function beginTokenUsageAttempt(
+  tokenUsageLogger: TokenUsageLogger | null | undefined,
+): RawTokenDeltaBridge | null {
+  if (tokenUsageLogger === null || tokenUsageLogger === undefined) return null;
+  return tokenUsageLogger.beginRequest() === 'off'
+    ? null
+    : new RawTokenDeltaBridge();
+}
+
+/**
+ * The attempt's timing tracker, attached to its raw-delta bridge, created at
+ * the provider-call boundary. Null when the attempt is not logged.
+ */
+export function startAttemptTiming(
+  bridge: RawTokenDeltaBridge | null | undefined,
+): StreamTimingTracker | null {
+  if (bridge === null || bridge === undefined) return null;
+  const tracker = new StreamTimingTracker();
+  bridge.attach(tracker);
+  return tracker;
+}
+
+/**
  * Log the API response telemetry and record actual token usage for a
  * completed stream attempt.
  *
- * `attemptIndex` stamps the 0-based attempt number (AC-4). A successful
- * stream completion always carries `attempt_outcome: 'success'`.
+ * `attemptIndex` stamps the 0-based attempt number (AC-4). A stream that
+ * completed carries `attempt_outcome: 'success'`, except an attempt whose
+ * terminal finish reason is `refusal`, which is recorded as `'refusal'` with
+ * its real usage (issue #4036).
  */
 export async function logStreamTelemetry(
-  runtimeContext: AgentRuntimeContext,
+  telemetryPorts: TurnTelemetryPorts,
   telemetry:
     | {
         promptId: string;
@@ -161,6 +227,7 @@ export async function logStreamTelemetry(
   lastIContent: IContent | undefined,
   tokenUsageLogger: TokenUsageLogger | null | undefined,
   timing?: StreamTimingMeasurement,
+  finish: StreamFinishInfo = {},
 ): Promise<void> {
   // An empty stream (no chunks) still carries elapsed provider time; the
   // caller throws EmptyStreamError after this returns, outside the
@@ -170,10 +237,11 @@ export async function logStreamTelemetry(
   if (telemetry === undefined || lastIContent === undefined) return;
   try {
     await emitStreamTelemetry(
-      runtimeContext,
+      telemetryPorts,
       telemetry,
       lastIContent,
       tokenUsageLogger,
+      finish,
     );
   } catch (error) {
     // Fail-open boundary: this runs on the completion path of a real turn, so
@@ -186,9 +254,23 @@ export async function logStreamTelemetry(
 }
 
 /**
+ * Which signal stamped the token window (#4068): `raw` when raw token deltas
+ * did (issue #3493), `visible` when it fell back to visible token-bearing
+ * chunks. Undefined when no token window was measured, so a retry attempt
+ * without one clears the previous attempt's source.
+ */
+function resolveTimingSource(
+  timing: StreamTimingMeasurement | undefined,
+): 'raw' | 'visible' | undefined {
+  if (timing === undefined) return undefined;
+  if (timing.firstTokenMs === null) return undefined;
+  return timing.rawTimingStamped ? 'raw' : 'visible';
+}
+
+/**
  * Attach measured stream timing to the pending token-usage entry for the
  * prompt. Guarded like logStreamTelemetry: a telemetry-side failure must
- * never escape into the stream path. All four keys are attached every
+ * never escape into the stream path. All timing keys are attached every
  * time — null where unmeasured — so a retry attempt fully replaces the
  * prior attempt's timing via the spread-merge. Also used on the
  * stream-error path so a failed attempt's partial timing (with
@@ -207,6 +289,7 @@ export function attachStreamTiming(
       lastTokenMs: timing?.lastTokenMs ?? null,
       providerRequestMs: timing?.providerRequestMs ?? null,
       chunkCount: timing?.chunkCount ?? null,
+      timingSource: resolveTimingSource(timing),
     });
   } catch (error) {
     new DebugLogger('llxprt:stream-telemetry').error(
@@ -217,17 +300,17 @@ export function attachStreamTiming(
 }
 
 async function emitStreamTelemetry(
-  runtimeContext: AgentRuntimeContext,
+  telemetryPorts: TurnTelemetryPorts,
   telemetry: { promptId: string; startTime: number; attemptIndex?: number },
   lastIContent: IContent,
   tokenUsageLogger: TokenUsageLogger | null | undefined,
+  finish: StreamFinishInfo,
 ): Promise<void> {
   const durationMs = Date.now() - telemetry.startTime;
   const usage = lastIContent.metadata?.usage;
   logApiResponse(
-    runtimeContext,
-    runtimeContext.state,
-    runtimeContext.state.model,
+    telemetryPorts,
+    telemetryPorts.model,
     telemetry.promptId,
     durationMs,
     usage ? { ...usage } : undefined,
@@ -239,7 +322,30 @@ async function emitStreamTelemetry(
     usage
       ? usageStatsToActualInput(usage, {
           attemptIndex: telemetry.attemptIndex ?? 0,
-          attemptOutcome: 'success',
+          attemptOutcome: isRefusalFinishReason(finish.finishReason)
+            ? 'refusal'
+            : 'success',
+          ...(finish.finishReason !== undefined && {
+            finishReason: finish.finishReason,
+          }),
+          ...(finish.rawStopReason !== undefined && {
+            rawStopReason: finish.rawStopReason,
+          }),
+          ...(finish.stopDetails === undefined
+            ? {}
+            : {
+                refusalCategory: finish.stopDetails.category,
+                refusalExplanation: finish.stopDetails.explanation,
+                ...(finish.stopDetails.recommendedModel === undefined
+                  ? {}
+                  : { recommendedModel: finish.stopDetails.recommendedModel }),
+              }),
+          ...(finish.requestId === undefined
+            ? {}
+            : { requestId: finish.requestId }),
+          ...(finish.dumpBaseId === undefined
+            ? {}
+            : { dumpBaseId: finish.dumpBaseId }),
         })
       : undefined,
   );

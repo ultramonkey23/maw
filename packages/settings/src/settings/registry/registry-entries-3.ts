@@ -6,6 +6,7 @@
 
 import type { SettingSpec, ValidationResult } from './registry-types.js';
 import { COMPRESSION_STRATEGIES } from './registry-types.js';
+import { deepFreezeTable } from '../immutableTable.js';
 
 function validateNonNegativeByteLimit(
   key: string,
@@ -20,7 +21,9 @@ function validateNonNegativeByteLimit(
   };
 }
 
-export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = [
+export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = deepFreezeTable<
+  readonly SettingSpec[]
+>([
   {
     key: 'temperature',
     category: 'model-param',
@@ -484,7 +487,7 @@ export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = [
     owner: 'model',
     propagation: 'next-turn',
     description:
-      'First-response (time-to-first-content) watchdog in milliseconds. Enabled by default (300000 = 5 minutes). Set to 0 or a negative number to disable; a provider liveness signal (e.g. response.created) disarms it even before semantic content arrives.',
+      'First-response (time-to-first-content) watchdog in milliseconds. Disabled by default (-1 = no limit). Set a positive number of milliseconds to arm it; 0 or a negative number disables it; a provider liveness signal (e.g. response.created) disarms it even before semantic content arrives.',
     type: 'number',
     persistToProfile: true,
     validate: (value: unknown): ValidationResult => {
@@ -504,7 +507,7 @@ export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = [
     owner: 'application',
     propagation: 'next-turn',
     description:
-      'Maximum aggregate normalized media payload admitted to one provider request in bytes. Default: 15728640.',
+      'Maximum aggregate normalized media (images, PDFs, audio) payload in bytes, applied to one tool-result batch and to one provider request. The default is 15728640 (15 MiB) for tool batches and for requests to every provider, native Anthropic included. A separate 32000000-byte limit applies to the whole serialized native Anthropic request body. An explicit value, including 15728640, replaces the media budget. 0 disables the tool-batch filter and request-side image retirement, and the request resolver then rejects any encoded media. Saved to a profile only when set.',
     type: 'number',
     default: 15 * 1024 * 1024,
     persistToProfile: true,
@@ -644,4 +647,4 @@ export const REGISTRY_ENTRIES_PART_3: readonly SettingSpec[] = [
     default: false,
     persistToProfile: true,
   },
-];
+]);

@@ -25,9 +25,13 @@ import { AnthropicProvider } from '../anthropic/AnthropicProvider.js';
 import type { ProviderManager } from '../ProviderManager.js';
 import { type IProviderConfig } from '../types/IProviderConfig.js';
 import type { OAuthManager } from '../auth/index.js';
+import type { SessionAuthPolicy } from '../auth/types.js';
 import type { OAuthManager as OAuthManagerContract } from '@vybestack/llxprt-code-auth';
 import type { IModel } from '../IModel.js';
-import { type ProviderAliasEntry } from './providerAliases.js';
+import {
+  loadProviderAliasEntries,
+  type ProviderAliasEntry,
+} from './providerAliases.js';
 import { createBuiltinProviderContributionRegistry } from './runtimePlugins/registry.js';
 import type {
   ProviderAliasFactory,
@@ -488,6 +492,12 @@ export interface RegisterAliasProvidersOptions {
    * warning.
    */
   providerContributions?: ProviderContributionRegistry;
+  /**
+   * Reads the owner's live session auth policy so alias factories can gate
+   * interactive flows (e.g. plugin OAuth login) on settings like
+   * `auth.noBrowser` that the OAuthManager was not constructed with.
+   */
+  readSessionAuthPolicy?: () => SessionAuthPolicy;
 }
 
 /**
@@ -544,6 +554,21 @@ function resolveAliasFactory(
   return factory;
 }
 
+export function listProviderAliasNames(
+  aliasEntries: readonly ProviderAliasEntry[] = loadProviderAliasEntries(),
+  contributions: ProviderContributionRegistry = createBuiltinProviderContributionRegistry(),
+): readonly string[] {
+  const entries = [
+    ...aliasEntries,
+    ...contributedAliasEntries(contributions, aliasEntries),
+  ];
+  const names = entries.map((entry) => {
+    resolveAliasFactory(contributions, entry);
+    return entry.alias.trim();
+  });
+  return Object.freeze([...new Set(names)]);
+}
+
 export function registerAliasProviders(
   providerManagerInstance: ProviderManager,
   aliasEntries: ProviderAliasEntry[],
@@ -565,6 +590,7 @@ export function registerAliasProviders(
     oauthManager,
     config,
     authOnlyEnabled,
+    readSessionAuthPolicy: options.readSessionAuthPolicy,
   };
 
   const entries = [

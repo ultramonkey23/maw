@@ -9,8 +9,7 @@ import type {
   AttemptLifecycleObserver,
   AttemptStartInfo,
 } from './attemptLifecycle.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import { logApiError } from '@vybestack/llxprt-code-core/telemetry/loggers.js';
+import type { ProviderRequestDiagnostics } from '@vybestack/llxprt-code-core/runtime/providerRequestDiagnostics.js';
 import { ApiErrorEvent } from '@vybestack/llxprt-code-core/telemetry/types.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import { getPerfPhaseObserver } from '@vybestack/llxprt-code-core/perf/perfPhaseObserver.js';
@@ -68,6 +67,7 @@ interface ActiveAttempt {
   chunkCount: number;
   hasEmittedTerminal: boolean;
   finishReasons: string[];
+  refusalCategory?: string | null;
 }
 
 /**
@@ -90,7 +90,7 @@ interface ResolvedAttemptTokens {
 export interface AttemptRecorderOptions {
   readonly providerName: string;
   readonly defaultModelName: string;
-  readonly config: Config | undefined;
+  readonly config: ProviderRequestDiagnostics | undefined;
   readonly logicalRequestId: string;
   /**
    * When true, the wrapper (LoggingProviderWrapper) is the sole lifecycle
@@ -137,7 +137,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
   private readonly wrapperOwned: boolean;
   private readonly providerName: string;
   private readonly defaultModelName: string;
-  private readonly config: Config | undefined;
+  private readonly config: ProviderRequestDiagnostics | undefined;
   private readonly logicalRequestId: string;
 
   constructor(opts: AttemptRecorderOptions) {
@@ -212,6 +212,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
     usage: UsageStats | undefined,
     text: string,
     finishReason?: string,
+    refusalCategory?: string | null,
   ): void {
     const attempt = this.attempts.get(attemptId);
     if (!attempt) return;
@@ -230,6 +231,8 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
     if (finishReason && !attempt.finishReasons.includes(finishReason)) {
       attempt.finishReasons.push(finishReason);
     }
+    if (refusalCategory !== undefined)
+      attempt.refusalCategory = refusalCategory;
   }
 
   /**
@@ -272,6 +275,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
     attemptId: string,
     usage: UsageStats | undefined,
     finishReason?: string,
+    refusalCategory?: string | null,
   ): void {
     if (!usage && !finishReason) return;
     const attempt = this.attempts.get(attemptId);
@@ -283,6 +287,8 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
     if (finishReason && !attempt.finishReasons.includes(finishReason)) {
       attempt.finishReasons.push(finishReason);
     }
+    if (refusalCategory !== undefined)
+      attempt.refusalCategory = refusalCategory;
   }
 
   /**
@@ -461,7 +467,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
     const modelName = info.modelName || attempt.modelName;
 
     const isConversationLoggingEnabled =
-      this.config?.getConversationLoggingEnabled() === true;
+      this.config?.conversationLoggingEnabled === true;
 
     if (info.status === 'success') {
       this.emitSuccessRecord(
@@ -565,6 +571,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
           lastTokenMs,
           hasUsage: attempt.latestTokenUsage !== undefined,
           startMs: attempt.requestStartMs,
+          refusalCategory: attempt.refusalCategory,
         },
       );
     } else {
@@ -582,6 +589,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
           lastTokenMs,
           hasUsage: attempt.latestTokenUsage !== undefined,
           startMs: attempt.requestStartMs,
+          refusalCategory: attempt.refusalCategory,
         },
       );
     }
@@ -633,7 +641,7 @@ export class AttemptRecorder implements AttemptLifecycleObserver {
       errorEvent.usage_metadata_present =
         attempt.latestTokenUsage !== undefined;
       errorEvent.provider_owned = true;
-      logApiError(this.config, errorEvent);
+      this.config.recordApiError(errorEvent);
     } catch (err) {
       this.logger.error(
         () =>

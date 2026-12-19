@@ -1,18 +1,15 @@
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 /**
  * @license
  * Copyright 2026 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { Agent } from '@vybestack/llxprt-code-agents';
 
 import { waitFor } from '@vybestack/llxprt-code-test-utils';
 import { describe, expect, it, vi } from 'bun:test';
-import type { Agent } from '@vybestack/llxprt-code-agents';
-import {
-  CoreEvent,
-  coreEvents,
-  type Config,
-  type RuntimeModel,
-} from '@vybestack/llxprt-code-core';
+import { coreEvents } from '@vybestack/llxprt-code-core';
 import {
   applyZedConfigOption,
   buildZedConfigOptions,
@@ -23,33 +20,34 @@ import {
   zedSessionConfigOptions,
 } from './zed-config-options.js';
 
-function configFixture(values: Record<string, unknown> = {}): Config {
-  const models: RuntimeModel[] = [
-    { id: 'alpha', name: 'Alpha', provider: 'test' },
-    { id: 'beta', name: 'Beta', provider: 'test' },
-  ];
+function configFixture(
+  values: Record<string, unknown> = {},
+): Pick<Agent, 'getEphemeralSetting' | 'setEphemeralSetting'> {
   return {
-    getModel: () => 'alpha',
     getEphemeralSetting: (key: string) => values[key],
     setEphemeralSetting: (key: string, value: unknown) => {
       values[key] = value;
     },
-    getProviderManager: () => ({ getAvailableModels: async () => models }),
-  } as Config;
+  };
 }
+
+const modelCatalogue = {
+  listAvailableModels: async () => [
+    { id: 'alpha', name: 'Alpha', provider: 'test' },
+    { id: 'beta', name: 'Beta', provider: 'test' },
+  ],
+};
 
 describe('Zed config options', () => {
   it('maps active-provider models and current settings to strict ACP selects', async () => {
+    const config = configFixture({
+      'reasoning.effort': 'high',
+      emojifilter: 'warn',
+    });
     const options = await buildZedConfigOptions(
-      {
-        getModel: () => 'alpha',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      },
-      configFixture({ 'reasoning.effort': 'high', emojifilter: 'warn' }),
+      () => 'alpha',
+      modelCatalogue.listAvailableModels,
+      config.getEphemeralSetting.bind(config),
     );
 
     expect(
@@ -69,16 +67,11 @@ describe('Zed config options', () => {
   });
 
   it('omits the model selector when the agent has no current model', async () => {
+    const config = configFixture();
     const options = await buildZedConfigOptions(
-      {
-        getModel: () => '',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: '',
-          authStatus: 'authenticated' as const,
-        }),
-      },
-      configFixture(),
+      () => '',
+      modelCatalogue.listAvailableModels,
+      config.getEphemeralSetting.bind(config),
     );
 
     expect(options.map(({ id }) => id)).toStrictEqual([
@@ -89,16 +82,13 @@ describe('Zed config options', () => {
 
   it('applies validated settings and returns the updated snapshot', async () => {
     const values: Record<string, unknown> = {};
+    const config = configFixture(values);
     const options = await applyZedConfigOption(
-      {
-        getModel: () => 'alpha',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      } as unknown as Agent,
-      configFixture(values),
+      () => 'alpha',
+      modelCatalogue.listAvailableModels,
+      async () => undefined,
+      config.getEphemeralSetting.bind(config),
+      config.setEphemeralSetting.bind(config),
       'emojifilter',
       'error',
     );
@@ -114,28 +104,16 @@ describe('Zed config options', () => {
     await expect(
       zedConfigOptionsForClient(
         undefined,
-        {
-          getModel: () => 'alpha',
-          getProviderStatus: () => ({
-            provider: 'test',
-            model: 'alpha',
-            authStatus: 'authenticated' as const,
-          }),
-        },
-        config,
+        () => 'alpha',
+        modelCatalogue.listAvailableModels,
+        config.getEphemeralSetting.bind(config),
       ),
     ).resolves.toStrictEqual({});
     const supported = await zedConfigOptionsForClient(
       { session: { configOptions: true } },
-      {
-        getModel: () => 'alpha',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      },
-      config,
+      () => 'alpha',
+      modelCatalogue.listAvailableModels,
+      config.getEphemeralSetting.bind(config),
     );
     expect(supported.configOptions?.map(({ id }) => id)).toStrictEqual([
       'model',
@@ -145,15 +123,9 @@ describe('Zed config options', () => {
     await expect(
       zedConfigOptionsForClient(
         { session: { configOptions: false } },
-        {
-          getModel: () => 'alpha',
-          getProviderStatus: () => ({
-            provider: 'test',
-            model: 'alpha',
-            authStatus: 'authenticated' as const,
-          }),
-        },
-        config,
+        () => 'alpha',
+        modelCatalogue.listAvailableModels,
+        config.getEphemeralSetting.bind(config),
       ),
     ).resolves.toStrictEqual({});
   });
@@ -187,18 +159,13 @@ describe('Zed config options', () => {
     const config = configFixture();
     let currentModel = 'alpha';
     const result = await setZedConfigOption(
-      {
-        setModel: async (model: string) => {
-          currentModel = model;
-        },
-        getModel: () => currentModel,
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      } as unknown as Agent,
-      config,
+      () => currentModel,
+      modelCatalogue.listAvailableModels,
+      async (model: string) => {
+        currentModel = model;
+      },
+      config.getEphemeralSetting.bind(config),
+      config.setEphemeralSetting.bind(config),
       'model',
       'beta',
     );
@@ -210,19 +177,15 @@ describe('Zed config options', () => {
   });
 
   it('wraps model switch failures without exposing provider details', async () => {
+    const config = configFixture();
     const failure = applyZedConfigOption(
-      {
-        setModel: async () => {
-          throw new Error('secret provider diagnostic');
-        },
-        getModel: () => 'alpha',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      } as unknown as Agent,
-      configFixture(),
+      () => 'alpha',
+      modelCatalogue.listAvailableModels,
+      async () => {
+        throw new Error('secret provider diagnostic');
+      },
+      config.getEphemeralSetting.bind(config),
+      config.setEphemeralSetting.bind(config),
       'model',
       'beta',
     );
@@ -236,25 +199,23 @@ describe('Zed config options', () => {
   });
 
   it('publishes agent-side setting changes and removes listeners on teardown', async () => {
+    const owner = new SessionSettingsOwner(new SettingsService());
     const sendUpdate = vi.fn(async () => undefined);
+    const config = configFixture();
     const stop = observeZedConfigOptions(
-      {
-        getModel: () => 'alpha',
-        getProviderStatus: () => ({
-          provider: 'test',
-          model: 'alpha',
-          authStatus: 'authenticated' as const,
-        }),
-      },
-      configFixture(),
+      () => 'alpha',
+      modelCatalogue.listAvailableModels,
+      config.getEphemeralSetting.bind(config),
       sendUpdate,
       vi.fn(),
+      (listener) => owner.subscribeModelChanges(listener),
+      (refresh) => refresh(),
     );
 
     try {
       coreEvents.emitSettingsChanged();
       await waitFor(() => expect(sendUpdate).toHaveBeenCalledOnce());
-      coreEvents.emit(CoreEvent.ModelProfileChanged, {
+      owner.publishModelProfile({
         model: 'alpha',
         providerName: 'test',
         displayLabel: 'test:alpha',
@@ -265,6 +226,7 @@ describe('Zed config options', () => {
       expect(sendUpdate).toHaveBeenCalledTimes(2);
     } finally {
       stop();
+      await owner.dispose();
     }
   });
 });

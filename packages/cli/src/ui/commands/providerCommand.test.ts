@@ -1,8 +1,10 @@
+import { resolveActiveProviderForAlias } from '@vybestack/llxprt-code-agents';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import {
   describe,
@@ -29,7 +31,7 @@ import type { Mock } from 'bun:test';
  * invokes `agent.setProvider(...)`, so a stub typed to that exact Mock surface
  * is a properly-typed test double (no `as never` / `as any`). The double is
  * cast to `Agent` via the established `as unknown as Agent` idiom at the
- * CommandContext boundary (see mockCommandContext.ts).
+ * CommandOwnerFixture boundary (see mockCommandContext.ts).
  */
 const realProviderAliasesModule = {
   ...(await import(
@@ -57,7 +59,6 @@ const mocks = (() => {
   };
   return {
     getProviderManagerMock: vi.fn(),
-    refreshAliasProvidersMock: vi.fn(),
     runtimeApi,
     getRuntimeApiMock: vi.fn(() => runtimeApi),
     agent,
@@ -66,12 +67,10 @@ const mocks = (() => {
 
 // This test writes real alias files, so it opts out of the preload's
 // providerAliases stub (see bun-test-setup.ts) and re-exports the genuine
-// functions through the composition.js mock that providerCommand.ts imports.
+// functions through the composition.js mock that providerCommandHost.ts imports.
 void vi.mock('@vybestack/llxprt-code-providers/composition.js', () => {
   const real = realProviderAliasesModule;
   return {
-    getProviderManager: mocks.getProviderManagerMock,
-    refreshAliasProviders: mocks.refreshAliasProvidersMock,
     writeProviderAliasConfig: real.writeProviderAliasConfig,
     loadProviderAliasEntries: real.loadProviderAliasEntries,
     getUserAliasDir: real.getUserAliasDir,
@@ -81,19 +80,36 @@ void vi.mock('@vybestack/llxprt-code-providers/composition.js', () => {
 
 void vi.mock(
   '@vybestack/llxprt-code-providers/composition/providerManagerInstance.js',
-  () => ({
-    getProviderManager: mocks.getProviderManagerMock,
-    refreshAliasProviders: mocks.refreshAliasProvidersMock,
-  }),
+  () => ({}),
 );
 
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: mocks.getRuntimeApiMock,
-}));
-
 // Import after mocks are set up
-import { providerCommand } from './providerCommand.js';
+import { createProviderCommand } from './providerCommand.js';
+import { bindProviderCommandOperations } from './providerCommandHost.js';
+
 import { assertDefined } from '../../__tests__/assertions.js';
+
+function runProvider(context: CommandOwnerFixture, args: string) {
+  const command = createProviderCommand(
+    bindProviderCommandOperations(
+      context.runtimeApi.getActiveProviderName.bind(context.runtimeApi),
+      context.runtimeApi.getActiveModelName.bind(context.runtimeApi),
+      context.runtimeApi.getActiveProviderAliasConfig.bind(context.runtimeApi),
+      async (name, options) => {
+        const agent = context.services.agent;
+        if (agent === null)
+          throw new Error(
+            'Cannot switch provider: the interactive Agent is not available. Restart the session.',
+          );
+        return agent.setProvider(name, undefined, options);
+      },
+      context.refreshProviderAliases,
+      async () => {},
+    ),
+  );
+  assertDefined(command.action);
+  return command.action(context, args);
+}
 
 function baseUrlSetting(key: string, baseUrl: string): string | undefined {
   return key === 'base-url' ? baseUrl : undefined;
@@ -152,7 +168,7 @@ describe('providerCommand /provider save', () => {
     }
   });
 
-  it('saves provider alias configuration and refreshes aliases', async () => {
+  it('saves provider alias configuration', async () => {
     const baseUrl = 'https://myotherprovider.com:123/v1/';
     const defaultModel = 'my-test-model';
 
@@ -170,7 +186,6 @@ describe('providerCommand /provider save', () => {
     };
 
     mocks.getProviderManagerMock.mockReturnValue(providerManager);
-    mocks.refreshAliasProvidersMock.mockImplementation(() => {});
 
     const configMock = {
       getEphemeralSetting: vi
@@ -179,14 +194,22 @@ describe('providerCommand /provider save', () => {
     };
 
     const context = createMockCommandContext({
+      runtimeApi: {
+        ...mocks.runtimeApi,
+        getActiveProviderAliasConfig: () =>
+          resolveActiveProviderForAlias(
+            mocks.getProviderManagerMock(),
+            typeof configMock.getEphemeralSetting('base-url') === 'string'
+              ? configMock.getEphemeralSetting('base-url')
+              : undefined,
+          ),
+      },
       services: {
         config: configMock,
       },
     });
 
-    assertDefined(providerCommand.action);
-
-    const result = await providerCommand.action(context, 'save myalias');
+    const result = await runProvider(context, 'save myalias');
 
     expect(result).toStrictEqual({
       type: 'message',
@@ -208,8 +231,6 @@ describe('providerCommand /provider save', () => {
       'base-url': baseUrl,
       defaultModel,
     });
-
-    expect(mocks.refreshAliasProvidersMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -235,14 +256,20 @@ describe('providerCommand /provider switch', () => {
     mocks.getProviderManagerMock.mockReturnValue(providerManager);
 
     const context = createMockCommandContext({
+      runtimeApi: {
+        ...mocks.runtimeApi,
+        getActiveProviderAliasConfig: () =>
+          resolveActiveProviderForAlias(
+            mocks.getProviderManagerMock(),
+            undefined,
+          ),
+      },
       services: {
         agent: mocks.agent as unknown as Agent,
       },
     });
 
-    assertDefined(providerCommand.action);
-
-    const result = await providerCommand.action(context, 'qwen');
+    const result = await runProvider(context, 'qwen');
 
     expect(mocks.runtimeApi.getActiveProviderName).toHaveBeenCalledTimes(1);
     expect(mocks.agent.setProvider).toHaveBeenCalledWith(
@@ -274,14 +301,20 @@ describe('providerCommand /provider switch', () => {
     mocks.agent.setProvider.mockRejectedValueOnce(error);
 
     const context = createMockCommandContext({
+      runtimeApi: {
+        ...mocks.runtimeApi,
+        getActiveProviderAliasConfig: () =>
+          resolveActiveProviderForAlias(
+            mocks.getProviderManagerMock(),
+            undefined,
+          ),
+      },
       services: {
         agent: mocks.agent as unknown as Agent,
       },
     });
 
-    assertDefined(providerCommand.action);
-
-    const result = await providerCommand.action(context, 'unknown');
+    const result = await runProvider(context, 'unknown');
 
     expect(result).toStrictEqual({
       type: 'message',
@@ -333,13 +366,20 @@ describe('providerCommand /provider switch', () => {
       },
     );
     const context = createMockCommandContext({
+      runtimeApi: {
+        ...mocks.runtimeApi,
+        getActiveProviderAliasConfig: () =>
+          resolveActiveProviderForAlias(
+            mocks.getProviderManagerMock(),
+            undefined,
+          ),
+      },
       services: {
         agent: mocks.agent as unknown as Agent,
       },
     });
-    assertDefined(providerCommand.action);
 
-    await providerCommand.action(context, 'qwen');
+    await runProvider(context, 'qwen');
 
     expect(context.ui.addItem).toHaveBeenNthCalledWith(
       1,
@@ -361,14 +401,20 @@ describe('providerCommand /provider switch', () => {
 
   it('rejects reserved sentinel alias name "unconfigured" (#2481)', async () => {
     const context = createMockCommandContext({
+      runtimeApi: {
+        ...mocks.runtimeApi,
+        getActiveProviderAliasConfig: () =>
+          resolveActiveProviderForAlias(
+            mocks.getProviderManagerMock(),
+            undefined,
+          ),
+      },
       services: {
         config: { getEphemeralSetting: vi.fn(() => undefined) },
       },
     });
 
-    assertDefined(providerCommand.action);
-
-    const result = await providerCommand.action(context, 'save unconfigured');
+    const result = await runProvider(context, 'save unconfigured');
 
     expect(result).toStrictEqual({
       type: 'message',

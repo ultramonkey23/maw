@@ -4,32 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { CliUiRuntime } from '../cliUiRuntime.js';
 import type {
   RecordingIntegration,
   ToolCallConfirmationDetails,
   AgentRequestInput,
+  IContent,
 } from '@vybestack/llxprt-code-core';
 import type { DebugLogger } from '@vybestack/llxprt-code-telemetry';
-import { MCPDiscoveryState } from '@vybestack/llxprt-code-mcp';
-import {
-  getProjectHash,
-  importSessionMediaPackage,
-  ToolConfirmationOutcome,
-} from '@vybestack/llxprt-code-core';
-import {
-  logSlashCommand,
-  SlashCommandEvent,
-} from '@vybestack/llxprt-code-telemetry';
-import { join } from 'node:path';
+import { ToolConfirmationOutcome } from '@vybestack/llxprt-code-core';
+import { SlashCommandEvent } from '@vybestack/llxprt-code-telemetry';
 import { parseSlashCommand } from '../../utils/commands.js';
 import { secureInputHandler } from '../utils/secureInputHandler.js';
-import {
-  createEmojiFilter,
-  filterHistoryItems,
-  iContentToHistoryItems,
-  resolveEmojiFilterMode,
-} from '../utils/iContentToHistoryItems.js';
 import type {
   CommandContext,
   ModelsDialogData,
@@ -37,12 +22,8 @@ import type {
   SlashCommand,
   SubagentDialogData,
 } from '../commands/types.js';
-import { performResume } from '../../services/performResume.js';
-import type {
-  PerformResumeResult,
-  RecordingSwapCallbacks,
-  ResumeContext,
-} from '../../services/performResume.js';
+import type { PerformResumeResult } from '../../services/performResume.js';
+
 import type {
   HistoryItemWithoutId,
   IndividualToolCallDisplay,
@@ -50,25 +31,40 @@ import type {
   SlashCommandProcessorResult,
 } from '../types.js';
 import { MessageType, ToolCallStatus } from '../types.js';
+import { addResumeWarnings } from '../utils/resumeWarnings.js';
 import type { SlashCommandProcessorActions } from './slashCommandProcessor.js';
 import type { DialogRequest } from '../stores/dialog/dialogStore.js';
 
+/**
+ * Slash-command telemetry sink. The handlers only ever log a command event and
+ * use the port's presence to decide whether logging is available.
+ */
+export interface CommandLoggingPort {
+  logSlashCommand(event: SlashCommandEvent): void;
+}
+
 export interface SlashCommandHandlerDeps {
   commands: readonly SlashCommand[] | undefined;
-  config: CliUiRuntime | null;
+  config: CommandLoggingPort | null;
   commandContext: CommandContext;
+  resumeOwnedSession:
+    | ((action: PerformResumeActionReturn) => Promise<readonly string[]>)
+    | null;
+  resumeRawSession:
+    | ((action: PerformResumeActionReturn) => Promise<PerformResumeResult>)
+    | null;
+  replayResumedHistory: (history: readonly IContent[]) => void;
+  recordCommandError: (message: string) => Promise<void>;
+  isMcpDiscoveryPending: () => boolean;
+  loadCommandHistory: (
+    result: Extract<ActionResult, { type: 'load_history' }>,
+  ) => Promise<void>;
   actions: SlashCommandProcessorActions;
   addItem: (item: HistoryItemWithoutId, timestamp: number) => void;
   addMessage: (message: Message) => void;
   setIsProcessing: (isProcessing: boolean) => void;
   setLocalIsProcessing: (isProcessing: boolean) => void;
   setPendingItem: (item: HistoryItemWithoutId | null) => void;
-  /**
-   * Test seam for performSessionResume: bun's vi.mock is not scoped per
-   * test file, so tests inject a stub here instead of mocking the module
-   * (which would leak into unrelated suites).
-   */
-  performResumeFn?: typeof performResume;
   setSessionShellAllowlist: (
     updater: (prev: Set<string>) => Set<string>,
   ) => void;
@@ -76,7 +72,6 @@ export interface SlashCommandHandlerDeps {
     request: Extract<DialogRequest, { kind: 'confirmation' }> | null,
   ) => void;
   recordingIntegration?: RecordingIntegration;
-  recordingSwapCallbacks?: RecordingSwapCallbacks;
   confirmationLogger: DebugLogger;
   slashCommandLogger: DebugLogger;
   /** Registers the action about to be awaited and returns its controller. */
@@ -98,6 +93,7 @@ export async function processSlashCommand(
   oneTimeShellAllowlist?: Set<string>,
   overwriteConfirmed?: boolean,
   addToHistory: boolean = true,
+  onHistoryOutput?: CommandContext['ui']['onHistoryOutput'],
 ): Promise<SlashCommandProcessorResult | false> {
   if (!deps.commands || typeof rawQuery !== 'string') {
     return false;
@@ -114,21 +110,57 @@ export async function processSlashCommand(
   }
 
   const parsed = parseCommand(trimmed, deps.commands);
+  const invocationDeps = onHistoryOutput
+    ? withHistoryOutputNotice(deps, onHistoryOutput)
+    : deps;
   let hasError = false;
   try {
     return await executeParsedCommand(
-      deps,
+      invocationDeps,
       parsed,
       oneTimeShellAllowlist,
       overwriteConfirmed,
     );
   } catch (error) {
     hasError = true;
-    handleCommandError(deps, parsed, error);
+    await handleCommandError(invocationDeps, parsed, error);
     return { type: 'handled' };
   } finally {
     finalizeCommand(deps, parsed, hasError);
   }
+}
+
+function withHistoryOutputNotice(
+  deps: SlashCommandHandlerDeps,
+  onHistoryOutput: NonNullable<CommandContext['ui']['onHistoryOutput']>,
+): SlashCommandHandlerDeps {
+  const notify = (type: HistoryItemWithoutId['type']): void => {
+    if (type !== MessageType.USER) onHistoryOutput(type);
+  };
+  const { commandContext } = deps;
+  return {
+    ...deps,
+    addItem: (item, timestamp) => {
+      deps.addItem(item, timestamp);
+      notify(item.type);
+    },
+    addMessage: (message) => {
+      deps.addMessage(message);
+      notify(message.type);
+    },
+    commandContext: {
+      ...commandContext,
+      ui: {
+        ...commandContext.ui,
+        addItem: (...args) => {
+          const id = commandContext.ui.addItem(...args);
+          notify(args[0].type);
+          return id;
+        },
+        onHistoryOutput: notify,
+      },
+    },
+  };
 }
 
 function addUserCommandToHistory(
@@ -308,7 +340,7 @@ async function handleActionResult(
     case 'dialog':
       return handleDialogResult(deps, result);
     case 'load_history':
-      return handleLoadHistoryResult(context, result);
+      return handleLoadHistoryResult(deps, result);
     case 'quit':
       deps.actions.quit(result.messages);
       return { type: 'handled' };
@@ -322,7 +354,7 @@ async function handleActionResult(
     case 'confirm_action':
       return confirmAction(deps, result);
     case 'perform_resume':
-      return performSessionResume(deps, context, result);
+      return performSessionResume(deps, result);
     default: {
       const unhandled: never = result;
       throw new Error(`Unhandled slash command result: ${unhandled}`);
@@ -330,10 +362,10 @@ async function handleActionResult(
   }
 }
 
-function handleMessageResult(
+async function handleMessageResult(
   deps: SlashCommandHandlerDeps,
   result: Extract<ActionResult, { type: 'message' }>,
-): SlashCommandProcessorResult {
+): Promise<SlashCommandProcessorResult> {
   deps.addItem(
     {
       type:
@@ -343,7 +375,7 @@ function handleMessageResult(
     Date.now(),
   );
   if (result.messageType === 'error') {
-    deps.recordingIntegration?.recordSessionEvent('error', result.content);
+    await deps.recordCommandError(result.content);
   }
   return { type: 'handled' };
 }
@@ -459,21 +491,10 @@ function openSubagentDialog(
 }
 
 async function handleLoadHistoryResult(
-  context: CommandContext,
+  deps: SlashCommandHandlerDeps,
   result: Extract<ActionResult, { type: 'load_history' }>,
 ): Promise<SlashCommandProcessorResult> {
-  await context.services.config
-    ?.getAgentClient()
-    .setHistory(result.clientHistory);
-  // Display-only: replayed model text passes the same emoji filter as live
-  // output (issue #2888); clientHistory keeps the recorded text verbatim.
-  const emojiFilter = createEmojiFilter(
-    resolveEmojiFilterMode(context.services.config),
-  );
-  context.ui.clear();
-  filterHistoryItems(result.history, emojiFilter).forEach((item, index) => {
-    context.ui.addItem(item, index);
-  });
+  await deps.loadCommandHistory(result);
   return { type: 'handled' };
 }
 
@@ -628,9 +649,26 @@ async function confirmAction(
   );
 }
 
+async function performOwnerSessionResume(
+  deps: SlashCommandHandlerDeps,
+  action: PerformResumeActionReturn,
+  resume: NonNullable<SlashCommandHandlerDeps['resumeOwnedSession']>,
+): Promise<SlashCommandProcessorResult> {
+  const replay = resume(action);
+  try {
+    addResumeWarnings(deps.addMessage, await replay);
+  } catch (error) {
+    deps.addMessage({
+      type: MessageType.ERROR,
+      content: error instanceof Error ? error.message : String(error),
+      timestamp: new Date(),
+    });
+  }
+  return { type: 'handled' };
+}
+
 async function performSessionResume(
   deps: SlashCommandHandlerDeps,
-  context: CommandContext,
   action: PerformResumeActionReturn,
 ): Promise<SlashCommandProcessorResult> {
   if (!deps.config) {
@@ -641,7 +679,10 @@ async function performSessionResume(
     });
     return { type: 'handled' };
   }
-  if (!deps.recordingSwapCallbacks) {
+  if (deps.resumeOwnedSession !== null) {
+    return performOwnerSessionResume(deps, action, deps.resumeOwnedSession);
+  }
+  if (deps.resumeRawSession === null) {
     deps.addMessage({
       type: MessageType.ERROR,
       content: 'Cannot resume session: recording infrastructure not available.',
@@ -650,24 +691,10 @@ async function performSessionResume(
     return { type: 'handled' };
   }
 
-  const resume = deps.performResumeFn ?? performResume;
-  const resumeContext = buildResumeContext(deps, deps.config);
+  const pendingResume = deps.resumeRawSession(action);
   let resumeResult: PerformResumeResult;
   try {
-    resumeResult =
-      action.sessionPackage === undefined
-        ? await resume(action.sessionRef, resumeContext)
-        : await importSessionMediaPackage(
-            action.sessionPackage,
-            resumeContext.chatsDir,
-            resumeContext.projectHash,
-            deps.config.getLocalMediaStore(),
-            async (imported) => {
-              const result = await resume(imported.sessionId, resumeContext);
-              if (!result.ok) throw new Error(result.error);
-              return result;
-            },
-          );
+    resumeResult = await pendingResume;
   } catch (error: unknown) {
     deps.addMessage({
       type: MessageType.ERROR,
@@ -685,44 +712,9 @@ async function performSessionResume(
     return { type: 'handled' };
   }
 
-  for (const warning of resumeResult.warnings) {
-    deps.addMessage({
-      type: MessageType.INFO,
-      content: `Warning: ${warning}`,
-      timestamp: new Date(),
-    });
-  }
-  const uiHistory = iContentToHistoryItems(
-    resumeResult.history,
-    resolveEmojiFilterMode(deps.config),
-  );
-  context.ui.clear();
-  uiHistory.forEach((item, index) => {
-    context.ui.addItem(item, index);
-  });
+  deps.replayResumedHistory(resumeResult.history);
+  addResumeWarnings(deps.addMessage, resumeResult.warnings);
   return { type: 'handled' };
-}
-
-function buildResumeContext(
-  deps: SlashCommandHandlerDeps,
-  config: CliUiRuntime,
-): ResumeContext {
-  return {
-    chatsDir: join(config.storage.getProjectTempDir(), 'chats'),
-    projectHash: getProjectHash(config.getProjectRoot()),
-    currentSessionId: config.getSessionId(),
-    currentProvider: config.getProvider() ?? 'unknown',
-    currentModel: config.getModel(),
-    workspaceDirs: [...config.getWorkspaceContext().getDirectories()],
-    mediaStore: config.getLocalMediaStore(),
-    maxQueueBytes: config.getSessionRecordingQueueByteLimit(),
-    persistenceFactory: (sessionId) =>
-      config.createSessionPersistenceService(sessionId),
-    recordingCallbacks: deps.recordingSwapCallbacks!,
-    historyService: config.getAgentClient().getHistoryService(),
-    adoptSessionId: (sessionId) => config.adoptSessionId(sessionId),
-    logger: deps.slashCommandLogger,
-  };
 }
 
 function addSubcommandHelp(
@@ -743,9 +735,7 @@ function addUnknownCommandMessage(
   deps: SlashCommandHandlerDeps,
   trimmed: string,
 ): void {
-  const isMcpLoading =
-    deps.config?.getMcpClientManager()?.getDiscoveryState() ===
-    MCPDiscoveryState.IN_PROGRESS;
+  const isMcpLoading = deps.isMcpDiscoveryPending();
   deps.addMessage({
     type: MessageType.ERROR,
     content: isMcpLoading
@@ -755,17 +745,17 @@ function addUnknownCommandMessage(
   });
 }
 
-function handleCommandError(
+async function handleCommandError(
   deps: SlashCommandHandlerDeps,
   parsed: ParsedCommandState,
   error: unknown,
-): void {
+): Promise<void> {
   if (deps.config && parsed.commandToExecute) {
     logParsedCommand(deps, parsed);
   }
   const errorText = error instanceof Error ? error.message : String(error);
   deps.addItem({ type: MessageType.ERROR, text: errorText }, Date.now());
-  deps.recordingIntegration?.recordSessionEvent('error', errorText);
+  await deps.recordCommandError(errorText);
 }
 
 function finalizeCommand(
@@ -788,5 +778,5 @@ function logParsedCommand(
     parsed.commandToExecute?.name ?? '',
     parsed.subcommand,
   );
-  logSlashCommand(deps.config!, event);
+  deps.config!.logSlashCommand(event);
 }

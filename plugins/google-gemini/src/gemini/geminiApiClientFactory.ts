@@ -5,7 +5,13 @@
  */
 
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import type { LanguageModelV4Content } from '@ai-sdk/provider';
+import { createVertex } from '@ai-sdk/google-vertex';
+import type {
+  LanguageModelV4CallOptions,
+  LanguageModelV4Content,
+} from '@ai-sdk/provider';
+import type { AuthClient } from 'google-auth-library';
+import { createPatternPreservingFetch } from './gemini-pattern-fetch.js';
 import {
   toCallOptions,
   toFinishReason,
@@ -20,6 +26,7 @@ import type {
   GenerateContentResponse,
   Part,
 } from './geminiWireTypes.js';
+import { selectGoogleCredentialClient } from './vertexCredentialSource.js';
 
 /**
  * Builds the Gemini client on top of `@ai-sdk/google`.
@@ -51,28 +58,88 @@ function toAiSdkBaseUrl(baseUrl: string | undefined): string | undefined {
   return alreadyVersioned ? trimmed : `${trimmed}/v1beta`;
 }
 
+/**
+ * The Vertex adapter reads only the access token from the auth client, so the
+ * quota project header the library adds in `getRequestHeaders` never reaches
+ * the model request. An explicit header, in any letter case, takes precedence.
+ */
+function withQuotaProjectHeader(
+  quotaProjectId: string | null | undefined,
+  headers: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!quotaProjectId) {
+    return headers;
+  }
+  const explicit = Object.keys(headers ?? {}).some(
+    (name) => name.toLowerCase() === 'x-goog-user-project',
+  );
+  if (explicit) {
+    return headers;
+  }
+  return { 'x-goog-user-project': quotaProjectId, ...headers };
+}
+
 export async function createGeminiApiClient(
   options: GeminiApiClientOptions,
 ): Promise<GeminiApiClient> {
+  if (options.vertexai && (!options.project || !options.location)) {
+    throw new Error('Vertex AI requires explicit project and location');
+  }
   const baseURL = toAiSdkBaseUrl(options.httpOptions?.baseUrl);
-  const provider = createGoogleGenerativeAI({
-    ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-    ...(baseURL !== undefined ? { baseURL } : {}),
-    ...(options.httpOptions?.headers !== undefined
-      ? { headers: options.httpOptions.headers }
-      : {}),
-  });
-
-  const modelFor = (params: GenerateContentParameters) =>
-    provider.languageModel(params.model);
+  let selectedCredential: Promise<AuthClient> | undefined;
+  const credentialClient = (): Promise<AuthClient> => {
+    const { credentialEnvironment } = options;
+    if (credentialEnvironment === undefined) {
+      throw new Error('Vertex AI requires a Google credential environment');
+    }
+    selectedCredential ??= selectGoogleCredentialClient({
+      fetch: options.fetch,
+      credentials: options.credentials,
+      environment: credentialEnvironment,
+    }).catch((error: unknown) => {
+      selectedCredential = undefined;
+      throw error;
+    });
+    return selectedCredential;
+  };
+  const modelFor = async (
+    params: GenerateContentParameters,
+    tools: LanguageModelV4CallOptions['tools'],
+  ) => {
+    const transport = createPatternPreservingFetch(tools, options.fetch);
+    if (options.vertexai) {
+      const authClient = await credentialClient();
+      return createVertex({
+        apiKey: '',
+        project: options.project,
+        location: options.location,
+        baseURL: options.httpOptions?.baseUrl,
+        headers: withQuotaProjectHeader(
+          authClient.quotaProjectId,
+          options.httpOptions?.headers,
+        ),
+        googleAuthOptions: { authClient },
+        fetch: transport,
+      }).languageModel(params.model);
+    }
+    return createGoogleGenerativeAI({
+      apiKey: options.apiKey ?? '',
+      ...(baseURL !== undefined ? { baseURL } : {}),
+      ...(options.httpOptions?.headers !== undefined
+        ? { headers: options.httpOptions.headers }
+        : {}),
+      fetch: transport,
+    }).languageModel(params.model);
+  };
 
   return {
     models: {
       async generateContent(
         params: GenerateContentParameters,
       ): Promise<GenerateContentResponse> {
-        const model = modelFor(params);
-        const result = await model.doGenerate(toCallOptions(params));
+        const callOptions = toCallOptions(params);
+        const model = await modelFor(params, callOptions.tools);
+        const result = await model.doGenerate(callOptions);
         return toGenerateContentResponse({
           content: result.content,
           finishReason: result.finishReason,
@@ -87,8 +154,9 @@ export async function createGeminiApiClient(
       async generateContentStream(
         params: GenerateContentParameters,
       ): Promise<AsyncIterable<GenerateContentResponse>> {
-        const model = modelFor(params);
-        const { stream } = await model.doStream(toCallOptions(params));
+        const callOptions = toCallOptions(params);
+        const model = await modelFor(params, callOptions.tools);
+        const { stream } = await model.doStream(callOptions);
         return streamToGeminiChunks(stream);
       },
     },

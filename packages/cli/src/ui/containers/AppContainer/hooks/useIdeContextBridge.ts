@@ -5,26 +5,31 @@
  */
 
 import { useEffect } from 'react';
-import { ideContext, type IdeContext } from '@vybestack/llxprt-code-core';
+import type { IdeContext } from '@vybestack/llxprt-code-core';
 
 interface UseIdeContextBridgeParams {
+  readIdeContext: () => IdeContext | undefined;
+  subscribeIdeContext: (
+    listener: (context: IdeContext | undefined) => void,
+  ) => () => void;
   setIdeContextState: (value: IdeContext | undefined) => void;
 }
 
 /**
  * @hook useIdeContextBridge
- * @description Subscribes UI state to IDE context updates
- * @inputs setIdeContextState
+ * @description Subscribes UI state to the owner's IDE client context updates
+ * @inputs ide, setIdeContextState
  * @outputs void
- * @sideEffects Registers ideContext subscription
- * @cleanup Unsubscribes on unmount
+ * @sideEffects Registers a context listener on the owner's IDE client
+ * @cleanup Removes the listener on unmount
  */
 export function useIdeContextBridge({
+  readIdeContext,
+  subscribeIdeContext,
   setIdeContextState,
 }: UseIdeContextBridgeParams): void {
   useEffect(() => {
-    const unsubscribe = ideContext.subscribeToIdeContext(setIdeContextState);
-    setIdeContextState(ideContext.getIdeContext());
-    return unsubscribe;
-  }, [setIdeContextState]);
+    setIdeContextState(readIdeContext());
+    return subscribeIdeContext(setIdeContextState);
+  }, [readIdeContext, subscribeIdeContext, setIdeContextState]);
 }

@@ -7,7 +7,7 @@
 /**
  * @hook useCoreEventHandlers
  * @description Bridge core event system to UI
- * @inputs handleNewMessage, uiRuntime, recordingIntegrationRef
+ * @inputs handleNewMessage, readDebugMode, recordFeedback
  * @outputs void
  * @sideEffects Multiple event subscriptions
  * @cleanup Unsubscribes all listeners on unmount
@@ -15,28 +15,29 @@
  * @subscriptionStrategy Stable (refs for handler freshness)
  */
 
-import { useEffect, type MutableRefObject } from 'react';
+import { useEffect } from 'react';
 import {
   coreEvents,
   CoreEvent,
   type UserFeedbackPayload,
-  type RecordingIntegration,
 } from '@vybestack/llxprt-code-core';
 import { ConsolePatcher } from '../utils/ConsolePatcher.js';
 import { registerCleanup } from '../../utils/cleanup.js';
 import type { ConsoleMessageItem } from '../types.js';
-import type { UiRuntime } from '../cliUiRuntime.js';
 
 interface UseCoreEventHandlersOptions {
   handleNewMessage: (message: ConsoleMessageItem) => void;
-  uiRuntime: UiRuntime;
-  recordingIntegrationRef: MutableRefObject<RecordingIntegration | null>;
+  readDebugMode: () => boolean;
+  recordFeedback: (
+    severity: 'warning' | 'error',
+    message: string,
+  ) => void | Promise<void>;
 }
 
 export function useCoreEventHandlers({
   handleNewMessage,
-  uiRuntime,
-  recordingIntegrationRef,
+  readDebugMode,
+  recordFeedback,
 }: UseCoreEventHandlersOptions): void {
   // Handle core event system for surfacing internal errors
   useEffect(() => {
@@ -55,10 +56,16 @@ export function useCoreEventHandlers({
         count: 1,
       });
       if (payload.severity === 'error' || payload.severity === 'warning') {
-        recordingIntegrationRef.current?.recordSessionEvent(
-          payload.severity,
-          payload.message,
-        );
+        Promise.resolve(
+          recordFeedback(payload.severity, payload.message),
+        ).catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : String(error);
+          handleNewMessage({
+            type: 'error',
+            content: `Failed to record session event: ${reason}`,
+            count: 1,
+          });
+        });
       }
     };
 
@@ -68,17 +75,17 @@ export function useCoreEventHandlers({
     return () => {
       coreEvents.off(CoreEvent.UserFeedback, handleUserFeedback);
     };
-  }, [handleNewMessage, recordingIntegrationRef]);
+  }, [handleNewMessage, recordFeedback]);
 
   useEffect(() => {
     const consolePatcher = new ConsolePatcher({
       onNewMessage: handleNewMessage,
-      debugMode: uiRuntime.app.getDebugMode(),
+      debugMode: readDebugMode(),
     });
     consolePatcher.patch();
     // registerCleanup handles process.exit; React return handles unmount.
     // cleanup() is idempotent, so double invocation is safe.
     registerCleanup(consolePatcher.cleanup);
     return () => consolePatcher.cleanup();
-  }, [handleNewMessage, uiRuntime]);
+  }, [handleNewMessage, readDebugMode]);
 }

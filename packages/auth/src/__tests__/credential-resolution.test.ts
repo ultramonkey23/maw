@@ -9,18 +9,16 @@ import * as fs from 'node:fs/promises';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
   AuthPrecedenceResolver,
   CredentialResolutionError,
   ProxyProviderKeyStorage,
   ProxySocketClient,
-  ProxyTokenStore,
-  runtimeScopedStates,
   type CredentialResolutionDiagnostics,
   type CredentialResolutionErrorKind,
   type CredentialResolutionResult,
   type IProviderKeyStorage,
-  type IProviderRuntimeContext,
   type ISettingsService,
   type OAuthManager,
 } from '../index.js';
@@ -31,11 +29,7 @@ const CREDENTIAL_SECRET = 'issue3451-credential-secret';
 const CAPABILITY_SECRET = 'issue3451-capability-secret';
 const KEY_MATERIAL_SECRET = 'issue3451-key-material-secret';
 
-type ProxyBehavior =
-  | 'not-found'
-  | 'disconnect-on-request'
-  | 'unauthorized'
-  | 'token-then-disconnect';
+type ProxyBehavior = 'not-found' | 'disconnect-on-request' | 'unauthorized';
 
 interface ProxyHarness {
   readonly socketPath: string;
@@ -64,13 +58,6 @@ function createSettingsService(
   };
 }
 
-function createRuntimeContext(
-  runtimeId: string,
-  settingsService: ISettingsService,
-): IProviderRuntimeContext {
-  return { runtimeId, settingsService, metadata: {} };
-}
-
 function createEmptyKeyStorage(): IProviderKeyStorage {
   return {
     getKey: async () => null,
@@ -83,7 +70,10 @@ async function startProxy(behavior: ProxyBehavior): Promise<ProxyHarness> {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'llxprt-credential-resolution-'),
   );
-  const socketPath = path.join(directory, 'proxy.sock');
+  const socketPath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\llxprt-credential-${process.pid}-${randomUUID()}`
+      : path.join(directory, 'proxy.sock');
   const sockets = new Set<net.Socket>();
   let requestCount = 0;
   const server = net.createServer((socket) => {
@@ -113,21 +103,6 @@ async function startProxy(behavior: ProxyBehavior): Promise<ProxyHarness> {
                 id: frame.id,
                 code: 'NOT_FOUND',
                 error: 'credential absent',
-              }),
-            );
-          } else if (
-            behavior === 'token-then-disconnect' &&
-            requestCount === 1
-          ) {
-            socket.write(
-              encodeFrame({
-                ok: true,
-                id: frame.id,
-                data: {
-                  access_token: CREDENTIAL_SECRET,
-                  token_type: 'Bearer',
-                  expiry: Math.floor(Date.now() / 1000) + 3600,
-                },
               }),
             );
           } else {
@@ -201,16 +176,6 @@ function expectSafeFailure(
   return result.failure;
 }
 
-function createProxyOAuthManager(tokenStore: ProxyTokenStore): OAuthManager {
-  return {
-    getToken: async (provider) => {
-      const token = await tokenStore.getToken(provider);
-      return token?.access_token ?? null;
-    },
-    isAuthenticated: async () => true,
-  };
-}
-
 describe('Credential resolution diagnostics', () => {
   const clients: ProxySocketClient[] = [];
   const harnesses: ProxyHarness[] = [];
@@ -219,14 +184,12 @@ describe('Credential resolution diagnostics', () => {
   beforeEach(() => {
     originalSocketEnv = process.env[CREDENTIAL_SOCKET_ENV];
     delete process.env[CREDENTIAL_SOCKET_ENV];
-    runtimeScopedStates.clear();
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
     for (const client of clients.splice(0)) client.close();
     for (const harness of harnesses.splice(0)) await harness.close();
-    runtimeScopedStates.clear();
     if (originalSocketEnv === undefined) {
       delete process.env[CREDENTIAL_SOCKET_ENV];
     } else {
@@ -240,7 +203,6 @@ describe('Credential resolution diagnostics', () => {
       'issue3451-unused-proxy.sock',
     );
     const settings = createSettingsService();
-    const runtime = createRuntimeContext('runtime-unconfigured', settings);
     const resolver = new AuthPrecedenceResolver(
       {
         providerId: 'test-provider',
@@ -248,12 +210,12 @@ describe('Credential resolution diagnostics', () => {
       },
       {
         settingsService: settings,
-        getActiveRuntimeContext: () => runtime,
       },
     );
 
     const result = await resolver.resolveAuthenticationResult({
       includeOAuth: true,
+      runtimeId: 'runtime-unconfigured',
     });
 
     const failure = expectSafeFailure(result, 'no-credential-configured', [
@@ -319,8 +281,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: createEmptyKeyStorage(),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-not-found', settings),
       },
     );
 
@@ -355,8 +315,6 @@ describe('Credential resolution diagnostics', () => {
       { providerId: 'test-provider' },
       {
         settingsService: settings,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-missing-storage', settings),
       },
     );
     const absentKeyResolver = new AuthPrecedenceResolver(
@@ -364,8 +322,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: createEmptyKeyStorage(),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-absent-key', settings),
       },
     );
 
@@ -418,8 +374,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: new ProxyProviderKeyStorage(client),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-proxy-not-found', settings),
       },
     );
 
@@ -452,8 +406,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: new ProxyProviderKeyStorage(client),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-proxy-unreachable', settings),
       },
     );
 
@@ -493,8 +445,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: new ProxyProviderKeyStorage(client),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-proxy-unreachable', settings),
       },
     );
 
@@ -528,8 +478,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: keyStorage,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-key-storage-failure', settings),
       },
     );
 
@@ -573,8 +521,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: observingStorage,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-proxy-loss', settings),
       },
     );
 
@@ -606,8 +552,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         providerKeyStorage: new ProxyProviderKeyStorage(client),
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-unauthorized', settings),
       },
     );
 
@@ -636,8 +580,6 @@ describe('Credential resolution diagnostics', () => {
       { providerId: 'test-provider' },
       {
         settingsService: settings,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-keyfile-failure', settings),
       },
     );
 
@@ -678,8 +620,6 @@ describe('Credential resolution diagnostics', () => {
       {
         settingsService: settings,
         oauthManager,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-oauth-failure', settings),
       },
     );
 
@@ -731,8 +671,6 @@ describe('Credential resolution diagnostics', () => {
         settingsService: settings,
         providerKeyStorage: keyStorage,
         oauthManager,
-        getActiveRuntimeContext: () =>
-          createRuntimeContext('runtime-significant-failure', settings),
       },
     );
 
@@ -770,66 +708,141 @@ describe('Credential resolution diagnostics', () => {
     expect(hasNonOAuth).toBe(false);
     expect(oauthOnly).toBe(true);
   });
+  describe('OAuth credential projection and store outages', () => {
+    function oauthResolver(oauthManager: OAuthManager): AuthPrecedenceResolver {
+      return new AuthPrecedenceResolver(
+        {
+          providerId: 'test-provider',
+          oauthProvider: 'test-oauth',
+          isOAuthEnabled: true,
+          supportsOAuth: true,
+        },
+        { settingsService: createSettingsService(), oauthManager },
+      );
+    }
 
-  it('keeps a warm runtime cached while a fresh runtime makes a failing live proxy call', async () => {
-    const harness = await startProxy('token-then-disconnect');
-    harnesses.push(harness);
-    process.env[CREDENTIAL_SOCKET_ENV] = harness.socketPath;
-    const tokenStore = new ProxyTokenStore(
-      harness.socketPath,
-      CAPABILITY_SECRET,
-    );
-    clients.push(tokenStore.getClient());
-    const settings = createSettingsService({
-      currentProfile: 'sandbox-profile',
+    it('projects only the bearer and account id from one full-token resolution', async () => {
+      let accessCalls = 0;
+      const resolver = oauthResolver({
+        getToken: async () => {
+          accessCalls += 1;
+          return 'must-not-be-read';
+        },
+        resolveToken: async () => ({
+          access_token: 'bearer-1',
+          refresh_token: 'refresh-secret',
+          id_token: 'id-secret',
+          token_type: 'Bearer',
+          expiry: 4_000_000_000,
+          account_id: 'acct-1',
+        }),
+        isAuthenticated: async () => true,
+      });
+
+      const result = await resolver.resolveAuthenticationResult({
+        includeOAuth: true,
+      });
+
+      expect(accessCalls).toBe(0);
+      expect(result).toStrictEqual({ token: 'bearer-1', accountId: 'acct-1' });
     });
-    const parentRuntime = createRuntimeContext('parent-runtime', settings);
-    const subagentRuntime = createRuntimeContext(
-      'parent-runtime#typescriptexpert#fresh',
-      settings,
-    );
-    let activeRuntime = parentRuntime;
-    const resolver = new AuthPrecedenceResolver(
-      {
-        providerId: 'test-provider',
-        oauthProvider: 'test-oauth',
-        isOAuthEnabled: true,
-        supportsOAuth: true,
+
+    it('keeps the bearer-only result for managers without full-token resolution', async () => {
+      const resolver = oauthResolver({
+        getToken: async () => 'bearer-2',
+        isAuthenticated: async () => true,
+      });
+
+      const result = await resolver.resolveAuthenticationResult({
+        includeOAuth: true,
+      });
+
+      expect(result).toStrictEqual({ token: 'bearer-2' });
+    });
+
+    it('marks a full token without an account id as having no identity', async () => {
+      const resolver = oauthResolver({
+        getToken: async () => null,
+        resolveToken: async () => ({
+          access_token: 'bearer-3',
+          token_type: 'Bearer',
+          expiry: 4_000_000_000,
+        }),
+        isAuthenticated: async () => true,
+      });
+
+      const result = await resolver.resolveAuthenticationResult({
+        includeOAuth: true,
+      });
+
+      // The full credential was read and carries no identity: say so, so that
+      // consumers never go looking for an identity in a second read.
+      expect(result).toStrictEqual({ token: 'bearer-3', identity: 'absent' });
+    });
+
+    it('treats a blank stored account id as no identity', async () => {
+      const resolver = oauthResolver({
+        getToken: async () => null,
+        resolveToken: async () => ({
+          access_token: 'bearer-4',
+          token_type: 'Bearer',
+          expiry: 4_000_000_000,
+          account_id: '   ',
+        }),
+        isAuthenticated: async () => true,
+      });
+
+      const result = await resolver.resolveAuthenticationResult({
+        includeOAuth: true,
+      });
+
+      expect(result).toStrictEqual({ token: 'bearer-4', identity: 'absent' });
+    });
+
+    it.each(['LOCKED', 'DENIED', 'TIMEOUT', 'UNAVAILABLE', 'RUNTIME_REPLACED'])(
+      'does not ask for login when the credential store fails with %s',
+      async (code) => {
+        const outage = Object.assign(new Error('store failed'), {
+          code,
+          remediation: 'Unlock your keyring',
+        });
+        const resolver = oauthResolver({
+          getToken: async () => {
+            throw outage;
+          },
+          isAuthenticated: async () => false,
+        });
+
+        const result = await resolver.resolveAuthenticationResult({
+          includeOAuth: true,
+        });
+
+        const failure = expectSafeFailure(
+          result,
+          'credential-source-failed',
+          [],
+        );
+        expect(failure.cause).toBe(outage);
+        expect(failure.remediation).not.toContain('/auth test-oauth login');
+        expect(failure.remediation).toContain('credential store');
+        expect(failure.remediation).toContain('Unlock your keyring');
       },
-      {
-        settingsService: settings,
-        oauthManager: createProxyOAuthManager(tokenStore),
-        getActiveRuntimeContext: () => activeRuntime,
-      },
     );
 
-    const parentInitial = await resolver.resolveAuthenticationResult({
-      includeOAuth: true,
-    });
-    const parentCached = await resolver.resolveAuthenticationResult({
-      includeOAuth: true,
-    });
-    activeRuntime = subagentRuntime;
-    const subagentFailure = await resolver.resolveAuthenticationResult({
-      includeOAuth: true,
-    });
-    activeRuntime = parentRuntime;
-    const parentAfterFailure = await resolver.resolveAuthenticationResult({
-      includeOAuth: true,
-    });
+    it('still asks for login when an ordinary source error is not a store outage', async () => {
+      const resolver = oauthResolver({
+        getToken: async () => {
+          throw Object.assign(new Error('bad'), { code: 'CORRUPT' });
+        },
+        isAuthenticated: async () => false,
+      });
 
-    expect(parentInitial.token).toBe(CREDENTIAL_SECRET);
-    expect(parentCached.token).toBe(CREDENTIAL_SECRET);
-    const failure = expectSafeFailure(subagentFailure, 'proxy-unavailable', [
-      CREDENTIAL_SECRET,
-      CAPABILITY_SECRET,
-      KEY_MATERIAL_SECRET,
-    ]);
-    expect(failure.diagnostics.runtimeId).toBe(
-      'parent-runtime#typescriptexpert#fresh',
-    );
-    expect(failure.diagnostics.proxyContacted).toBe(true);
-    expect(parentAfterFailure.token).toBe(CREDENTIAL_SECRET);
-    expect(harness.requestCount()).toBe(2);
+      const result = await resolver.resolveAuthenticationResult({
+        includeOAuth: true,
+      });
+
+      const failure = expectSafeFailure(result, 'credential-source-failed', []);
+      expect(failure.remediation).toContain('/auth test-oauth login');
+    });
   });
 });

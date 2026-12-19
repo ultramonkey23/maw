@@ -1,3 +1,5 @@
+import { UiTelemetryService } from '@vybestack/llxprt-code-telemetry';
+let metricSource: UiTelemetryService;
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -5,13 +7,12 @@
  */
 
 import {
-  type Config,
+  Config,
   EmojiFilter,
   DebugLogger,
   FatalTurnLimitedError,
   JsonStreamEventType,
   StreamJsonFormatter,
-  uiTelemetryService,
 } from '@vybestack/llxprt-code-core';
 import type { AgentEvent } from '@vybestack/llxprt-code-agents';
 import { processAgentStream } from './nonInteractiveCliSupport.js';
@@ -79,21 +80,25 @@ function createMockConfig(overrides?: {
   sessionId?: string;
   includeInResponse?: boolean;
 }): Config {
-  return {
-    getSessionId: () => overrides?.sessionId ?? 'test-session',
-    getEphemeralSetting: (key: string) =>
-      key === 'reasoning.includeInResponse'
-        ? overrides?.includeInResponse
-        : undefined,
-  } as unknown as Config;
+  return new Config({
+    sessionId: overrides?.sessionId ?? 'test-session',
+    targetDir: process.cwd(),
+    cwd: process.cwd(),
+    debugMode: false,
+    model: 'stream-fixture',
+    initialSettings: {
+      'reasoning.includeInResponse': overrides?.includeInResponse,
+    },
+  });
 }
 
 describe('processAgentStream', () => {
   let consoleErrorSpy: Mock<(...args: never[]) => unknown>;
-  let processStdoutSpy: Mock<(...args: never[]) => unknown>;
-  let processStderrSpy: Mock<(...args: never[]) => unknown>;
+  let processStdoutSpy: Mock<typeof process.stdout.write>;
+  let processStderrSpy: Mock<typeof process.stderr.write>;
 
   beforeEach(() => {
+    metricSource = new UiTelemetryService();
     consoleErrorSpy = vi
       .spyOn(DebugLogger.prototype, 'error')
       .mockImplementation(() => {});
@@ -123,6 +128,10 @@ describe('processAgentStream', () => {
         : overrides.streamFormatter;
     return {
       config: overrides?.config ?? createMockConfig(),
+      includeThinking:
+        overrides?.config?.getInitialSettings()[
+          'reasoning.includeInResponse'
+        ] === true,
       jsonOutput: overrides?.jsonOutput ?? false,
       // In production, streamJsonOutput and streamFormatter are always set
       // together; derive streamJsonOutput from the formatter unless a test
@@ -146,7 +155,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const meaningfulWrites = processStdoutSpy.mock.calls
@@ -168,7 +177,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -198,7 +207,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ streamFormatter, emojiFilter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -221,7 +230,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ config: createMockConfig({ includeInResponse: true }) }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const output = processStdoutSpy.mock.calls.map(([value]) => value).join('');
@@ -265,7 +274,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ config: createMockConfig({ includeInResponse: true }) }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const output = processStdoutSpy.mock.calls.map(([value]) => value).join('');
@@ -301,7 +310,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ config: createMockConfig({ includeInResponse: true }) }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const output = processStdoutSpy.mock.calls.map(([value]) => value).join('');
@@ -311,11 +320,12 @@ describe('processAgentStream', () => {
   function filterSameStreamThinking(text: string): {
     readonly filtered: string;
     readonly blocked: false;
+    readonly emojiDetected: false;
   } {
     if (text === 'filtered') {
-      return { filtered: '', blocked: false };
+      return { filtered: '', blocked: false, emojiDetected: false };
     }
-    return { filtered: text, blocked: false };
+    return { filtered: text, blocked: false, emojiDetected: false };
   }
 
   it('preserves same-stream thinking when a filtered update becomes empty', async () => {
@@ -345,13 +355,13 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({
         config: createMockConfig({ includeInResponse: true }),
-        emojiFilter: {
+        emojiFilter: Object.assign(new EmojiFilter({ mode: 'auto' }), {
           filterText: filterSameStreamThinking,
           flushBuffer: () => '',
-        },
+        }),
       }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const output = processStdoutSpy.mock.calls.map(([value]) => value).join('');
@@ -381,7 +391,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(processStdoutSpy).toHaveBeenCalledWith(
@@ -413,7 +423,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -450,7 +460,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(processStdoutSpy).not.toHaveBeenCalledWith(
@@ -479,7 +489,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(consoleErrorSpy).toHaveBeenCalledWith(
@@ -496,7 +506,7 @@ describe('processAgentStream', () => {
         streamFromEvents(events),
         createContext(),
         Date.now(),
-        () => uiTelemetryService.getMetrics(),
+        () => metricSource.getMetrics(),
       ),
     ).rejects.toThrow(FatalTurnLimitedError);
   });
@@ -511,7 +521,7 @@ describe('processAgentStream', () => {
         streamFromEvents(events),
         createContext(),
         Date.now(),
-        () => uiTelemetryService.getMetrics(),
+        () => metricSource.getMetrics(),
       ),
     ).rejects.toThrow('API connection failed');
   });
@@ -535,7 +545,7 @@ describe('processAgentStream', () => {
         streamFromEvents(events),
         createContext({ streamFormatter }),
         Date.now(),
-        () => uiTelemetryService.getMetrics(),
+        () => metricSource.getMetrics(),
       );
     } catch (error) {
       thrownError = error;
@@ -561,7 +571,7 @@ describe('processAgentStream', () => {
   });
 
   it('emits a flat JSON object with session_id, response, and stats on completion', async () => {
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'The capital is Paris.' },
       { type: 'done', reason: 'stop' },
@@ -600,7 +610,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);
@@ -617,7 +627,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(consoleErrorSpy).toHaveBeenCalledWith('Operation cancelled.');
@@ -640,7 +650,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(processStderrSpy).toHaveBeenCalledWith(
@@ -650,7 +660,7 @@ describe('processAgentStream', () => {
 
   it('emits a stream-json RESULT event with stats on completion', async () => {
     const streamFormatter = new StreamJsonFormatter();
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'done' },
       { type: 'done', reason: 'stop' },
@@ -684,7 +694,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(processStderrSpy).toHaveBeenCalledWith(
@@ -696,7 +706,7 @@ describe('processAgentStream', () => {
 
   it('emits a stream-json warning and RESULT on done{refusal} @issue:2329', async () => {
     const streamFormatter = new StreamJsonFormatter();
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'partial' },
       {
@@ -728,7 +738,7 @@ describe('processAgentStream', () => {
   });
 
   it('includes finish_reason:"refusal" in plain jsonOutput on done{refusal} @issue:2329', async () => {
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'partial response' },
       {
@@ -765,7 +775,7 @@ describe('processAgentStream', () => {
   });
 
   it('does not include finish_reason in plain jsonOutput on a normal done{stop} @issue:2329', async () => {
-    const metrics = uiTelemetryService.getMetrics();
+    const metrics = metricSource.getMetrics();
     const events: AgentEvent[] = [
       { type: 'text', text: 'The capital is Paris.' },
       { type: 'done', reason: 'stop' },
@@ -806,7 +816,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext(),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     expect(processStderrSpy).toHaveBeenCalledWith(
@@ -833,7 +843,7 @@ describe('processAgentStream', () => {
         streamFromEvents(events),
         createContext({ streamFormatter }),
         Date.now(),
-        () => uiTelemetryService.getMetrics(),
+        () => metricSource.getMetrics(),
       ),
     ).rejects.toThrow(
       'Stream idle timeout: no response received within the allowed time.',
@@ -868,7 +878,7 @@ describe('processAgentStream', () => {
       streamFromEvents(events),
       createContext({ streamFormatter }),
       Date.now(),
-      () => uiTelemetryService.getMetrics(),
+      () => metricSource.getMetrics(),
     );
 
     const jsonEvents = parseJsonStdoutEvents(processStdoutSpy.mock.calls);

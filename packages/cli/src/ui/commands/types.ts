@@ -11,10 +11,6 @@ import type {
   ConfirmationRequest,
 } from '../types.js';
 import type {
-  GitService,
-  Logger,
-  RecordingIntegration,
-  SubagentManager,
   ValidatedSessionMediaPackage,
   Todo, // Import shared command action return types from core
   ToolActionReturn,
@@ -23,12 +19,6 @@ import type {
   SubmitPromptActionReturn,
   CommandActionReturn,
 } from '@vybestack/llxprt-code-core';
-import type { Agent } from '@vybestack/llxprt-code-agents';
-import type { ProfileManager } from '@vybestack/llxprt-code-settings';
-import type { RecordingSwapCallbacks } from '../../services/performResume.js';
-import type { LoadedSettings } from '../../config/settings.js';
-import type { OAuthManager } from '@vybestack/llxprt-code-providers/auth.js';
-import type { CliUiRuntime } from '../cliUiRuntime.js';
 import type { UseHistoryManagerReturn } from '../hooks/useHistoryManager.js';
 import type { SessionStatsState } from '../contexts/SessionContext.js';
 import type {
@@ -38,7 +28,6 @@ import type {
 import type { CommandArgumentSchema } from './schema/types.js';
 import type { SubagentView } from '../components/SubagentManagement/types.js';
 
-// Grouped dependencies for clarity and easier mocking
 export interface CommandContext {
   /**
    * Aborted when the user cancels this slash-command invocation with Esc in
@@ -58,28 +47,11 @@ export interface CommandContext {
     /** The arguments string that follows the command name. */
     args: string;
   };
-  // Core services and configuration
-  services: {
-    // Follow-up (#1569, abhipatel12): Ensure that config is never null.
-    config: CliUiRuntime | null;
-    /**
-     * The rich Agent facade adopted from the CLI runtime via fromConfig().
-     * Provides auth, mcp, tools, hooks, policy, tasks, session, profiles
-     * sub-surfaces so commands avoid deep runtime/core access.
-     * Null until bootstrap constructs it (or in non-interactive/test paths).
-     */
-    agent: Agent | null;
-    settings: LoadedSettings;
-    git: GitService | undefined;
-    logger: Logger;
-    subagentManager?: SubagentManager;
-    profileManager?: ProfileManager;
-    oauthManager?: OAuthManager;
-  };
   // UI state and history management
   ui: {
     /** Adds a new item to the history display. */
     addItem: UseHistoryManagerReturn['addItem'];
+    onHistoryOutput?: (type: HistoryItemWithoutId['type']) => void;
     /** Clears all history items and the console screen. */
     clear: () => void;
     /**
@@ -132,13 +104,6 @@ export interface CommandContext {
   };
   // Flag to indicate if an overwrite has been confirmed
   overwriteConfirmed?: boolean;
-  // Recording integration for session recording
-  recordingIntegration?: RecordingIntegration;
-  /**
-   * Callbacks for swapping recording infrastructure during session resume.
-   * @plan PLAN-20260214-SESSIONBROWSER.P23
-   */
-  recordingSwapCallbacks?: RecordingSwapCallbacks;
 }
 
 // Re-export core command action return types for convenience

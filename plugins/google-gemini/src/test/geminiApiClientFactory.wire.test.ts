@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+import { SettingsService } from '@vybestack/llxprt-code-settings';
+import { CoreToolHostAdapter, Config } from '@vybestack/llxprt-code-core';
+import { WorkspaceFilesystemOwner } from '@vybestack/llxprt-code-core/services/workspace-filesystem-owner.js';
+import { GeminiProvider } from '../gemini/GeminiProvider.js';
+import { createProviderCallOptions } from './testSupport.js';
+
 /**
  * Wire-level tests for the Gemini client seam.
  *
@@ -21,6 +28,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createGeminiApiClient } from '../gemini/geminiApiClientFactory.js';
+import { createOwnerTransport } from './vertexOwnerTransport.js';
 import {
   SchemaType,
   type GenerateContentParameters,
@@ -81,6 +89,55 @@ function textResponse(text: string): Record<string, unknown> {
 }
 
 describe('geminiApiClientFactory', () => {
+  it('routes two live Vertex clients through their explicit project and location', async () => {
+    const transport = await createOwnerTransport('routing');
+    const credentials = {
+      type: 'authorized_user',
+      client_id: 'client-id',
+      client_secret: 'client-secret',
+      refresh_token: 'refresh-token',
+    };
+    const credentialEnvironment = { wellKnownFile: '/nonexistent/adc.json' };
+    const a = await createGeminiApiClient({
+      vertexai: true,
+      credentials,
+      credentialEnvironment,
+      project: 'project-a',
+      location: 'us-central1',
+      httpOptions: { headers: { Authorization: 'Bearer test' } },
+      fetch: transport.fetch,
+    });
+    const b = await createGeminiApiClient({
+      vertexai: true,
+      credentials,
+      credentialEnvironment,
+      project: 'project-b',
+      location: 'europe-west4',
+      httpOptions: { headers: { Authorization: 'Bearer test' } },
+      fetch: transport.fetch,
+    });
+    const params = {
+      model: 'gemini-2.5-flash',
+      contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    };
+    try {
+      await a.models.generateContent(params);
+      await b.models.generateContent(params);
+      await a.models.generateContent(params);
+      expect(
+        transport.requests
+          .filter((request) => request.kind === 'model')
+          .map((request) => request.url),
+      ).toStrictEqual([
+        'https://us-central1-aiplatform.googleapis.com/v1beta1/projects/project-a/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent',
+        'https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/project-b/locations/europe-west4/publishers/google/models/gemini-2.5-flash:generateContent',
+        'https://us-central1-aiplatform.googleapis.com/v1beta1/projects/project-a/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent',
+      ]);
+    } finally {
+      await transport.close();
+    }
+  });
+
   beforeAll(async () => {
     server = createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -129,6 +186,7 @@ describe('geminiApiClientFactory', () => {
     nextResponse = textResponse('ok');
     const client = await createGeminiApiClient({
       apiKey: 'test-key',
+      fetch: (input, init) => globalThis.fetch(input, init),
       // The BARE origin, which is what llxprt carries: @google/genai appended the
       // API version itself.
       httpOptions: { baseUrl: origin() },
@@ -162,6 +220,47 @@ describe('geminiApiClientFactory', () => {
     expect(declarations).toBeDefined();
     return (declarations as Array<Record<string, unknown>>)[0];
   }
+
+  it.each([true, false])(
+    'keeps empty-tools logging metadata out of actual provider HTTP requests (streaming=%s)',
+    async (streaming) => {
+      const settings = new SettingsService();
+      const provider = new GeminiProvider('test-key', origin(), {
+        defaultModel: 'gemini-3-flash-preview',
+      });
+      captured = [];
+      nextResponse = textResponse('ok');
+      for (const conversationLogEmptyTools of [undefined, true, false]) {
+        const options = createProviderCallOptions({
+          providerName: 'gemini',
+          settings,
+          ephemerals: { streaming: streaming ? 'enabled' : 'disabled' },
+          contents: [
+            { speaker: 'human', blocks: [{ type: 'text', text: 'hi' }] },
+          ],
+          tools: [],
+          runtimeMetadata: { conversationLogEmptyTools },
+          metadata: { conversationLogEmptyTools },
+          systemInstruction: 'Answer briefly.',
+          resolved: { model: 'gemini-3-flash-preview', baseURL: origin() },
+        });
+        const chunks = [];
+        for await (const chunk of provider.generateChatCompletion(options)) {
+          chunks.push(chunk);
+        }
+        expect(chunks.length).toBeGreaterThan(0);
+      }
+      expect(captured).toHaveLength(3);
+      expect(captured[1]).toStrictEqual(captured[0]);
+      expect(captured[2]).toStrictEqual(captured[0]);
+      expect(captured[0].path).toBe(
+        `/v1beta/models/gemini-3-flash-preview:${streaming ? 'streamGenerateContent' : 'generateContent'}`,
+      );
+      expect(JSON.stringify(captured)).not.toContain(
+        'conversationLogEmptyTools',
+      );
+    },
+  );
 
   describe('Gemini client seam: request URL', () => {
     it('sends to the versioned Gemini path when given a bare origin', async () => {
@@ -338,7 +437,36 @@ describe('geminiApiClientFactory', () => {
   });
 
   describe('Gemini client seam: required-only object unions', () => {
-    const declaration = new ApplyPatchTool().schema;
+    const declarationRoot = new WorkspaceFilesystemOwner({
+      targetDir: process.cwd(),
+      isTrusted: () => true,
+    });
+    const declarationSettings = new SessionSettingsOwner(new SettingsService());
+    const declarationConfig = new Config({
+      sessionId: 'gemini-schema',
+      targetDir: process.cwd(),
+      cwd: process.cwd(),
+      debugMode: false,
+      model: 'test',
+    });
+    declarationSettings.bindTelemetry(declarationConfig);
+    afterAll(async () => {
+      await declarationSettings.dispose();
+      await declarationRoot.dispose();
+      await declarationConfig.dispose();
+    });
+    const declaration = new ApplyPatchTool(
+      new CoreToolHostAdapter(
+        declarationConfig,
+        declarationRoot.paths,
+        declarationRoot.files,
+        declarationRoot.ignore,
+        declarationRoot.scans,
+        () => declarationSettings.readToolExecutionPolicy(),
+        { isTrustedFolder: () => true, getIdeTrust: () => undefined },
+        declarationSettings.telemetry,
+      ),
+    ).schema;
     const name = declaration.name;
     if (typeof name !== 'string') {
       throw new Error('Expected the apply_patch declaration name');
@@ -421,9 +549,7 @@ describe('geminiApiClientFactory', () => {
 
             it(`preserves ${casing} ${location} patch constraints on the wire`, async () => {
               const snapshot = structuredClone(toolDeclaration);
-              const { geminiTools } = buildGeminiTools([
-                { functionDeclarations: [toolDeclaration] },
-              ]);
+              const { geminiTools } = buildGeminiTools([toolDeclaration]);
               const request = await callWith(
                 { tools: geminiTools },
                 undefined,
@@ -477,9 +603,7 @@ describe('geminiApiClientFactory', () => {
             });
 
             it(`validates the ${casing} ${location} emitted patch truth table`, async () => {
-              const { geminiTools } = buildGeminiTools([
-                { functionDeclarations: [toolDeclaration] },
-              ]);
+              const { geminiTools } = buildGeminiTools([toolDeclaration]);
               const request = await callWith(
                 { tools: geminiTools },
                 undefined,
@@ -544,11 +668,7 @@ describe('geminiApiClientFactory', () => {
             };
             const snapshot = structuredClone(parametersJsonSchema);
             const { geminiTools } = buildGeminiTools([
-              {
-                functionDeclarations: [
-                  { name: 'mixed_boundary', parametersJsonSchema },
-                ],
-              },
+              { name: 'mixed_boundary', parametersJsonSchema },
             ]);
             const request = await callWith(
               { tools: geminiTools },
@@ -588,11 +708,7 @@ describe('geminiApiClientFactory', () => {
             anyOf: [],
           };
           const { geminiTools } = buildGeminiTools([
-            {
-              functionDeclarations: [
-                { name: 'empty_boundary', parametersJsonSchema },
-              ],
-            },
+            { name: 'empty_boundary', parametersJsonSchema },
           ]);
           const request = await callWith(
             { tools: geminiTools },
@@ -627,11 +743,7 @@ describe('geminiApiClientFactory', () => {
             };
             const snapshot = structuredClone(parametersJsonSchema);
             const { geminiTools } = buildGeminiTools([
-              {
-                functionDeclarations: [
-                  { name: 'ordinary', parametersJsonSchema },
-                ],
-              },
+              { name: 'ordinary', parametersJsonSchema },
             ]);
             const request = await callWith(
               { tools: geminiTools },
@@ -663,11 +775,7 @@ describe('geminiApiClientFactory', () => {
           };
           const snapshot = structuredClone(parametersJsonSchema);
           const { geminiTools } = buildGeminiTools([
-            {
-              functionDeclarations: [
-                { name: 'existing_union', parametersJsonSchema },
-              ],
-            },
+            { name: 'existing_union', parametersJsonSchema },
           ]);
           expect(
             geminiTools?.[0].functionDeclarations[0].parameters.type,

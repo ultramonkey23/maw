@@ -16,18 +16,21 @@
 
 import { describe, it, expect } from 'bun:test';
 import { TaskTool } from '../src/tools/task.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
+import { installTaskSettingsFixtures } from './task-settings-fixture.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
 
-function makeConfig(): Config {
-  return {
-    getSessionId: () => 'session-desc',
-    getEphemeralSettings: () => ({}),
-  } as unknown as Config;
-}
+const makeConfig = installTaskSettingsFixtures('session-desc');
 
 function getTimeoutDescription(): string {
-  const tool = new TaskTool(makeConfig(), { messageBus: new MessageBus() });
+  const fixture = makeConfig();
+  const tool = new TaskTool(fixture.config, {
+    ...fixture.policies,
+    launchChild: async () => {
+      throw new Error('Description-only scenario');
+    },
+
+    messageBus: new MessageBus(),
+  });
   const parameters = (
     tool.schema.parametersJsonSchema as { properties?: Record<string, unknown> }
   ).properties;

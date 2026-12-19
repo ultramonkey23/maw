@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  rawBrowserCatalog,
+  type BrowserFixtureOverrides,
+} from '../../../__tests__/browser-catalog-fixture.js';
+
 /**
  * @plan PLAN-20260214-SESSIONBROWSER.P13
  * @requirement REQ-SB-002, REQ-SB-004, REQ-SB-005, REQ-SB-008, REQ-SB-009, REQ-SB-010
@@ -29,11 +34,12 @@
  * Property-based tests use fast-check (≥30% of core state tests).
  */
 
-import { afterEach, beforeEach, describe, it, expect } from 'bun:test';
+import { afterEach, beforeEach, describe, it, expect, spyOn } from 'bun:test';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  SessionDiscovery,
   SessionRecordingService,
   type IContent,
   type SessionRecordingServiceConfig,
@@ -131,12 +137,18 @@ function makeKey(
  */
 function makeHookProps(
   chatsDir: string,
-  overrides: Partial<UseSessionBrowserProps> = {},
+  overrides: BrowserFixtureOverrides = {},
 ): UseSessionBrowserProps {
   return {
     chatsDir,
     projectHash: PROJECT_HASH,
     currentSessionId: overrides.currentSessionId ?? 'current-session-id',
+    ...rawBrowserCatalog(
+      chatsDir,
+      PROJECT_HASH,
+      overrides.currentSessionId ?? 'current-session-id',
+      overrides.activeRecording,
+    ),
     onSelect:
       overrides.onSelect ??
       (async (): Promise<PerformResumeResult> => ({
@@ -658,14 +670,11 @@ describe('useSessionBrowser @plan:PLAN-20260214-SESSIONBROWSER.P13', () => {
       recording.recordContent(makeContent('checkpoint body'));
       await recording.createCheckpoint('release-cut-branch');
       try {
-        const { result } = renderHook(() =>
-          useSessionBrowser(
-            makeHookProps(chatsDir, {
-              currentSessionId: 'different-current-session',
-              activeRecording: recording,
-            }),
-          ),
-        );
+        const props = makeHookProps(chatsDir, {
+          currentSessionId: 'different-current-session',
+          activeRecording: recording,
+        });
+        const { result } = renderHook(() => useSessionBrowser(props));
         await waitFor(() => {
           expect(result.current.sessions.length).toBe(2);
           expect(
@@ -822,41 +831,46 @@ describe('useSessionBrowser @plan:PLAN-20260214-SESSIONBROWSER.P13', () => {
         contents: [makeContent('first message here')],
       });
 
-      const { result } = renderHook(() =>
+      let releasePreview: () => void = () => {};
+      const previewGate = new Promise<void>((resolve) => {
+        releasePreview = resolve;
+      });
+      const readPreview = SessionDiscovery.readFirstUserMessage;
+      const previewRead = spyOn(
+        SessionDiscovery,
+        'readFirstUserMessage',
+      ).mockImplementation(async (filePath, maxLength) => {
+        await previewGate;
+        return readPreview(filePath, maxLength);
+      });
+      const { result, unmount } = renderHook(() =>
         useSessionBrowser(makeHookProps(chatsDir)),
       );
-      for (const char of 'nomatchterm') {
-        result.current.handleKeypress(char, makeKey(char));
+
+      try {
+        for (const char of 'nomatchterm') {
+          result.current.handleKeypress(char, makeKey(char));
+        }
+
+        await waitFor(() => {
+          expect(result.current.sessions).toHaveLength(1);
+          expect(result.current.sessions[0].previewState).toBe('loading');
+          expect(
+            result.current.filteredSessions.map((s) => s.sessionId),
+          ).toStrictEqual(['slow-preview-session']);
+        });
+
+        releasePreview();
+
+        await waitFor(() => {
+          expect(result.current.sessions[0].previewState).toBe('loaded');
+          expect(result.current.filteredSessions).toHaveLength(0);
+        });
+      } finally {
+        releasePreview();
+        unmount();
+        previewRead.mockRestore();
       }
-
-      await waitFor(() => {
-        expect(
-          result.all.some(
-            (snapshot) =>
-              snapshot.sessions.length === 1 &&
-              snapshot.sessions[0].previewState === 'loading',
-          ),
-        ).toBe(true);
-      });
-      const loadingSnapshot = result.all.find(
-        (snapshot) =>
-          snapshot.sessions.length === 1 &&
-          snapshot.sessions[0].previewState === 'loading',
-      );
-      expect(
-        loadingSnapshot?.filteredSessions.some(
-          (s) => s.sessionId === 'slow-preview-session',
-        ),
-      ).toBe(true);
-
-      await waitFor(() => {
-        expect(result.current.sessions[0].previewState).toBe('loaded');
-        expect(
-          result.current.filteredSessions.some(
-            (s) => s.sessionId === 'slow-preview-session',
-          ),
-        ).toBe(false);
-      });
     });
   });
 

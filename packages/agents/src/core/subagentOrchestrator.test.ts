@@ -1,24 +1,37 @@
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
+import { createSessionSettingsFixture } from '../api/__tests__/helpers/session-settings-fixture.js';
+import { createTestChildOrchestrator } from './__tests__/child-launch-fixture.js';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { emptyInstructionReads } from '@vybestack/llxprt-code-test-utils/core/instructions.js';
+import { fixtureToolSelection } from './__tests__/subagentOrchestrator-test-helpers.js';
 
-import { describe, expect, it, vi } from 'bun:test';
-import type { SubagentManager } from '@vybestack/llxprt-code-core/config/subagentManager.js';
-import type { Profile, ProfileManager } from '@vybestack/llxprt-code-settings';
-import type { SubagentConfig } from '@vybestack/llxprt-code-core/config/types.js';
+import { installTestWorkspacePaths } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const fixturePaths = installTestWorkspacePaths({
+  targetDir: process.cwd(),
+  isTrusted: () => true,
+});
+
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { RunConfig } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
-import { SubagentOrchestrator } from './subagentOrchestrator.js';
+import type { SubagentManager } from '@vybestack/llxprt-code-core/config/subagentManager.js';
+import type { SubagentConfig } from '@vybestack/llxprt-code-core/config/types.js';
 import { MessageBus } from '@vybestack/llxprt-code-core/confirmation-bus/message-bus.js';
+import type { RunConfig } from '@vybestack/llxprt-code-core/core/subagentTypes.js';
+import type { Profile, ProfileManager } from '@vybestack/llxprt-code-settings';
+import { describe, expect, it, vi } from 'bun:test';
 import {
-  makeForegroundConfig,
-  createRuntimeBundle,
   createOrchestratorForTurns,
+  createRuntimeBundle,
   createScopeFactory,
   extractRunConfig,
+  makeForegroundConfig,
 } from './__tests__/subagentOrchestrator-test-helpers.js';
+import { SubagentOrchestrator } from './subagentOrchestrator.js';
+
+const parentSignal = new AbortController().signal;
 
 const baseProfile: Profile = {
   version: 1,
@@ -46,11 +59,7 @@ const foregroundConfig = makeForegroundConfig();
  * `undefined` (missing value) — distinct from omitting the accessor entirely.
  */
 function makeConfigWithMaxTurns(value: unknown): Config {
-  return {
-    ...foregroundConfig,
-    getEphemeralSetting: (key: string) =>
-      key === 'maxTurnsPerPrompt' ? value : undefined,
-  } as unknown as Config;
+  return makeForegroundConfig({ maxTurnsPerPrompt: value });
 }
 
 /**
@@ -65,7 +74,7 @@ async function launchAndExtract(
   factory: ReturnType<typeof createScopeFactory>['factory'],
   subagentName: string,
 ): Promise<RunConfig> {
-  await orchestrator.launch({ name: subagentName });
+  await orchestrator.launch({ name: subagentName }, parentSignal);
   return extractRunConfig(factory);
 }
 
@@ -108,7 +117,17 @@ describe('SubagentOrchestrator - token-usage identity (issue #3130)', () => {
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
     const foregroundConfig = makeForegroundConfig();
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings1 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings1.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings1.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings1.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -117,7 +136,7 @@ describe('SubagentOrchestrator - token-usage identity (issue #3130)', () => {
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
     expect(runtimeLoader).toHaveBeenCalledTimes(1);
     const loaderOptions = runtimeLoader.mock.calls[0][0];
@@ -146,7 +165,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const { factory } = createScopeFactory();
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings2 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings2.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings2.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings2.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -156,10 +185,13 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     });
 
     await expect(
-      orchestrator.launch({
-        name: subagentName,
-        runConfig: defaultRunConfig,
-      }),
+      orchestrator.launch(
+        {
+          name: subagentName,
+          runConfig: defaultRunConfig,
+        },
+        parentSignal,
+      ),
     ).rejects.toThrow(
       /Unable to load subagent 'nonexistent-helper': Subagent not found. Use the list_subagents tool to discover available subagents before calling the task tool./,
     );
@@ -181,7 +213,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const { factory } = createScopeFactory();
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings3 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings3.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings3.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings3.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -191,10 +233,13 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     });
 
     await expect(
-      orchestrator.launch({
-        name: subagentName,
-        runConfig: defaultRunConfig,
-      }),
+      orchestrator.launch(
+        {
+          name: subagentName,
+          runConfig: defaultRunConfig,
+        },
+        parentSignal,
+      ),
     ).rejects.toThrow(/unknown-helper/i);
     expect(loadSubagent).toHaveBeenCalledWith(subagentName);
     expect(factory).not.toHaveBeenCalled();
@@ -223,7 +268,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const runtimeBundle = createRuntimeBundle('config');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings4 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings4.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings4.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings4.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -233,21 +288,27 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     });
 
     const extraPrompt = 'Prioritize API surface summaries before examples.';
-    const runResult = await orchestrator.launch({
-      name: subagentConfig.name,
-      runConfig: defaultRunConfig,
-      behaviourPrompts: [extraPrompt],
-    });
+    const runResult = await orchestrator.launch(
+      {
+        name: subagentConfig.name,
+        runConfig: defaultRunConfig,
+        behaviourPrompts: [extraPrompt],
+      },
+      parentSignal,
+    );
 
     expect(loadSubagent).toHaveBeenCalledWith(subagentConfig.name);
     expect(loadProfile).toHaveBeenCalledWith(subagentConfig.profile);
     expect(factory).toHaveBeenCalledTimes(1);
 
-    const factoryCall = factory.mock.calls[0];
-    const [, passedConfig, promptConfig, modelConfig, runConfigArg] =
-      factoryCall;
+    const [launchArg, runtimeArg] = factory.mock.calls[0];
+    const {
+      prompt: promptConfig,
+      model: modelConfig,
+      run: runConfigArg,
+    } = launchArg;
 
-    expect(passedConfig).toBe(foregroundConfig);
+    expect(runtimeArg.foregroundConfig).toBe(foregroundConfig);
     expect(promptConfig.systemPrompt).toContain(subagentConfig.systemPrompt);
     expect(promptConfig.systemPrompt).toContain(extraPrompt);
 
@@ -290,7 +351,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const runtimeBundle = createRuntimeBundle('profile-turns');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings5 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings5.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings5.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings5.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -299,9 +370,9 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_time_minutes).toBe(Number.POSITIVE_INFINITY);
     expect(runConfigArg.max_turns).toBe(1_000);
   });
@@ -336,7 +407,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const runtimeBundle = createRuntimeBundle('profile-unbounded');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings6 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings6.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings6.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings6.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -345,9 +426,9 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_time_minutes).toBe(Number.POSITIVE_INFINITY);
     expect(runConfigArg.max_turns).toBeUndefined();
   });
@@ -385,32 +466,36 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       loadProfile,
     } as unknown as ProfileManager;
 
-    const configWithParentTurns = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) => {
-        if (key === 'maxTurnsPerPrompt') {
-          return 75;
-        }
-        return undefined;
-      },
-    } as unknown as Config;
+    const configWithParentTurns = makeConfigWithMaxTurns(75);
 
     const { factory } = createScopeFactory();
     const runtimeBundle = createRuntimeBundle('parent-turns');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundRoot1 = configWithParentTurns;
+    const foregroundSettings1 = createSessionSettingsFixture(foregroundRoot1);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings1.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings1.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings1.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
-      foregroundConfig: configWithParentTurns,
+      foregroundConfig: foregroundRoot1,
       scopeFactory: factory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_time_minutes).toBe(Number.POSITIVE_INFINITY);
     expect(runConfigArg.max_turns).toBe(75);
   });
@@ -424,7 +509,7 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       updatedAt: new Date().toISOString(),
     };
 
-    let parentMaxTurns = 50;
+    const parentMaxTurns = 50;
     const loadSubagent = vi.fn().mockResolvedValue(subagentConfig);
     const subagentManager = {
       loadSubagent,
@@ -435,38 +520,47 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       loadProfile,
     } as unknown as ProfileManager;
 
-    const configWithDynamicTurns = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) => {
-        if (key === 'maxTurnsPerPrompt') {
-          return parentMaxTurns;
-        }
-        return undefined;
-      },
-    } as unknown as Config;
+    const configWithDynamicTurns = makeForegroundConfig({
+      maxTurnsPerPrompt: parentMaxTurns,
+    });
 
     const { factory } = createScopeFactory();
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundRoot2 = configWithDynamicTurns;
+    const foregroundSettings2 = createSessionSettingsFixture(foregroundRoot2);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings2.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings2.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings2.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
-      foregroundConfig: configWithDynamicTurns,
+      foregroundConfig: foregroundRoot2,
       scopeFactory: factory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    parentMaxTurns = 250;
+    foregroundSettings2.settingsOwner.writeUserParameter(
+      'maxTurnsPerPrompt',
+      250,
+    );
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , firstRunConfig] = factory.mock.calls[0];
+    const firstRunConfig = factory.mock.calls[0][0].run;
     expect(firstRunConfig.max_turns).toBe(50);
 
-    const [, , , , secondRunConfig] = factory.mock.calls[1];
+    const secondRunConfig = factory.mock.calls[1][0].run;
     expect(secondRunConfig.max_turns).toBe(250);
   });
 
@@ -489,35 +583,42 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       loadProfile,
     } as unknown as ProfileManager;
 
-    const configWithParentTurns = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) => {
-        if (key === 'maxTurnsPerPrompt') {
-          return 75;
-        }
-        return undefined;
-      },
-    } as unknown as Config;
+    const configWithParentTurns = makeConfigWithMaxTurns(75);
 
     const { factory } = createScopeFactory();
     const runtimeBundle = createRuntimeBundle('explicit-over-parent');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundRoot3 = configWithParentTurns;
+    const foregroundSettings3 = createSessionSettingsFixture(foregroundRoot3);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings3.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings3.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings3.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
-      foregroundConfig: configWithParentTurns,
+      foregroundConfig: foregroundRoot3,
       scopeFactory: factory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({
-      name: subagentConfig.name,
-      runConfig: { max_turns: 10 },
-    });
+    await orchestrator.launch(
+      {
+        name: subagentConfig.name,
+        runConfig: { max_turns: 10 },
+      },
+      parentSignal,
+    );
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_turns).toBe(10);
   });
 
@@ -548,32 +649,36 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       loadProfile,
     } as unknown as ProfileManager;
 
-    const configWithParentTurns = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) => {
-        if (key === 'maxTurnsPerPrompt') {
-          return 75;
-        }
-        return undefined;
-      },
-    } as unknown as Config;
+    const configWithParentTurns = makeConfigWithMaxTurns(75);
 
     const { factory } = createScopeFactory();
     const runtimeBundle = createRuntimeBundle('profile-over-parent');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundRoot4 = configWithParentTurns;
+    const foregroundSettings4 = createSessionSettingsFixture(foregroundRoot4);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings4.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings4.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings4.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
-      foregroundConfig: configWithParentTurns,
+      foregroundConfig: foregroundRoot4,
       scopeFactory: factory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_turns).toBe(500);
   });
 
@@ -596,32 +701,36 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       loadProfile,
     } as unknown as ProfileManager;
 
-    const configWithUnlimitedParentTurns = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) => {
-        if (key === 'maxTurnsPerPrompt') {
-          return -1;
-        }
-        return undefined;
-      },
-    } as unknown as Config;
+    const configWithUnlimitedParentTurns = makeConfigWithMaxTurns(-1);
 
     const { factory } = createScopeFactory();
     const runtimeBundle = createRuntimeBundle('unlimited-parent-turns');
     const runtimeLoader = vi.fn().mockResolvedValue(runtimeBundle);
 
-    const orchestrator = new SubagentOrchestrator({
+    const foregroundRoot5 = configWithUnlimitedParentTurns;
+    const foregroundSettings5 = createSessionSettingsFixture(foregroundRoot5);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: foregroundSettings5.workspaceTrust,
+      createChildSettings: () =>
+        foregroundSettings5.settingsOwner.createChildStore(),
+      readRunPolicy: () =>
+        foregroundSettings5.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
-      foregroundConfig: configWithUnlimitedParentTurns,
+      foregroundConfig: foregroundRoot5,
       scopeFactory: factory,
       runtimeLoader,
       messageBus: new MessageBus(),
     });
 
-    await orchestrator.launch({ name: subagentConfig.name });
+    await orchestrator.launch({ name: subagentConfig.name }, parentSignal);
 
-    const [, , , , runConfigArg] = factory.mock.calls[0];
+    const runConfigArg = factory.mock.calls[0][0].run;
     expect(runConfigArg.max_turns).toBeUndefined();
   });
 
@@ -684,11 +793,7 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       },
     };
 
-    const configWithForegroundCap = {
-      ...foregroundConfig,
-      getEphemeralSetting: (key: string) =>
-        key === 'maxTurnsPerPrompt' ? 75 : undefined,
-    } as unknown as Config;
+    const configWithForegroundCap = makeConfigWithMaxTurns(75);
 
     const { orchestrator, factory } = createOrchestratorForTurns({
       subagentName: 'task-unlimited-helper',
@@ -697,10 +802,13 @@ describe('SubagentOrchestrator - Config Resolution', () => {
       foregroundConfig: configWithForegroundCap,
     });
 
-    await orchestrator.launch({
-      name: 'task-unlimited-helper',
-      runConfig: { max_turns: -1 },
-    });
+    await orchestrator.launch(
+      {
+        name: 'task-unlimited-helper',
+        runConfig: { max_turns: -1 },
+      },
+      parentSignal,
+    );
 
     const runConfigArg = extractRunConfig(factory);
     // -1 means unlimited: max_turns is omitted entirely so neither the
@@ -728,7 +836,17 @@ describe('SubagentOrchestrator - Config Resolution', () => {
     const { factory } = createScopeFactory();
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings7 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings7.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings7.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings7.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -760,7 +878,17 @@ describe('SubagentOrchestrator - MessageBus threading (Issue #2312)', () => {
     const runtimeLoader = vi.fn().mockResolvedValue(createRuntimeBundle());
     const sessionMessageBus = new MessageBus();
 
-    const orchestrator = new SubagentOrchestrator({
+    const ownedSettings8 = createSessionSettingsFixture(foregroundConfig);
+    const orchestrator = createTestChildOrchestrator({
+      credentialAuthority: new CredentialAuthority(),
+      workspaceTrust: ownedSettings8.workspaceTrust,
+      createChildSettings: () =>
+        ownedSettings8.settingsOwner.createChildStore(),
+      readRunPolicy: () => ownedSettings8.settingsOwner.readSubagentRunPolicy(),
+      toolRegistry: fixtureToolSelection(),
+      workspacePaths: fixturePaths(),
+      readMcpInstructions: () => undefined,
+      instructions: emptyInstructionReads,
       subagentManager,
       profileManager,
       foregroundConfig,
@@ -769,13 +897,14 @@ describe('SubagentOrchestrator - MessageBus threading (Issue #2312)', () => {
       messageBus: sessionMessageBus,
     });
 
-    await orchestrator.launch({ name: messageBusSubagentConfig.name });
+    await orchestrator.launch(
+      { name: messageBusSubagentConfig.name },
+      parentSignal,
+    );
 
     expect(factory).toHaveBeenCalledTimes(1);
-    const factoryCall = factory.mock.calls[0];
-    // SubAgentScope.create(name, config, prompt, model, run, toolConfig, outputConfig, overrides, signal)
-    const overridesArg = factoryCall[7];
-    expect(overridesArg).toBeDefined();
-    expect(overridesArg?.messageBus).toBe(sessionMessageBus);
+    const [, runtimeArg, operationsArg] = factory.mock.calls[0];
+    expect(runtimeArg.admittedRuntime).toBeDefined();
+    expect(operationsArg.messageBus).toBe(sessionMessageBus);
   });
 });

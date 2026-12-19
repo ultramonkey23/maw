@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { copyProviderRequestOptions } from '../requestAdmission.js';
 /**
  * Options normalization and runtime context validation helpers extracted
  * from LoggingProviderWrapper to keep the main wrapper file under the
@@ -14,14 +15,18 @@ import {
   type IContent,
   type UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
-import type { SettingsService } from '@vybestack/llxprt-code-settings';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import {
+  captureProviderInvocation,
+  type ProviderInvocationData,
+} from '@vybestack/llxprt-code-core/runtime/providerRequestContext.js';
+import type { RuntimeKind } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import type { GenerateChatOptions, ProviderToolset } from '../IProvider.js';
 import { MissingProviderRuntimeError } from '../errors.js';
 import type { DebugLogger } from '@vybestack/llxprt-code-core/debug/DebugLogger.js';
 
 export interface NormalizerContext {
-  runtimeContextResolver?: () => ProviderRuntimeContext;
+  readInvocationData?: (providerName: string) => ProviderInvocationData;
+  readRuntimeKind?: () => RuntimeKind | undefined;
   statelessRuntimeMetadata: Record<string, unknown> | null;
   optionsNormalizer:
     | ((
@@ -40,37 +45,30 @@ export function normalizeChatCompletionOptions(
 ): GenerateChatOptions {
   let normalizedOptions: GenerateChatOptions = Array.isArray(contentOrOptions)
     ? { contents: contentOrOptions, tools: maybeTools }
-    : { ...contentOrOptions };
+    : copyProviderRequestOptions(contentOrOptions);
 
-  const injectedRuntime = ctx.runtimeContextResolver?.();
-  const providedRuntime = normalizedOptions.runtime;
+  const injectedData = ctx.readInvocationData?.(ctx.providerName);
 
-  if (injectedRuntime) {
+  if (injectedData) {
     const mergedMetadata: Record<string, unknown> = {
       ...(ctx.statelessRuntimeMetadata ?? {}),
-      ...(injectedRuntime.metadata ?? {}),
-      ...(providedRuntime?.metadata ?? {}),
+      ...(injectedData.metadata ?? {}),
       ...(normalizedOptions.metadata ?? {}),
       source: 'LoggingProviderWrapper.generateChatCompletion',
       requirement: 'REQ-SP4-001',
     };
 
-    normalizedOptions.runtime = {
-      ...injectedRuntime,
-      ...providedRuntime,
-      settingsService:
-        providedRuntime?.settingsService ?? injectedRuntime.settingsService,
-      config: providedRuntime?.config ?? injectedRuntime.config,
-      metadata: mergedMetadata,
-    };
+    normalizedOptions.runtimeKind ??= ctx.readRuntimeKind?.();
+    normalizedOptions.invocation ??= captureProviderInvocation(
+      injectedData,
+      ctx.providerName,
+      normalizedOptions.modelParameters,
+    );
 
-    normalizedOptions.settings =
-      normalizedOptions.settings ??
-      (normalizedOptions.runtime.settingsService as SettingsService);
     normalizedOptions.metadata = mergedMetadata;
   }
 
-  if (!injectedRuntime && ctx.statelessRuntimeMetadata) {
+  if (!injectedData && ctx.statelessRuntimeMetadata) {
     normalizedOptions.metadata = {
       ...ctx.statelessRuntimeMetadata,
       ...(normalizedOptions.metadata ?? {}),
@@ -92,55 +90,15 @@ export function ensureRuntimeContext(
   providerName: string,
   debug: DebugLogger,
 ): void {
-  const runtime = normalizedOptions.runtime;
-  const runtimeId = runtime?.runtimeId ?? 'unknown';
-  debug.log(
-    () =>
-      `Checking runtime context: runtimeId=${runtimeId}, hasRuntime=${!!runtime}, hasSettings=${!!runtime?.settingsService}, hasConfig=${!!runtime?.config}`,
-  );
-  debug.log(
-    () => `Contents length at entry: ${normalizedOptions.contents.length}`,
-  );
-
-  if (!runtime) {
-    throw buildMissingRuntimeError(providerName, runtimeId, [
-      'runtime',
-      'settings',
-      'config',
-    ]);
-  }
-
-  const runtimeShape = runtime as { settingsService?: unknown };
-  if (runtimeShape.settingsService == null) {
-    debug.error(
-      () => `Missing settings in runtime context for runtimeId=${runtimeId}`,
+  debug.log(() => `Checking admitted invocation for ${providerName}`);
+  if (!normalizedOptions.invocation) {
+    throw buildMissingRuntimeError(
+      providerName,
+      typeof normalizedOptions.metadata?.runtimeId === 'string'
+        ? normalizedOptions.metadata.runtimeId
+        : 'unknown',
+      ['invocation'],
     );
-    throw new MissingProviderRuntimeError({
-      providerKey: `LoggingProviderWrapper[${providerName}]`,
-      missingFields: ['settings'],
-      requirement: 'REQ-SP4-004',
-      stage: 'generateChatCompletion',
-      metadata: {
-        hint: 'Runtime context must include settings for stateless hardening.',
-        runtimeId,
-      },
-    });
-  }
-
-  if (!runtime.config) {
-    debug.error(
-      () => `Missing config in runtime context for runtimeId=${runtimeId}`,
-    );
-    throw new MissingProviderRuntimeError({
-      providerKey: `LoggingProviderWrapper[${providerName}]`,
-      missingFields: ['config'],
-      requirement: 'REQ-SP4-004',
-      stage: 'generateChatCompletion',
-      metadata: {
-        hint: 'Runtime context must include config for stateless hardening.',
-        runtimeId,
-      },
-    });
   }
 }
 

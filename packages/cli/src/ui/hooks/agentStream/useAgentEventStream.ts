@@ -37,6 +37,7 @@ import type {
 } from '@vybestack/llxprt-code-core';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry';
 import type { UseHistoryManagerReturn } from '../useHistoryManager.js';
+import type { SubmissionOutcome } from './types.js';
 import { mapToDisplay as mapTrackedToolCallsToDisplay } from '../toolMapping.js';
 import {
   processMemoryToolResults,
@@ -71,7 +72,9 @@ export type AgentEventRouter = (
 ) => void;
 
 export interface UseAgentEventStreamArgs {
-  agent: Agent;
+  stream: Agent['stream'];
+  setDisplayCallbacks: Agent['tools']['setDisplayCallbacks'];
+  setEditorCallbacks: Agent['tools']['setEditorCallbacks'];
   /** Adds a history item (used for tool-completion display). */
   addItem: UseHistoryManagerReturn['addItem'];
   /**
@@ -127,7 +130,7 @@ export interface UseAgentEventStreamReturn {
     message: AgentRequestInput,
     signal: AbortSignal,
     promptId: string,
-  ) => Promise<void>;
+  ) => Promise<SubmissionOutcome>;
 }
 
 /**
@@ -166,6 +169,7 @@ function handleToolsComplete(
 export function useAgentEventStream(
   args: UseAgentEventStreamArgs,
 ): UseAgentEventStreamReturn {
+  const { setDisplayCallbacks, setEditorCallbacks } = args;
   const processedMemoryTools = useMemo(() => new Set<string>(), []);
 
   // Latest-ref pattern: a single ref holds the latest args so stable wrapper
@@ -185,8 +189,7 @@ export function useAgentEventStream(
   // the agent instance changes. Cleanup clears the registration so a stale
   // unmounted hook's closures cannot linger on the long-lived Agent.
   useEffect(() => {
-    const agent = args.agent;
-    agent.tools.setDisplayCallbacks({
+    setDisplayCallbacks({
       onToolCallsUpdate: (toolCalls) =>
         latestArgs.current.onToolCallsUpdate?.(toolCalls),
       outputUpdateHandler: (callId, update) =>
@@ -202,27 +205,27 @@ export function useAgentEventStream(
         );
       },
     });
-    agent.tools.setEditorCallbacks({
+    setEditorCallbacks({
       getPreferredEditor: () => latestArgs.current.getPreferredEditor?.(),
       onEditorOpen: () => latestArgs.current.onEditorOpen?.(),
       onEditorClose: () => latestArgs.current.onEditorClose?.(),
     });
     return () => {
-      agent.tools.setDisplayCallbacks({});
-      agent.tools.setEditorCallbacks({});
+      setDisplayCallbacks({});
+      setEditorCallbacks({});
     };
-  }, [args.agent, processedMemoryTools]);
+  }, [setDisplayCallbacks, setEditorCallbacks, processedMemoryTools]);
 
   // Holds the in-flight runStream promise so overlapping calls can be
   // serialized (see runStream for details).
-  const inflightRunRef = useRef<Promise<void> | null>(null);
+  const inflightRunRef = useRef<Promise<SubmissionOutcome> | null>(null);
 
   const runStream = useCallback(
     async (
       message: AgentRequestInput,
       signal: AbortSignal,
       promptId: string,
-    ): Promise<void> => {
+    ): Promise<SubmissionOutcome> => {
       // Serialize overlapping runStream calls: await any in-flight previous
       // run — swallowing its (expected) cancellation error — before starting
       // the next. This mirrors the pre-migration useAgenticLoop semantics
@@ -257,7 +260,7 @@ export function useAgentEventStream(
           // semantics are needed (verified in toolCompletionHandler.ts).
           processedMemoryTools.clear();
           return iterateAgentStream(
-            args.agent,
+            args.stream,
             message,
             signal,
             promptId,
@@ -267,14 +270,14 @@ export function useAgentEventStream(
         });
       inflightRunRef.current = currentRun;
       try {
-        await currentRun;
+        return await currentRun;
       } finally {
         if (inflightRunRef.current === currentRun) {
           inflightRunRef.current = null;
         }
       }
     },
-    [args.agent, processedMemoryTools],
+    [args.stream, processedMemoryTools],
   );
 
   return { runStream };
@@ -315,16 +318,17 @@ function toAgentInput(message: AgentRequestInput): AgentInput {
 }
 
 function iterateAgentStream(
-  agent: Agent,
+  stream: Agent['stream'],
   message: AgentRequestInput,
   signal: AbortSignal,
   promptId: string,
   args: UseAgentEventStreamArgs,
   userMessageTimestamp: number,
-): Promise<void> {
-  return (async () => {
+): Promise<SubmissionOutcome> {
+  return (async (): Promise<SubmissionOutcome> => {
+    let outcome: SubmissionOutcome = { status: 'completed' };
     const input = toAgentInput(message);
-    const iterator = agent.stream(input, { signal, promptId });
+    const iterator = stream(input, { signal, promptId });
     const observer = args.onAgentEventObserved;
     // Shared dispatch-with-catch: one bad event must not abort the entire
     // stream. Extracted so both the observer-absent and observer-present
@@ -343,6 +347,16 @@ function iterateAgentStream(
     };
     for await (const event of iterator) {
       if (signal.aborted) break;
+      if (event.type === 'error' || event.type === 'idle-timeout') {
+        outcome = { status: 'failed', error: event.error };
+      } else if (
+        event.type === 'done' &&
+        event.reason !== 'stop' &&
+        event.reason !== 'refusal' &&
+        outcome.status !== 'failed'
+      ) {
+        outcome = { status: 'cancelled' };
+      }
       if (observer === undefined) {
         // Default-off: no perf observer means NO timing calls and NO sample
         // allocation. The ordinary handler dispatch/catch behavior is preserved
@@ -359,5 +373,6 @@ function iterateAgentStream(
         observer(event, signal, handlerMs);
       }
     }
+    return signal.aborted ? { status: 'cancelled' } : outcome;
   })();
 }

@@ -3,6 +3,7 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { SettingsService } from '@vybestack/llxprt-code-settings';
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -10,12 +11,16 @@ import * as os from 'os';
 import * as http from 'http';
 import type { Config } from '@vybestack/llxprt-code-core';
 import type { Profile } from '@vybestack/llxprt-code-settings';
-import { MessageBus } from '@vybestack/llxprt-code-core';
-import {
-  createAgentClient,
-  createToolScheduler,
-  createTaskRegistration,
-} from '@vybestack/llxprt-code-agents';
+import { fromConfig, type Agent } from '@vybestack/llxprt-code-agents';
+import { CredentialAuthority } from '@vybestack/llxprt-code-providers/auth.js';
+import { afterEach } from 'bun:test';
+
+const roots = new Set<() => Promise<void>>();
+afterEach(async () => {
+  const retiring = [...roots];
+  roots.clear();
+  await Promise.all(retiring.map((close) => close()));
+});
 
 /**
  * Creates a temporary directory for tests
@@ -47,37 +52,26 @@ export async function cleanupTempDirectory(dir: string): Promise<void> {
     }
   }
 }
-function attachTestAgentFactories(config: Config): void {
-  Object.defineProperties(config, {
-    agentClientFactory: {
-      value: createAgentClient,
-      configurable: true,
-    },
-    toolSchedulerFactory: {
-      value: createToolScheduler,
-      configurable: true,
-    },
-    taskToolRegistration: {
-      value: createTaskRegistration(),
-      configurable: true,
-    },
-  });
-}
-
-export async function initializeTestConfig(
-  config: Config,
-): Promise<MessageBus> {
-  attachTestAgentFactories(config);
-  const sessionMessageBus = new MessageBus(
-    config.getPolicyEngine(),
-    config.getDebugMode(),
+/**
+ * Builds an agent over a caller-owned `Config` through the production
+ * `fromConfig` entry point. The agent builds and disposes its own session
+ * owners; the borrowed `Config` is disposed after it.
+ */
+export async function initializeTestConfig(config: Config): Promise<Agent> {
+  const settings = new SettingsService();
+  for (const [key, value] of Object.entries(config.getInitialSettings()))
+    settings.set(key, value);
+  const agent = await fromConfig(
+    config,
+    settings,
+    {},
+    new CredentialAuthority(),
   );
-  await (
-    config as Config & {
-      initialize(dependencies?: { messageBus?: MessageBus }): Promise<void>;
-    }
-  ).initialize({ messageBus: sessionMessageBus });
-  return sessionMessageBus;
+  roots.add(async () => {
+    await agent.dispose();
+    await config.dispose();
+  });
+  return agent;
 }
 
 /**

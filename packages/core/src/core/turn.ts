@@ -16,6 +16,7 @@ import type {
   ToolResultDisplay,
   ToolErrorType,
 } from '@vybestack/llxprt-code-tools';
+import type { SystemNoticeSource } from './chatSessionTypes.js';
 import type { ThoughtSummary } from '../utils/thoughtUtils.js';
 import { DEFAULT_STREAM_IDLE_TIMEOUT_MS } from '../utils/streamIdleTimeout.js';
 import type { ToolDeclaration } from '../llm-types/index.js';
@@ -64,6 +65,7 @@ export enum AgentEventType {
   ModelInfo = 'model_info',
   AgentExecutionStopped = 'agent_execution_stopped',
   AgentExecutionBlocked = 'agent_execution_blocked',
+  AttemptBoundary = 'attempt_boundary',
 }
 
 export type ServerRetryEvent = {
@@ -72,6 +74,16 @@ export type ServerRetryEvent = {
 
 export type ServerInvalidStreamEvent = {
   type: AgentEventType.InvalidStream;
+};
+
+/**
+ * Marks where a continuation attempt's first visible output begins, when an
+ * earlier attempt of the same prompt already produced visible output (task-list
+ * continuation or thinking-only re-prompts). Presentation signal only: it is
+ * never written to conversation history or the session recording.
+ */
+export type ServerAttemptBoundaryEvent = {
+  type: AgentEventType.AttemptBoundary;
 };
 
 export type ServerContextWindowWillOverflowEvent = {
@@ -89,6 +101,7 @@ export const STRUCTURED_ERROR_CATEGORIES = [
   'server_error',
   'network',
   'client_error',
+  'local_tokenization',
 ] as const;
 
 export type StructuredErrorCategory =
@@ -152,6 +165,8 @@ export type ServerContentEvent = {
 export type ServerSystemNoticeEvent = {
   type: AgentEventType.SystemNotice;
   value: string;
+  /** Present when a host should render the notice itself. */
+  source?: SystemNoticeSource;
 };
 
 export type ServerThoughtEvent = {
@@ -287,6 +302,12 @@ export type ServerFinishedEvent = {
     // consumers can surface a refusal-specific notice distinct from a normal
     // completion.
     stopReason?: string;
+    stopDetails?: {
+      readonly type: string;
+      readonly category: string | null;
+      readonly explanation: string | null;
+      readonly recommendedModel?: string;
+    };
   };
 };
 
@@ -344,6 +365,7 @@ export type ServerAgentStreamEvent =
   | ServerCitationEvent
   | ServerRetryEvent
   | ServerInvalidStreamEvent
+  | ServerAttemptBoundaryEvent
   | ServerAgentExecutionStoppedEvent
   | ServerAgentExecutionBlockedEvent
   | ServerContextWindowWillOverflowEvent

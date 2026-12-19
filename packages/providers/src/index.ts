@@ -46,6 +46,7 @@ export { OpenAIVercelProvider } from './openai-vercel/index.js';
 export { FakeProvider } from './fake/FakeProvider.js';
 export {
   LoadBalancingProvider,
+  isResolvedSubProfile,
   type LoadBalancingProviderConfig,
   type LoadBalancerSubProfile,
   type LoadBalancerStats,
@@ -91,6 +92,8 @@ export {
   MissingProviderRuntimeError,
   LoadBalancerFailoverError,
   AllBucketsExhaustedError,
+  OAuthSlotPoolError,
+  AuthLockUnavailableError,
   isAuthBucketFailureReason,
   type BucketFailureReason,
 } from './errors.js';
@@ -134,7 +137,6 @@ export {
   type ProviderFileScope,
   type ProviderFilesMode,
 } from './providerFilePolicy.js';
-export { cleanupProviderFilesForSession } from './runtime/runtimeRegistry.js';
 export type { IProviderConfig } from './types/IProviderConfig.js';
 export type {
   ProviderTelemetryContext,
@@ -152,8 +154,21 @@ export { LOGICAL_REQUEST_ID_KEY } from './logging/attemptLifecycle.js';
 // Callers thread a raw token-delta sink so caller-side timing consumers
 // observe raw generation deltas.
 export { RAW_TOKEN_DELTA_SINK_KEY } from './logging/attemptLifecycle.js';
+export {
+  DUMP_ATTEMPT_CONTEXT_KEY,
+  readDumpAttemptContext,
+  type DumpAttemptContext,
+  type DumpAttemptOutcome,
+} from './utils/dumpAttemptContext.js';
+export { DumpRetentionCoordinator } from './utils/dump-retention.js';
 
 // --- Provider utilities ---
+export {
+  REFUSAL_AUDIT_TIMING_KEY,
+  readRefusalAuditTiming,
+  observeFirstResponseByte,
+  type RefusalAuditTiming,
+} from './utils/refusalAuditTiming.js';
 export {
   fetchApiKeyQuota,
   detectApiKeyProvider,
@@ -165,6 +180,15 @@ export {
 // --- Usage info ---
 export * from './anthropic/usageInfo.js';
 export { formatAllUsagePeriods } from './anthropic/usageInfo.js';
+export {
+  AntigravityQuotaBucketSchema,
+  AntigravityQuotaGroupSchema,
+  AntigravityQuotaSummarySchema,
+  type AntigravityQuotaSummary,
+  ANTIGRAVITY_USER_AGENT,
+  fetchAntigravityUsage,
+  formatAntigravityUsage,
+} from './antigravity/usageInfo.js';
 export * from './openai/codexUsageInfo.js';
 export {
   CodexUsageInfoSchema,

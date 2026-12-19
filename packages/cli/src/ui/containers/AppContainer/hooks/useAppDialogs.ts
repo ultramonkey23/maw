@@ -3,15 +3,37 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {
+  type GetActiveModelNameOperation,
+  type GetActiveProfileNameOperation,
+  type GetActiveProviderNameOperation,
+  type GetLoadBalancerStatsOperation,
+  type ListAvailableModelsOperation,
+  type ListProvidersOperation,
+  type ListSavedProfilesOperation,
+  type LoadProfileByNameOperation,
+  type ProviderStatusOperation,
+  type SaveProfileSnapshotOperation,
+  type SetActiveModelOperation,
+  type SetDefaultProfileNameOperation,
+  type SetProviderOperation,
+  type UpdateActiveProviderApiKeyOperation,
+} from '../../../contexts/RuntimeContext.js';
 
+import type { ModelTrackingRuntime } from './useModelTracking.js';
 import { selectDialogOpen } from '../../../stores/dialog/dialogStore.js';
-import type { SlashCommandRuntime } from '../../../cliUiRuntime.js';
 import type React from 'react';
 import type { AppAction } from '../../../reducers/appReducer.js';
 import { useCallback, useEffect, useMemo } from 'react';
+import type { bindPolicyRulesReader } from '../../../hooks/policyRulesReaderHost.js';
+import { useSubagentDialogCommands } from '../../../hooks/useSubagentDialogCommands.js';
 import { useThemeCommand } from '../../../hooks/useThemeCommand.js';
 import { useAuthCommand } from '../../../hooks/useAuthCommand.js';
-import { useFolderTrust } from '../../../hooks/useFolderTrust.js';
+import {
+  useFolderTrust,
+  type FolderTrustRuntime,
+} from '../../../hooks/useFolderTrust.js';
+import { useOAuthControl } from '../../../contexts/OAuthControlContext.js';
 import { useWelcomeOnboarding } from '../../../hooks/useWelcomeOnboarding.js';
 import type { UseWelcomeOnboardingReturn } from '../../../hooks/useWelcomeOnboarding.js';
 import { useEditorSettings } from '../../../hooks/useEditorSettings.js';
@@ -21,6 +43,11 @@ import { useProviderDialog } from '../../../hooks/useProviderDialog.js';
 import { useLoadProfileDialog } from '../../../hooks/useLoadProfileDialog.js';
 import { useCreateProfileDialog } from '../../../hooks/useCreateProfileDialog.js';
 import { useProfileManagement } from '../../../hooks/useProfileManagement.js';
+import {
+  bindModelSwitchRecording,
+  dialogProviderSwitchRecorder,
+  type ProviderSwitchRecorder,
+} from '../../../utils/recordActiveProviderSwitch.js';
 import { useToolsDialog } from '../../../hooks/useToolsDialog.js';
 import { useWorkspaceMigration } from '../../../hooks/useWorkspaceMigration.js';
 import { useDisplayPreferences } from './useDisplayPreferences.js';
@@ -30,12 +57,10 @@ import { useQueueErrorTimeout } from './useQueueErrorTimeout.js';
 import { useModelRuntimeSync } from './useModelRuntimeSync.js';
 import { useAppEventHandlers } from './useAppEventHandlers.js';
 import { resolveModelIdentity } from '../../../utils/modelIdentity.js';
-import type { useRuntimeApi } from '../../../contexts/RuntimeContext.js';
 import type {
   IdeInfo,
   RecordingIntegration,
 } from '@vybestack/llxprt-code-core';
-import type { Agent } from '@vybestack/llxprt-code-agents';
 import type { LoadedSettings } from '../../../../config/settings.js';
 import type { ConsoleMessageItem } from '../../../types.js';
 import type { DialogStore } from '../../../stores/dialog/dialogStore.js';
@@ -50,9 +75,40 @@ import { useStoreSelector } from '../../../stores/useStoreSelector.js';
 
 const QUEUE_ERROR_DISPLAY_DURATION_MS = 3000;
 
+/**
+ * Runtime reads the dialog layer makes: the context-limit override, the
+ * disabled-tools ephemeral setting, the screen-reader flag, the model identity
+ * the footer mirrors, and folder trust for the trust dialog.
+ */
+export type AppDialogsRuntime = FolderTrustRuntime &
+  ModelTrackingRuntime & {
+    getModel(): string;
+
+    getEphemeralSetting(key: string): unknown;
+    getEphemeralSettings(): Readonly<Record<string, unknown>>;
+    setEphemeralSetting(key: string, value: unknown): void;
+    getScreenReader(): boolean;
+    subscribeModelSelection(listener: () => void): () => void;
+  };
+
 export interface AppDialogsParams {
-  config: SlashCommandRuntime;
-  agent: Agent;
+  readIdeContext: Parameters<typeof useIdeContextBridge>[0]['readIdeContext'];
+  subscribeIdeContext: Parameters<
+    typeof useIdeContextBridge
+  >[0]['subscribeIdeContext'];
+  config: AppDialogsRuntime;
+  recordRecordingEvent: NonNullable<
+    Parameters<typeof bindModelSwitchRecording>[1]
+  >;
+  switchProviderAfterAuth: Parameters<
+    typeof useWelcomeOnboarding
+  >[0]['switchProviderAfterAuth'];
+  listTools: Parameters<typeof useToolsDialog>[0]['listTools'];
+  generatePrompt: (description: string) => Promise<string>;
+  readPolicyRules: ReturnType<typeof bindPolicyRulesReader>;
+  subagentDefinitions: Parameters<typeof useSubagentDialogCommands>[0];
+  subagentWrites: Parameters<typeof useSubagentDialogCommands>[1];
+  profileDefinitions: Parameters<typeof useSubagentDialogCommands>[2];
   settings: LoadedSettings;
   store: DialogStore;
   dialogs: DialogOpeners;
@@ -72,8 +128,22 @@ export interface AppDialogsParams {
   appDispatch: React.Dispatch<AppAction>;
   handleNewMessage: (message: ConsoleMessageItem) => void;
   recordingIntegration?: RecordingIntegration;
-  recordingIntegrationRef: React.MutableRefObject<RecordingIntegration | null>;
-  runtime: ReturnType<typeof useRuntimeApi>;
+  recordingOwner?: 'agent' | 'raw';
+  recordingIntegrationRef?: React.MutableRefObject<RecordingIntegration | null>;
+  getActiveModelName: GetActiveModelNameOperation;
+  getActiveProfileName: GetActiveProfileNameOperation;
+  getActiveProviderName: GetActiveProviderNameOperation;
+  getLoadBalancerStats: GetLoadBalancerStatsOperation;
+  listAvailableModels: ListAvailableModelsOperation;
+  listProviders: ListProvidersOperation;
+  listSavedProfiles: ListSavedProfilesOperation;
+  loadProfileByName: LoadProfileByNameOperation;
+  providerStatus: ProviderStatusOperation;
+  saveProfileSnapshot: SaveProfileSnapshotOperation;
+  setActiveModel: SetActiveModelOperation;
+  setDefaultProfileName: SetDefaultProfileNameOperation;
+  setProvider: SetProviderOperation;
+  updateActiveProviderApiKey: UpdateActiveProviderApiKeyOperation;
   suppressStartupWelcome?: boolean;
   /** IDE nudge visibility + identity from bootstrap; open state lives in DialogStore. */
   shouldShowIdePrompt: boolean | null | undefined;
@@ -121,7 +191,11 @@ function useDialogsCore(
   }, [config, settingsStore]);
   const displayPrefs = useDisplayPreferences(p.terminalStore, settingsStore);
   const workspace = useWorkspaceMigration(settings, dialogs);
-  useIdeContextBridge({ setIdeContextState: st.setIdeContextState });
+  useIdeContextBridge({
+    readIdeContext: p.readIdeContext,
+    subscribeIdeContext: p.subscribeIdeContext,
+    setIdeContextState: st.setIdeContextState,
+  });
   const errorCount = useMemo(
     () =>
       consoleMessages
@@ -152,6 +226,22 @@ function useQueueErrorTimeoutWiring(
   });
 }
 
+function useProviderDialogRecording(
+  recordRecordingEvent: AppDialogsParams['recordRecordingEvent'],
+  recordingOwner: 'agent' | 'raw' | undefined,
+  recordingIntegration: RecordingIntegration | undefined,
+) {
+  return useMemo(
+    () =>
+      bindModelSwitchRecording(
+        recordingOwner,
+        recordRecordingEvent,
+        recordingIntegration,
+      ),
+    [recordRecordingEvent, recordingOwner, recordingIntegration],
+  );
+}
+
 function useDialogsAuthProviders(
   p: AppDialogsParams,
   st: ReturnType<typeof useDialogsStoreState>,
@@ -162,17 +252,12 @@ function useDialogsAuthProviders(
   contextLimit: number | undefined,
   setContextLimit: (limit: number | undefined) => void,
 ) {
-  const {
-    config,
-    settings,
-    handleNewMessage,
-    recordingIntegration,
-    runtime,
-    store,
-    dialogs,
-  } = p;
+  const { getActiveProviderName, listProviders, setProvider, store, dialogs } =
+    p;
   const { addItem } = p.turnStore.commands;
   const auth = useAuthCommand(dialogs, st.setAuthError);
+  const oauthControl = useOAuthControl();
+  const oauth = oauthControl.isAvailable() ? oauthControl : undefined;
   const isOAuthCodeDialogOpen = useStoreSelector(store.store, (state) =>
     selectDialogOpen(state, 'oauthCode'),
   );
@@ -180,35 +265,46 @@ function useDialogsAuthProviders(
     appDispatch: p.appDispatch,
     dialogs,
     isOAuthCodeDialogOpen,
-    getActiveProviderName: runtime.getActiveProviderName,
+    getActiveProviderName,
+    oauth,
     setAuthError: st.setAuthError,
   });
   const editor = useEditorSettings(
-    settings,
+    p.settings,
     dialogs,
     addItem,
     p.settingsStore.commands.setEditorError,
   );
-  const addMessage = useDialogHistoryMessage(p.turnStore);
   const provider = useProviderDialog({
-    addMessage,
-    dialogs,
-    recordingIntegration,
+    addMessage: useDialogHistoryMessage(p.turnStore),
+    listProviders,
+    getActiveProviderName,
+    setProvider,
+    getActiveModelName: p.getActiveModelName,
+    recordProviderSwitch: useProviderDialogRecording(
+      p.recordRecordingEvent,
+      p.recordingOwner,
+      p.recordingIntegration,
+    ),
+    openProviderDialog: useCallback(() => dialogs.provider.open({}), [dialogs]),
+    closeProviderDialog: dialogs.provider.close,
   });
-  useModelRuntimeSync({
-    config,
+  useDialogModelSync(
+    p.config,
     currentModel,
     setCurrentModel,
     currentModelLabel,
     setCurrentModelLabel,
-    getActiveModelName: runtime.getActiveModelName,
-    getActiveProviderName: runtime.getActiveProviderName,
-    resolveModelDisplayLabel: () => resolveModelIdentity(runtime),
+    p.getActiveModelName,
+    getActiveProviderName,
+    p.providerStatus,
+    p.getActiveProfileName,
+    p.getLoadBalancerStats,
     contextLimit,
     setContextLimit,
-  });
+  );
   useAppEventHandlers({
-    handleNewMessage,
+    handleNewMessage: p.handleNewMessage,
     setShowErrorDetails: p.terminalStore.commands.setShowErrorDetails,
     setConstrainHeight: p.terminalStore.commands.setConstrainHeight,
   });
@@ -225,6 +321,30 @@ function useDialogsAuthProviders(
   };
 }
 
+function useDialogsWelcome(
+  p: AppDialogsParams,
+  isFolderTrustComplete: boolean,
+) {
+  const { settings } = p;
+  const oauthControl = useOAuthControl();
+  return useWelcomeOnboarding({
+    settings,
+    isFolderTrustComplete,
+    listProviders: p.listProviders,
+    listAvailableModels: p.listAvailableModels,
+    setActiveModel: p.setActiveModel,
+    readProviderStatus: p.providerStatus,
+    listSavedProfiles: p.listSavedProfiles,
+    saveProfileSnapshot: p.saveProfileSnapshot,
+    setDefaultProfileName: p.setDefaultProfileName,
+    loadProfileByName: p.loadProfileByName,
+    switchProviderAfterAuth: p.switchProviderAfterAuth,
+    updateActiveProviderApiKey: p.updateActiveProviderApiKey,
+    authenticate: oauthControl.authenticate,
+    suppressStartup: p.suppressStartupWelcome === true,
+  });
+}
+
 function useDialogsAuth(
   p: AppDialogsParams,
   st: ReturnType<typeof useDialogsStoreState>,
@@ -235,28 +355,23 @@ function useDialogsAuth(
   contextLimit: number | undefined,
   setContextLimit: (limit: number | undefined) => void,
 ) {
-  const { config, settings, store, dialogs } = p;
+  const { store, dialogs } = p;
   const { addItem } = p.turnStore.commands;
   const theme = useThemeCommand(
-    settings,
+    p.settings,
     dialogs,
     addItem,
     p.settingsStore.commands.setThemeError,
   );
   const folderTrust = useFolderTrust({
     settingsStore: p.settingsStore,
-    settings,
+    settings: p.settings,
     addItem,
-    config,
+    config: p.config,
     store,
     dialogs,
   });
-  const welcome = useWelcomeOnboarding({
-    settings,
-    isFolderTrustComplete: !folderTrust.isFolderTrustDialogOpen,
-    agent: p.agent,
-    suppressStartup: p.suppressStartupWelcome === true,
-  });
+  const welcome = useDialogsWelcome(p, !folderTrust.isFolderTrustDialogOpen);
   // The welcome dialog mirrors welcome.showWelcome in the DialogStore;
   // dismiss/resetAndReopen flip showWelcome and this effect follows.
   useEffect(() => {
@@ -325,22 +440,47 @@ function useDialogHistoryMessage(turnStore: TurnStore) {
 }
 
 function useDialogsProfiles(p: AppDialogsParams) {
-  const { config, agent, dialogs } = p;
+  const { config, recordRecordingEvent, dialogs } = p;
   const addMessage = useDialogHistoryMessage(p.turnStore);
+  const { recordingOwner, recordingIntegrationRef } = p;
+  const recorder = useMemo<ProviderSwitchRecorder>(
+    () =>
+      dialogProviderSwitchRecorder(
+        recordingOwner,
+        recordRecordingEvent,
+        recordingIntegrationRef,
+      ),
+    [recordRecordingEvent, recordingOwner, recordingIntegrationRef],
+  );
   const loadProfile = useLoadProfileDialog({
     addMessage,
     dialogs,
+    recorder,
   });
   const createProfile = useCreateProfileDialog({ dialogs });
   const profileMgmt = useProfileManagement({
     addMessage,
     dialogs,
+    recorder,
   });
   const toolsRaw = useToolsDialog({
     addMessage,
-    dialogs,
-    config,
-    agent,
+    listTools: p.listTools,
+    readDisabledTools: useCallback(
+      () => config.getEphemeralSettings()['tools.disabled'],
+      [config],
+    ),
+    writeDisabledTools: useCallback(
+      (names: string[]) => {
+        config.setEphemeralSetting('tools.disabled', names);
+      },
+      [config],
+    ),
+    openToolsDialog: useCallback(
+      (action: 'enable' | 'disable') => dialogs.tools.open({ action }),
+      [dialogs],
+    ),
+    closeToolsDialog: dialogs.tools.close,
   });
   const data: ProfileDialogsData = {
     profiles: loadProfile.profiles,
@@ -514,6 +654,28 @@ export function useAppDialogs(params: AppDialogsParams) {
     core.setContextLimit,
   );
   const profiles = useDialogsProfiles(params);
+  const {
+    recordRecordingEvent,
+    recordingOwner,
+    recordingIntegration,
+    generatePrompt,
+    readPolicyRules,
+  } = params;
+  const subagents = useSubagentDialogCommands(
+    params.subagentDefinitions,
+    params.subagentWrites,
+    params.profileDefinitions,
+    generatePrompt,
+  );
+  const recordModelSwitch = useMemo(
+    () =>
+      bindModelSwitchRecording(
+        recordingOwner,
+        recordRecordingEvent,
+        recordingIntegration,
+      ),
+    [recordRecordingEvent, recordingOwner, recordingIntegration],
+  );
   useDialogDataSync(
     params.settingsStore,
     auth.welcome,
@@ -526,6 +688,9 @@ export function useAppDialogs(params: AppDialogsParams) {
     // Input-surface commands (cross-hook command arguments)
     welcomeActions: auth.welcome.actions,
     triggerWelcomeAuth: auth.triggerWelcomeAuth,
+    recordModelSwitch,
+    ...subagents,
+    readPolicyRules,
     onWorkspaceMigrationDialogOpen: core.onWorkspaceMigrationDialogOpen,
     // Dialog domain handlers for the view command surface
     openThemeDialog: auth.openThemeDialog,
@@ -554,3 +719,36 @@ export function useAppDialogs(params: AppDialogsParams) {
 }
 
 export type AppDialogsResult = ReturnType<typeof useAppDialogs>;
+
+function useDialogModelSync(
+  config: AppDialogsParams['config'],
+  currentModel: string,
+  setCurrentModel: (model: string) => void,
+  currentModelLabel: string | undefined,
+  setCurrentModelLabel: (label: string | undefined) => void,
+  getActiveModelName: GetActiveModelNameOperation,
+  getActiveProviderName: GetActiveProviderNameOperation,
+  providerStatus: ProviderStatusOperation,
+  getActiveProfileName: GetActiveProfileNameOperation,
+  getLoadBalancerStats: GetLoadBalancerStatsOperation,
+  contextLimit: number | undefined,
+  setContextLimit: (limit: number | undefined) => void,
+) {
+  useModelRuntimeSync({
+    config,
+    currentModel,
+    setCurrentModel,
+    currentModelLabel,
+    setCurrentModelLabel,
+    getActiveModelName,
+    getActiveProviderName,
+    resolveModelDisplayLabel: () =>
+      resolveModelIdentity({
+        providerStatus,
+        getActiveProfileName,
+        getLoadBalancerStats,
+      }),
+    contextLimit,
+    setContextLimit,
+  });
+}

@@ -4,17 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  describe,
-  it,
-  expect,
-  beforeEach,
-  afterEach,
-  vi,
-  type Mock,
-} from 'bun:test';
+import { describe, it, expect, beforeEach, vi, type Mock } from 'bun:test';
 import { AnthropicOAuthProvider } from './anthropic-oauth-provider.js';
 import type { TokenStore } from '@vybestack/llxprt-code-core';
+import { OAuthUIBridge } from '@vybestack/llxprt-code-auth';
 
 // Mock the ClipboardService class - do this before importing it
 const realSecureBrowserLauncherModule = {
@@ -36,7 +29,6 @@ void vi.mock('./ClipboardService.js', () => ({
 import { ClipboardService } from './ClipboardService.js';
 
 // Register real runtime accessors via the bridge (no mock theater)
-import { oauthRuntimeBridge } from './runtime-accessor-bridge.js';
 
 // Mock the device flow implementation
 void vi.mock(
@@ -84,14 +76,6 @@ describe('AnthropicOAuthProvider', () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
-    // Register runtime accessors with defaults (getEphemeralSetting → undefined)
-    oauthRuntimeBridge.setAccessors({
-      getEphemeralSetting: () => undefined,
-      getProviderManager: () => undefined,
-      getRuntimeContext: () => undefined,
-      getCurrentProfileName: () => null,
-    });
-
     mockTokenStore = {
       getToken: vi.fn().mockResolvedValue(null),
       saveToken: vi.fn().mockResolvedValue(undefined),
@@ -107,7 +91,12 @@ describe('AnthropicOAuthProvider', () => {
 
     mockAddItem = vi.fn();
 
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     // Mock the pending auth promise to prevent hanging
     vi.spyOn(provider, 'waitForAuthCode').mockResolvedValue(
@@ -133,10 +122,6 @@ describe('AnthropicOAuthProvider', () => {
       'mock-auth-code#mock-state',
     );
 
-    // Mock the global object variables used by OAuth
-    (global as Record<string, unknown>).__oauth_provider = '';
-    (global as Record<string, unknown>).__oauth_needs_code = false;
-
     // Mock ClipboardService - make sure to clear any previous calls
     (
       ClipboardService.copyToClipboard as Mock<
@@ -145,16 +130,17 @@ describe('AnthropicOAuthProvider', () => {
     ).mockResolvedValue(undefined);
   });
 
-  afterEach(() => {
-    oauthRuntimeBridge.setAccessors(undefined);
-  });
-
   it('should call addItem with type "oauth_url" when initiating auth', async () => {
     // Reset mocks and clear the spy
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     // Mock the pending auth promise to prevent hanging - need to call submitAuthCode
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
@@ -189,7 +175,12 @@ describe('AnthropicOAuthProvider', () => {
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     // Mock the pending auth promise to prevent hanging - need to call submitAuthCode
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
@@ -216,7 +207,12 @@ describe('AnthropicOAuthProvider', () => {
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
       Promise.resolve('mock-auth-code#mock-state'),
@@ -236,7 +232,12 @@ describe('AnthropicOAuthProvider', () => {
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
       Promise.resolve('mock-auth-code#mock-state'),
@@ -262,7 +263,12 @@ describe('AnthropicOAuthProvider', () => {
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
       Promise.resolve('mock-auth-code#mock-state'),
@@ -288,7 +294,12 @@ describe('AnthropicOAuthProvider', () => {
     vi.clearAllMocks();
 
     // Re-initialize mocks (it seems the provider's addItem is getting lost)
-    provider = new AnthropicOAuthProvider(mockTokenStore, mockAddItem);
+    provider = new AnthropicOAuthProvider(
+      globalThis.fetch,
+      mockTokenStore,
+      mockAddItem,
+    );
+    provider.bindUIPort(new OAuthUIBridge());
 
     vi.spyOn(provider, 'waitForAuthCode').mockImplementation(async () =>
       Promise.resolve('mock-auth-code#mock-state'),
@@ -305,7 +316,11 @@ describe('AnthropicOAuthProvider', () => {
 
   it('throws when constructed without a TokenStore', () => {
     expect(
-      () => new AnthropicOAuthProvider(undefined as unknown as TokenStore),
+      () =>
+        new AnthropicOAuthProvider(
+          globalThis.fetch,
+          undefined as unknown as TokenStore,
+        ),
     ).toThrow(/TokenStore/);
   });
 

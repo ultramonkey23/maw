@@ -1,3 +1,5 @@
+import { installBorrowedConfigSettings } from './helpers/session-settings-owner-fixture.js';
+const fixtureOwnersBorrowedSettings = installBorrowedConfigSettings();
 /**
  * @license
  * Copyright 2025 Vybestack LLC
@@ -41,10 +43,18 @@ describe('LoadBalancingProvider Metrics Collection - Phase 5', () => {
   beforeEach(() => {
     {
       const settingsService = new SettingsService();
-      providerManager = new ProviderManager({
+      const config = createRuntimeConfigStub(settingsService);
+      providerManager = new ProviderManager(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
         settingsService,
-        config: createRuntimeConfigStub(settingsService),
-      });
+        config,
+        undefined,
+        undefined,
+        fixtureOwnersBorrowedSettings(config, settingsService),
+      );
     }
     config = {
       profileName: 'test-lb',
@@ -483,8 +493,6 @@ describe('LoadBalancingProvider Metrics Collection - Phase 5', () => {
       for await (const _chunk of gen1) {
         // consume
       }
-
-      lb.resetFailoverIndex();
 
       // Second request: backend1 now succeeds
       const gen2 = lb.generateChatCompletion({

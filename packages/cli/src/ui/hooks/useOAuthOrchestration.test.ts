@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { OAuthUIBridge } from '@vybestack/llxprt-code-auth';
 import { hasDialogRequest } from '../../__tests__/dialogStore.js';
 
 import { act } from 'react';
@@ -14,22 +15,15 @@ import { createDialogStore } from '../stores/dialog/dialogStore.js';
 import { createDialogOpeners } from '../stores/dialog/dialogOpeners.js';
 
 describe('useOAuthOrchestration', () => {
+  let outcomes: OAuthUIBridge;
+
   beforeEach(() => {
+    outcomes = new OAuthUIBridge();
     vi.useFakeTimers();
-    delete (global as { __oauth_needs_code?: boolean }).__oauth_needs_code;
-    delete (global as { __oauth_browser_auth_complete?: boolean })
-      .__oauth_browser_auth_complete;
-    delete (global as { __oauth_auth_complete?: boolean })
-      .__oauth_auth_complete;
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    delete (global as { __oauth_needs_code?: boolean }).__oauth_needs_code;
-    delete (global as { __oauth_browser_auth_complete?: boolean })
-      .__oauth_browser_auth_complete;
-    delete (global as { __oauth_auth_complete?: boolean })
-      .__oauth_auth_complete;
   });
 
   it('opens OAuth code dialog when a provider needs a manual code', () => {
@@ -41,22 +35,21 @@ describe('useOAuthOrchestration', () => {
     renderHook(() =>
       useOAuthOrchestration({
         appDispatch,
+        oauth: outcomes,
         dialogs,
         isOAuthCodeDialogOpen: false,
         setAuthError,
       }),
     );
 
-    (global as { __oauth_needs_code?: boolean }).__oauth_needs_code = true;
+    outcomes.requestCode('claudecode');
 
     act(() => {
       vi.advanceTimersByTime(100);
     });
 
     expect(hasDialogRequest(store, 'oauthCode')).toBe(true);
-    expect(
-      (global as { __oauth_needs_code?: boolean }).__oauth_needs_code,
-    ).toBe(false);
+    expect(outcomes.getCodeRequest().needsCode).toBe(false);
   });
 
   it('clears relogin state and closes auth dialogs when authentication completes', () => {
@@ -70,14 +63,14 @@ describe('useOAuthOrchestration', () => {
     renderHook(() =>
       useOAuthOrchestration({
         appDispatch,
+        oauth: outcomes,
         dialogs,
         isOAuthCodeDialogOpen: true,
         setAuthError,
       }),
     );
 
-    (global as { __oauth_auth_complete?: boolean }).__oauth_auth_complete =
-      true;
+    outcomes.completeAuth();
 
     act(() => {
       vi.advanceTimersByTime(100);
@@ -90,30 +83,28 @@ describe('useOAuthOrchestration', () => {
     });
     expect(hasDialogRequest(store, 'auth')).toBe(false);
     expect(hasDialogRequest(store, 'oauthCode')).toBe(false);
-    expect(
-      (global as { __oauth_auth_complete?: boolean }).__oauth_auth_complete,
-    ).toBe(false);
+    expect(outcomes.takeAuthOutcome().complete).toBe(false);
   });
 
-  it('does not clear relogin state for browser callback completion alone', () => {
+  it('closes the code dialog for dialog completion without changing relogin state', () => {
     const appDispatch = vi.fn();
     const setAuthError = vi.fn();
     const store = createDialogStore();
     const dialogs = createDialogOpeners(store);
     dialogs.oauthCode.open({});
+    outcomes.beginDialog('persisted-attempt', 'claudecode');
 
     renderHook(() =>
       useOAuthOrchestration({
         appDispatch,
+        oauth: outcomes,
         dialogs,
         isOAuthCodeDialogOpen: true,
         setAuthError,
       }),
     );
 
-    (
-      global as { __oauth_browser_auth_complete?: boolean }
-    ).__oauth_browser_auth_complete = true;
+    outcomes.settleDialog('persisted-attempt');
 
     act(() => {
       vi.advanceTimersByTime(100);
@@ -125,5 +116,116 @@ describe('useOAuthOrchestration', () => {
       type: 'SET_NEEDS_RELOGIN',
       payload: false,
     });
+  });
+  it('keeps terminal dialog failure separate from AuthDialog errors', () => {
+    const store = createDialogStore();
+    const dialogs = createDialogOpeners(store);
+    dialogs.oauthCode.open({});
+    const authErrors: Array<string | null> = [];
+    const { unmount } = renderHook(() =>
+      useOAuthOrchestration({
+        appDispatch: () => {},
+        oauth: outcomes,
+        dialogs,
+        isOAuthCodeDialogOpen: true,
+        setAuthError: (error) => {
+          authErrors.push(error);
+        },
+      }),
+    );
+    try {
+      outcomes.beginDialog('failed-attempt', 'claudecode');
+      outcomes.settleDialog(
+        'failed-attempt',
+        new Error('Synthetic persistence failure'),
+      );
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(hasDialogRequest(store, 'oauthCode')).toBe(true);
+      expect(authErrors).toHaveLength(0);
+      expect(outcomes.getDialog()?.status).toBe('failed');
+    } finally {
+      unmount();
+    }
+  });
+
+  it('shows each owner its own login outcome when two owners log in concurrently', () => {
+    const ownerA = new OAuthUIBridge();
+    const ownerB = new OAuthUIBridge();
+    const storeA = createDialogStore();
+    const storeB = createDialogStore();
+    const dialogsA = createDialogOpeners(storeA);
+    const dialogsB = createDialogOpeners(storeB);
+    dialogsA.auth.open({});
+    dialogsB.auth.open({});
+    const errorsA: Array<string | null> = [];
+    const errorsB: Array<string | null> = [];
+    const dispatchB = vi.fn();
+
+    renderHook(() =>
+      useOAuthOrchestration({
+        appDispatch: () => {},
+        oauth: ownerA,
+        dialogs: dialogsA,
+        isOAuthCodeDialogOpen: false,
+        setAuthError: (error) => {
+          errorsA.push(error);
+        },
+      }),
+    );
+    renderHook(() =>
+      useOAuthOrchestration({
+        appDispatch: dispatchB,
+        oauth: ownerB,
+        dialogs: dialogsB,
+        isOAuthCodeDialogOpen: false,
+        setAuthError: (error) => {
+          errorsB.push(error);
+        },
+      }),
+    );
+
+    ownerA.failAuth('owner A rejected the code');
+    ownerB.completeAuth();
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+
+    expect(errorsA).toStrictEqual(['owner A rejected the code']);
+    expect(errorsB).toStrictEqual([null]);
+    expect(hasDialogRequest(storeA, 'auth')).toBe(true);
+    expect(hasDialogRequest(storeB, 'auth')).toBe(false);
+    expect(dispatchB).toHaveBeenCalledWith({
+      type: 'SET_NEEDS_RELOGIN',
+      payload: false,
+    });
+  });
+
+  it('does not poll for outcomes when the root has no OAuth manager', () => {
+    const appDispatch = vi.fn();
+    const setAuthError = vi.fn();
+    const dialogs = createDialogOpeners(createDialogStore());
+
+    const { unmount } = renderHook(() =>
+      useOAuthOrchestration({
+        appDispatch,
+        oauth: undefined,
+        dialogs,
+        isOAuthCodeDialogOpen: false,
+        setAuthError,
+      }),
+    );
+    try {
+      expect(() => {
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+      }).not.toThrow();
+      expect(setAuthError).not.toHaveBeenCalled();
+      expect(appDispatch).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+    }
   });
 });

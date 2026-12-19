@@ -1,3 +1,5 @@
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import { createSessionPolicyFixture } from './__tests__/session-policy-fixture.js';
 /**
  * @license
  * Copyright 2025 Google LLC
@@ -9,8 +11,6 @@
  * Non-streaming scenarios live in chatSession.tokenSync.nonstream.test.ts.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'bun:test';
-import { ChatSession } from './chatSession.js';
 import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
 import {
   createAgentRuntimeState,
@@ -19,10 +19,13 @@ import {
 import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
+import { beforeEach, describe, expect, it, vi } from 'bun:test';
 import { createTokenSyncTestFixture } from './__tests__/helpers/tokenSyncTestFixture.js';
+import { ChatSession } from './chatSession.js';
+import { chatSessionPorts } from './chatSessionPorts.js';
 
 describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
   let chat: ChatSession;
@@ -102,9 +105,11 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -113,15 +118,36 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
 
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: 'What is 2+2?' }] },
@@ -181,9 +207,11 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -192,15 +220,36 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
 
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: 'Hi' }] },
@@ -260,9 +309,11 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -271,15 +322,36 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
 
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: 'Test' }] },
@@ -346,9 +418,11 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -357,15 +431,36 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
 
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: 'What is the weather?' }] },
@@ -393,6 +488,10 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
       });
 
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -401,10 +500,19 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
@@ -434,9 +542,19 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: '' }] },
@@ -475,6 +593,10 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
       expect(estimatedCountBeforeAI).toBeGreaterThan(0);
 
       const view = createAgentRuntimeContext({
+        ...createSessionPolicyFixture(
+          runtimeSetup.settingsService,
+          providerRuntimeSnapshot.runtimeId,
+        ),
         state: runtimeState,
         history: historyService,
         settings: {
@@ -483,10 +605,19 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
           preserveThreshold: 0.2,
           telemetry: { enabled: true, target: null },
         },
-        provider: createProviderAdapterFromManager(
-          mockConfig.getProviderManager(),
+        provider: createProviderAdapterFromManager({
+          ...runtimeSetup.providerManager,
+          getActiveProvider: () => providerManager.getActiveProvider(),
+        }),
+        telemetry: createTelemetryAdapter(
+          mockConfig,
+          RootTelemetry.prepare({
+            enabled: false,
+            sessionId: 'isolated-adapter-fixture',
+            maxBytes: 1024,
+            maxFiles: 1,
+          }),
         ),
-        telemetry: createTelemetryAdapterFromConfig(mockConfig),
         tools: createToolRegistryViewFromRegistry(),
         providerRuntime: providerRuntimeSnapshot,
       });
@@ -506,9 +637,19 @@ describe('ChatSession Token Count Sync - Streaming API Usage Metadata', () => {
         getActiveProvider: vi.fn(() => mockProvider),
       };
 
-      mockConfig.getProviderManager = vi.fn().mockReturnValue(providerManager);
-
-      chat = new ChatSession(view, mockContentGenerator, {}, []);
+      chat = new ChatSession(
+        chatSessionPorts(view),
+        mockConfig,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockContentGenerator,
+        {},
+        [],
+      );
 
       const stream = await chat.sendMessageStream(
         { message: [{ text: 'Test' }] },

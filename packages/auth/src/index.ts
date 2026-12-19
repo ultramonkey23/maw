@@ -22,16 +22,19 @@ export type {
   OAuthUICallback,
   OAuthInteractiveAuthOutcomeKind,
 } from './oauth-ui-events.js';
-export {
-  OAuthUIBridge,
-  oauthUIBridge,
-  OAUTH_UI_MAX_PENDING,
+export type {
+  OAuthAuthOutcome,
+  OAuthCodeRequest,
+  OAuthDialogAttempt,
+  OAuthProviderUIPort,
 } from './oauth-ui-bridge.js';
+export { OAuthUIBridge, OAUTH_UI_MAX_PENDING } from './oauth-ui-bridge.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 export type {
   OAuthToken,
   CodexOAuthToken,
+  CodexRefreshedToken,
   AuthStatus,
   BucketStats,
   DeviceCodeResponse,
@@ -50,7 +53,7 @@ export type {
   TokenStore,
   AuthLockStatus,
   AuthLockRecoveryResult,
-  ForceRecoverOptions,
+  AuthLockLease,
   LockSchemaClassification,
   LockStartTimeSource,
   TokenVisibility,
@@ -90,32 +93,15 @@ export type {
   CredentialResolutionErrorKind,
   CredentialResolutionErrorOptions,
   CredentialResolutionResult,
+  ResolvedBearer,
 } from './credential-resolution-error.js';
 
-export {
-  flushRuntimeAuthScope,
-  resolveProfileId,
-  buildCacheKey,
-  ensureRuntimeState,
-  recordCacheHit,
-  recordCacheMiss,
-  getValidCachedEntry,
-  registerSettingsSubscriptions,
-  invalidateMatchingEntries,
-  storeRuntimeScopedToken,
-  invalidateEntry,
-  invalidateProviderRuntimeCache,
-  runtimeScopedStates,
-} from './precedence.js';
+export { resolveProfileId } from './precedence.js';
 
 export type {
   AuthPrecedenceConfig,
   OAuthManager,
   OAuthTokenRequestMetadata,
-  RuntimeAuthScopeFlushResult,
-  RuntimeAuthScopeCacheEntrySummary,
-  RuntimeScopedAuthEntry,
-  RuntimeScopedState,
 } from './precedence.js';
 
 // ─── Device Flows ────────────────────────────────────────────────────────────

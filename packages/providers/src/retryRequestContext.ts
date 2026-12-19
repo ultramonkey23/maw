@@ -77,11 +77,6 @@ const EXPOSURE_STRENGTH: Readonly<Record<StreamExposure, number>> = {
   tool_call: 3,
 };
 
-const requestCommitStates = new WeakMap<
-  RetryRequestContext,
-  MutableRequestCommitState
->();
-
 /**
  * Structural seam through which any wrapper layer (guarded stream, load
  * balancer backend attempt, provider stream processor) reads or updates the
@@ -169,8 +164,8 @@ function resolveRequestCommitState(
 function requireRequestCommitState(
   context: RetryRequestContext,
 ): MutableRequestCommitState {
-  const state = requestCommitStates.get(context);
-  if (state === undefined) {
+  const state = getRequestMetadataContext(context.options);
+  if (!isMutableRequestCommitState(state)) {
     throw new TypeError('Unknown retry request context');
   }
   return state;
@@ -344,7 +339,6 @@ export function resolveRetryRequestContext(
   };
   const request = core as RetryRequestContext;
   attachRecoveryTrackingMembers(request, tracking);
-  requestCommitStates.set(request, commitState);
   return request;
 }
 
@@ -402,6 +396,27 @@ export function findRequestCommitState(
       record.terminalSeen = true;
     },
   };
+}
+
+/**
+ * The object every layer of one logical request shares: replays, nested
+ * retry owners and load-balancer delegates all resolve the same record, and a
+ * new request or tool continuation gets a new one. Per-request state that must
+ * survive replays but not leak into the next request is keyed by it.
+ */
+export function getRequestRecordKey(options: GenerateChatOptions): object {
+  return getRequestMetadataContext(options);
+}
+
+/**
+ * Options-only form of getRequestRecordKey: the shared request record, or
+ * undefined when the options never passed through a retry owner.
+ */
+export function findRequestRecordKey(
+  options: GenerateChatOptions,
+): object | undefined {
+  const record = options.metadata?.[RETRY_REQUEST_CONTEXT_KEY];
+  return isRecord(record) ? record : undefined;
 }
 
 /** Whether the shared request commit state is currently committed. */

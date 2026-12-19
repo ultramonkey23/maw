@@ -12,9 +12,9 @@ import {
   ProfileManager,
   SettingsService,
 } from '@vybestack/llxprt-code-settings';
-import { toolsCommand } from '../ui/commands/toolsCommand.js';
+import { createToolsCommand } from '../ui/commands/toolsCommand.js';
 import { createMockCommandContext } from '../__tests__/mockCommandContext.js';
-import type { Config } from '@vybestack/llxprt-code-core';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
 import { assertDefined } from '../__tests__/assertions.js';
 
 const PROFILE_NAME = 'dev-profile';
@@ -79,51 +79,49 @@ describe('tools governance integration', () => {
     const exported = await settings.exportForProfile();
     expect(exported.tools.disabled).toStrictEqual(['code-editor']);
 
+    const settingsOwner = new SessionSettingsOwner(settings);
     const registeredTools = [
       {
         name: 'file-reader',
         displayName: 'File Reader',
         description: 'Reads files',
+        source: 'builtin',
+        enabled: true,
         schema: {},
       },
       {
         name: 'code-editor',
         displayName: 'Code Editor',
         description: 'Edits files',
+        source: 'builtin',
+        enabled: true,
         schema: {},
       },
-    ];
-
-    // The command reads the tool list from the agent now, not from the config's
-    // tool registry.
-    const agentStub = {
-      tools: { list: () => registeredTools },
-    } as unknown as NonNullable<typeof context.services.agent>;
-
-    const configStub = {
-      getToolRegistry: () => ({ getAllTools: () => registeredTools }),
-      getSettingsService: () => settings,
-      getEphemeralSetting: (key: string) => settings.get(key),
-      getEphemeralSettings: () => settings.getAllGlobalSettings(),
-      setEphemeralSetting: (key: string, value: unknown) =>
-        settings.set(key, value),
-    } as unknown as Config;
+    ] as const;
 
     const uiAddItem = vi.fn();
-    const context = createMockCommandContext({
-      services: { config: configStub, agent: agentStub },
-      ui: { addItem: uiAddItem },
-    });
+    const command = createToolsCommand(
+      {
+        listTools: () => registeredTools,
+        readSetting: (key) => settingsOwner.readNamedParameter(key),
+        writeSetting: (key, value) =>
+          settingsOwner.writeUserParameter(key, value),
+        refreshToolSchema: async () => {},
+      },
+      uiAddItem,
+    );
 
-    assertDefined(toolsCommand.action);
+    assertDefined(command.action);
+    const context = createMockCommandContext();
 
-    await toolsCommand.action(context, 'list');
+    await command.action(context, 'list');
 
     const listMessage = uiAddItem.mock.calls[0][0].text;
     expect(listMessage).toContain('File Reader [enabled]');
     expect(listMessage).toContain('Code Editor [disabled]');
 
-    await toolsCommand.action(context, 'enable code-editor');
+    await command.action(context, 'enable code-editor');
     expect(settings.get('tools.disabled')).toStrictEqual([]);
+    await settingsOwner.dispose();
   });
 });

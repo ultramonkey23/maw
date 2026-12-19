@@ -1,8 +1,10 @@
+import { detectFromProviderConfig } from '@vybestack/llxprt-code-agents';
 /**
  * @license
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
 import {
   vi,
@@ -13,37 +15,41 @@ import {
   afterEach,
   setSystemTime,
 } from 'bun:test';
-import { statsCommand } from './statsCommand.js';
-import { type CommandContext } from './types.js';
+import { registerStatsCommand } from '../../__tests__/stats-command-test-owner.js';
+
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
 import { MessageType } from '../types.js';
 
-const getCliOAuthManagerMock = vi.fn();
 const getEphemeralSettingMock = vi.fn();
 const getActiveProviderNameMock = vi.fn();
-const getCliProviderManagerMock = vi.fn();
-
-void vi.mock('../contexts/RuntimeContext.js', () => ({
-  getRuntimeApi: () => ({
-    getCliOAuthManager: getCliOAuthManagerMock,
-    getEphemeralSetting: getEphemeralSettingMock,
-    getActiveProviderName: getActiveProviderNameMock,
-    getCliProviderManager: getCliProviderManagerMock,
-  }),
-}));
+const providerManagerMock = vi.fn();
 
 describe('statsCommand null sessionStartTime guard', () => {
-  let mockContext: CommandContext;
+  let mockContext: CommandOwnerFixture;
 
   beforeEach(() => {
     vi.useFakeTimers();
     setSystemTime(new Date('2025-07-14T10:00:30.000Z'));
 
-    mockContext = createMockCommandContext();
-    getCliOAuthManagerMock.mockReset();
+    mockContext = createMockCommandContext({
+      runtimeApi: {
+        fetch: (
+          input: RequestInfo | URL,
+          init?: RequestInit,
+        ): Promise<Response> => globalThis.fetch(input, init),
+        getEphemeralSetting: getEphemeralSettingMock,
+        getActiveProviderName: getActiveProviderNameMock,
+        detectProviderQuota: (name: string) => {
+          const provider = providerManagerMock()?.getProviderByName(name);
+          return provider === undefined
+            ? undefined
+            : detectFromProviderConfig(provider);
+        },
+      },
+    });
     getEphemeralSettingMock.mockReset();
     getActiveProviderNameMock.mockReset();
-    getCliProviderManagerMock.mockReset();
+    providerManagerMock.mockReset();
     getEphemeralSettingMock.mockReturnValue(undefined);
   });
 
@@ -54,7 +60,7 @@ describe('statsCommand null sessionStartTime guard', () => {
   it('should show an error when sessionStartTime is null', async () => {
     mockContext.session.stats.sessionStartTime = null as unknown as Date;
 
-    await statsCommand.action!(mockContext, '');
+    await registerStatsCommand(mockContext).action!(mockContext, '');
 
     expect(mockContext.ui.addItem).toHaveBeenCalledWith(
       {
@@ -68,7 +74,7 @@ describe('statsCommand null sessionStartTime guard', () => {
   it('should show an error when sessionStartTime is undefined', async () => {
     mockContext.session.stats.sessionStartTime = undefined as unknown as Date;
 
-    await statsCommand.action!(mockContext, '');
+    await registerStatsCommand(mockContext).action!(mockContext, '');
 
     expect(mockContext.ui.addItem).toHaveBeenCalledWith(
       {

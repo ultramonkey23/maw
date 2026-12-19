@@ -25,7 +25,9 @@ function createDeps(
   overrides: Partial<PrepareQueryDeps> = {},
 ): PrepareQueryDeps {
   return {
-    runtime: createStreamRuntimeForTest({ getModel: () => 'test-model' }),
+    atCommandConfig: createStreamRuntimeForTest({
+      getModel: () => 'test-model',
+    }).files,
     logUserPrompt: vi.fn(),
     addItem: vi.fn(),
     onDebugMessage: vi.fn(),
@@ -39,6 +41,10 @@ function createDeps(
     shellModeActive: false,
     scheduleToolCalls: vi.fn(),
     getToolHandle: () => undefined,
+    findResource: () => undefined,
+    readResource: async () => {
+      throw new Error('No resource transport in this fixture');
+    },
     ...overrides,
   };
 }

@@ -8,15 +8,34 @@
  * path.relative again.
  */
 
+import { installTestWorkspaceFilesystem } from '@vybestack/llxprt-code-test-utils/core/config.js';
+const createFilesystem = installTestWorkspaceFilesystem();
+
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import * as fs from 'fs/promises';
+import * as fsSync from 'node:fs';
 import * as path from 'path';
 import * as os from 'os';
 
 import { ZedPathResolver } from './zed-path-resolver.js';
-import type { Config, ContentBlock } from '@vybestack/llxprt-code-core';
+import type { ContentBlock } from '@vybestack/llxprt-code-core';
 
 describe('ZedPathResolver - recursive glob search', () => {
+  function createResolver(
+    config: ReturnType<typeof buildConfig>,
+    debug: (message: string) => void,
+  ): ZedPathResolver {
+    return new ZedPathResolver(
+      () => config.getFileFilteringOptions(),
+      () => config.getTargetDir(),
+      () => config.getEnableRecursiveFileSearch(),
+      (path) => config.readTextFile(path),
+      (path, options) => config.ignore.shouldIgnoreFile(path, options),
+      () => config.ignore.getCoreIgnorePatterns(),
+      debug,
+    );
+  }
+
   let tmpDir: string;
 
   beforeEach(async () => {
@@ -29,26 +48,87 @@ describe('ZedPathResolver - recursive glob search', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  function buildConfig(targetDir: string): Config {
+  function buildConfig(targetDir: string) {
+    const root = createFilesystem({ targetDir, isTrusted: () => true });
+    fsSync.writeFileSync(
+      path.join(targetDir, '.llxprtignore'),
+      'ignored-target-file.ts\naaa/\n',
+    );
     return {
       getTargetDir: () => targetDir,
-      getFileService: () => ({
-        shouldIgnoreFile: (filePath: string) =>
-          filePath.includes('ignored-target-file.ts'),
-      }),
+      ignore: root.ignore,
       getFileFilteringOptions: () => ({
         respectGitIgnore: true,
         respectLlxprtIgnore: true,
       }),
       getEnableRecursiveFileSearch: () => true,
-      getFileExclusions: () => ({
-        getCoreIgnorePatterns: () => ['node_modules/**'],
-      }),
-      getFileSystemService: () => ({
-        readTextFile: async (filePath: string) => fs.readFile(filePath, 'utf8'),
-      }),
-    } as unknown as Config;
+      readTextFile: root.files.readTextFile,
+    };
   }
+
+  for (const reference of ['needle.ts', 'src']) {
+    it(`propagates ignore-reader failures while resolving ${reference}`, async () => {
+      await fs.mkdir(path.join(tmpDir, 'src'));
+      await fs.writeFile(path.join(tmpDir, 'src', 'needle.ts'), 'visible');
+      const config = buildConfig(tmpDir);
+      const failure = Object.assign(new Error('ignore reader unavailable'), {
+        code: 'EACCES',
+      });
+      const resolver = createResolver(
+        {
+          ...config,
+          ignore: {
+            ...config.ignore,
+            shouldIgnoreFile: config.ignore.shouldIgnoreFile.bind(
+              config.ignore,
+            ),
+            getCoreIgnorePatterns: () => {
+              throw failure;
+            },
+          },
+        },
+        () => {},
+      );
+      await expect(
+        resolver.resolvePrompt(
+          [
+            {
+              type: 'resource_link',
+              uri: `file://${reference}`,
+              name: reference,
+            },
+          ],
+          new AbortController().signal,
+        ),
+      ).rejects.toBe(failure);
+    });
+  }
+
+  it('searches without ignore patterns when their file is absent', async () => {
+    await fs.mkdir(path.join(tmpDir, 'src'));
+    await fs.writeFile(path.join(tmpDir, 'src', 'needle.ts'), 'visible');
+    const config = buildConfig(tmpDir);
+    const resolver = createResolver(
+      {
+        ...config,
+        ignore: {
+          ...config.ignore,
+          shouldIgnoreFile: config.ignore.shouldIgnoreFile.bind(config.ignore),
+          getCoreIgnorePatterns: () => {
+            throw Object.assign(new Error('absent ignore file'), {
+              code: 'ENOENT',
+            });
+          },
+        },
+      },
+      () => {},
+    );
+    const parts = await resolver.resolvePrompt(
+      [{ type: 'resource_link', uri: 'file://needle.ts', name: 'needle.ts' }],
+      new AbortController().signal,
+    );
+    expect(parts).toContainEqual({ type: 'text', text: 'visible' });
+  });
 
   it('returns a valid relative path for a deeply nested glob match', async () => {
     // Create a nested file that does not exist at the root.
@@ -56,8 +136,7 @@ describe('ZedPathResolver - recursive glob search', () => {
     await fs.mkdir(nestedDir, { recursive: true });
     const fileName = 'target-file.ts';
     await fs.writeFile(path.join(nestedDir, fileName), 'export const x = 1;');
-
-    const resolver = new ZedPathResolver(buildConfig(tmpDir), () => {});
+    const resolver = createResolver(buildConfig(tmpDir), () => {});
 
     const parts = await resolver.resolvePrompt(
       [
@@ -91,7 +170,7 @@ describe('ZedPathResolver - recursive glob search', () => {
       'ignored',
     );
 
-    const resolver = new ZedPathResolver(buildConfig(tmpDir), () => {});
+    const resolver = createResolver(buildConfig(tmpDir), () => {});
 
     const parts = await resolver.resolvePrompt(
       [
@@ -123,12 +202,8 @@ describe('ZedPathResolver - recursive glob search', () => {
     await fs.writeFile(path.join(visibleDir, fileName), 'visible');
     const config = {
       ...buildConfig(tmpDir),
-      getFileService: () => ({
-        shouldIgnoreFile: (filePath: string) =>
-          filePath.replace(/\\/g, '/').startsWith('aaa/'),
-      }),
-    } as unknown as Config;
-    const resolver = new ZedPathResolver(config, () => {});
+    };
+    const resolver = createResolver(config, () => {});
 
     const parts = await resolver.resolvePrompt(
       [
@@ -164,7 +239,7 @@ describe('ZedPathResolver - recursive glob search', () => {
       'ignored',
     );
 
-    const resolver = new ZedPathResolver(buildConfig(tmpDir), () => {});
+    const resolver = createResolver(buildConfig(tmpDir), () => {});
 
     const parts = await resolver.resolvePrompt(
       [
@@ -197,7 +272,7 @@ describe('ZedPathResolver - recursive glob search', () => {
     await fs.writeFile(path.join(sourceDir, 'file2.ts'), 'brace-a');
     await fs.writeFile(path.join(sourceDir, 'file3.ts'), 'brace-b');
 
-    const resolver = new ZedPathResolver(buildConfig(tmpDir), () => {});
+    const resolver = createResolver(buildConfig(tmpDir), () => {});
 
     const parts = await resolver.resolvePrompt(
       [

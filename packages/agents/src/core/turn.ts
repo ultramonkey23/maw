@@ -27,19 +27,22 @@ import {
 import { reportError } from '@vybestack/llxprt-code-core/utils/errorReporting.js';
 import {
   UnauthorizedError,
+  getErrorMessage,
   toFriendlyError,
 } from '@vybestack/llxprt-code-core/utils/errors.js';
-import {
-  normalizeToolName,
-  canonicalizeToolName,
-} from '@vybestack/llxprt-code-tools';
+import { normalizeToolName } from '@vybestack/llxprt-code-tools';
 import type { ChatSession } from './chatSession.js';
+import { filterHookRestrictedBlocks } from './hookToolRestrictions.js';
+import type { AdmittedModelParameters } from '@vybestack/llxprt-code-core/runtime/admittedModelParameters.js';
+import type { AgentChatRecordingExecution } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import {
   InvalidStreamError,
   StreamEventType,
   type StreamEvent,
 } from './chatSession.js';
 import { closeIteratorBounded } from './iteratorCleanup.js';
+import { LogicalSend } from './logicalSend.js';
+import { openResponseStreamIterator } from './turnResponseStream.js';
 import {
   TurnDebugResponses,
   MAX_DEBUG_RESPONSE_CHUNKS,
@@ -54,12 +57,12 @@ import {
   resolveStreamIdleTimeoutMsSource,
   resolveStreamFirstResponseTimeoutMsSource,
   DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  abortForStreamTimeout,
   type StreamLivenessListener,
 } from '@vybestack/llxprt-code-core/utils/streamIdleTimeout.js';
 import {
   createStreamWatchdog,
   type StreamWatchdog,
-  type StreamWatchdogFire,
 } from '@vybestack/llxprt-code-core/utils/streamWatchdog.js';
 import {
   buildStructuredError,
@@ -67,6 +70,11 @@ import {
   safeJsonStringify,
 } from './turnJsonUtils.js';
 import { buildCitationEvent } from './turnCitations.js';
+import {
+  resolveTimeoutRetryPolicy,
+  retryOnStreamTimeout,
+  type IdleFlag,
+} from './turnTimeoutRetry.js';
 import { buildErrorReportContext } from './turnErrorReportContext.js';
 import {
   beginWatchdogBoundedAcquisition,
@@ -89,39 +97,6 @@ type TurnRequest = string | object | readonly unknown[];
 /** @deprecated Use DEFAULT_STREAM_IDLE_TIMEOUT_MS from streamIdleTimeout.js instead */
 export const TURN_STREAM_IDLE_TIMEOUT_MS = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 
-interface IdleFlag {
-  timedOut: boolean;
-  fire: StreamWatchdogFire | undefined;
-  livenessObserved: boolean;
-}
-
-/**
- * Filters ContentBlocks by hook-restricted allowed tool names.
- * Tool-call and tool-response blocks are kept only if their tool name is in
- * the allowed set; other block types (text, thinking, media, code) always pass.
- *
- * @issue #2348 — replaces the Part[]-based filterHookRestrictedParts for the
- * block-shaped pipeline.
- */
-function filterBlocksByAllowedTools(
-  blocks: ContentBlock[],
-  allowedToolNames: string[] | undefined,
-): ContentBlock[] {
-  if (allowedToolNames === undefined) {
-    return [...blocks];
-  }
-  const allowed = new Set(allowedToolNames.map(canonicalizeToolName));
-  return blocks.filter((block) => {
-    if (block.type === 'tool_call') {
-      return allowed.has(canonicalizeToolName(block.name));
-    }
-    if (block.type === 'tool_response') {
-      return allowed.has(canonicalizeToolName(block.toolName));
-    }
-    return true;
-  });
-}
-
 /**
  * Options object for {@link Turn.emitFinishReason}. Encapsulates the data
  * needed to emit a Finished event, including the raw provider stop reason
@@ -136,6 +111,7 @@ interface EmitFinishReasonOptions {
   traceId: string | undefined;
   cumulativeOutcome: ResponseOutcome;
   stopReason: string | undefined;
+  stopDetails: ModelStreamChunk['stopDetails'];
 }
 
 // Re-export types that consumers need from this module
@@ -165,6 +141,7 @@ export type {
   ServerCitationEvent,
   ServerRetryEvent,
   ServerInvalidStreamEvent,
+  ServerAttemptBoundaryEvent,
   ServerAgentExecutionStoppedEvent,
   ServerAgentExecutionBlockedEvent,
   ServerContextWindowWillOverflowEvent,
@@ -187,6 +164,8 @@ export class Turn {
   readonly pendingToolCalls: ToolCallRequestInfo[];
   private readonly debugResponses = new TurnDebugResponses();
   finishReason: CanonicalFinishReason | undefined;
+  /** The request `run` is sending, shared by the attempts it makes. */
+  private logicalSend: LogicalSend | undefined;
   private logger: DebugLogger;
 
   constructor(
@@ -194,6 +173,8 @@ export class Turn {
     private readonly prompt_id: string,
     private readonly agentId: string = DEFAULT_AGENT_ID,
     private readonly providerName: string = 'backend',
+    private readonly recordingExecution?: AgentChatRecordingExecution,
+    private readonly hookOwner?: AgentChatRecordingExecution['hookOwner'],
   ) {
     this.pendingToolCalls = [];
     this.finishReason = undefined;
@@ -212,6 +193,7 @@ export class Turn {
       traceId,
       cumulativeOutcome: outcome,
       stopReason,
+      stopDetails,
     } = opts;
     this.logger.debug(() => `[stream:turn] emitting Finished event`, {
       finishReason,
@@ -240,6 +222,7 @@ export class Turn {
         ...(stopReason !== undefined && stopReason !== ''
           ? { stopReason }
           : {}),
+        ...(stopDetails === undefined ? {} : { stopDetails }),
       },
     };
   }
@@ -265,7 +248,7 @@ export class Turn {
     traceId: string | undefined,
     cumulativeOutcome: ResponseOutcome,
   ): Generator<ServerAgentStreamEvent> {
-    const allowedBlocks = filterBlocksByAllowedTools(
+    const allowedBlocks = filterHookRestrictedBlocks(
       chunk.content.blocks,
       chunk.hookRestrictions?.allowedToolNames,
     );
@@ -337,6 +320,7 @@ export class Turn {
         traceId,
         cumulativeOutcome,
         stopReason: chunk.rawStopReason,
+        stopDetails: chunk.stopDetails,
       });
       return;
     }
@@ -363,7 +347,7 @@ export class Turn {
 
       if (text.trim() !== '') {
         const citationEvent = buildCitationEvent(
-          this.chat.getConfig(),
+          this.chat.shouldShowCitations(),
           'Response may contain information from external sources. Please verify important details independently.',
         );
         if (citationEvent) {
@@ -469,9 +453,19 @@ export class Turn {
   > {
     // Handle the RETRY event
     if (streamEvent.type === StreamEventType.RETRY) {
+      this.pendingToolCalls.length = 0;
       const outcome = this.createEmptyResponseOutcome();
       yield { type: AgentEventType.Retry };
       return { action: 'continue', outcome, chunk: null };
+    }
+
+    if (streamEvent.type === StreamEventType.NOTICE) {
+      yield {
+        type: AgentEventType.SystemNotice,
+        value: streamEvent.message,
+        source: streamEvent.source,
+      };
+      return { action: 'continue', outcome: cumulativeOutcome, chunk: null };
     }
 
     // Handle AGENT_EXECUTION_STOPPED event
@@ -506,7 +500,7 @@ export class Turn {
     chunk: ModelStreamChunk,
   ): ResponseOutcome {
     const allowedToolNames = chunk.hookRestrictions?.allowedToolNames;
-    const allowedBlocks = filterBlocksByAllowedTools(
+    const allowedBlocks = filterHookRestrictedBlocks(
       chunk.content.blocks,
       allowedToolNames,
     );
@@ -581,7 +575,12 @@ export class Turn {
     if (error instanceof UnauthorizedError) {
       throw error;
     }
-    const baseUrl = this.chat.getResolvedBaseUrl();
+    let baseUrl: string | undefined;
+    try {
+      baseUrl = this.chat.getResolvedBaseUrl();
+    } catch (probeError) {
+      throw new AggregateError([error, probeError], getErrorMessage(error));
+    }
     const baseMessage = baseUrl
       ? `Error when talking to ${this.providerName} (endpoint: ${baseUrl})`
       : `Error when talking to ${this.providerName} API`;
@@ -605,10 +604,10 @@ export class Turn {
     idleFlag: IdleFlag,
   ): TurnWatchdogBundle {
     const idleResolution = resolveStreamIdleTimeoutMsSource(
-      this.chat.getConfig(),
+      this.chat.getStreamTimeoutPolicy(),
     );
     const firstResponseResolution = resolveStreamFirstResponseTimeoutMsSource(
-      this.chat.getConfig(),
+      this.chat.getStreamTimeoutPolicy(),
     );
     const watchdog = createStreamWatchdog({
       firstResponseMs: firstResponseResolution.ms,
@@ -618,21 +617,43 @@ export class Turn {
       onFire: (fire) => {
         idleFlag.timedOut = true;
         idleFlag.fire = fire;
-        timeoutController.abort();
+        abortForStreamTimeout(timeoutController);
       },
     });
     return { watchdog, idleMs: idleResolution.ms };
   }
 
-  async *run(
+  /**
+   * Runs the request, resending it unchanged after a watchdog timeout while
+   * the stream-timeout retry budget lasts (issue #4093).
+   */
+  run(
     req: TurnRequest,
     signal: AbortSignal,
+    modelParameters?: AdmittedModelParameters,
   ): AsyncGenerator<ServerAgentStreamEvent> {
-    const idleFlag: IdleFlag = {
-      timedOut: false,
-      fire: undefined,
-      livenessObserved: false,
-    };
+    const logicalSend = new LogicalSend();
+    this.logicalSend = logicalSend;
+    let attempts = 0;
+    return retryOnStreamTimeout({
+      attempt: (idleFlag) => {
+        this.pendingToolCalls.length = 0;
+        // Every attempt after the first sends the same request again.
+        if (attempts++ > 0) logicalSend.state.resendIdentically();
+        return this.runAttempt(req, signal, idleFlag, modelParameters);
+      },
+      policy: resolveTimeoutRetryPolicy(this.chat.getStreamTimeoutPolicy()),
+      answerCommitted: () => logicalSend.state.hasAnswerInHistory(),
+      signal,
+    });
+  }
+
+  private async *runAttempt(
+    req: TurnRequest,
+    signal: AbortSignal,
+    idleFlag: IdleFlag,
+    modelParameters?: AdmittedModelParameters,
+  ): AsyncGenerator<ServerAgentStreamEvent> {
     let observedProviderError: StructuredError | undefined;
     const onProviderError = (error: StructuredError): void => {
       observedProviderError = error;
@@ -675,6 +696,7 @@ export class Turn {
           idleFlag,
           onProviderError,
           onStreamLiveness,
+          modelParameters,
         );
         streamIterator = iterator;
 
@@ -754,17 +776,26 @@ export class Turn {
     idleFlag: IdleFlag,
     onProviderError: (error: StructuredError) => void,
     onStreamLiveness: StreamLivenessListener,
+    modelParameters?: AdmittedModelParameters,
   ): Promise<{
     iterator: AsyncIterator<StreamEvent>;
     firstResult: IteratorResult<StreamEvent>;
   }> {
-    if (!watchdog.isActive) {
-      const iterator = await this.openResponseStreamIterator(
+    const open = () =>
+      openResponseStreamIterator(
+        this.chat,
+        this.prompt_id,
+        this.recordingExecution,
         req,
         timeoutSignal,
         onProviderError,
         onStreamLiveness,
+        modelParameters,
+        this.hookOwner,
+        this.logicalSend,
       );
+    if (!watchdog.isActive) {
+      const iterator = await open();
       try {
         const outcome = await raceReadWithAbort(iterator.next(), signal);
         if (outcome.aborted) {
@@ -780,12 +811,7 @@ export class Turn {
       }
     }
 
-    const acquisitionPromise = this.openResponseStreamIterator(
-      req,
-      timeoutSignal,
-      onProviderError,
-      onStreamLiveness,
-    );
+    const acquisitionPromise = open();
     const acquisition = beginWatchdogBoundedAcquisition(acquisitionPromise);
 
     try {
@@ -823,36 +849,6 @@ export class Turn {
       }
       throw error;
     }
-  }
-
-  /**
-   * Open the provider response stream and return its async iterator. Shared by
-   * both the bounded and unbounded first-response paths so the request shape is
-   * defined in exactly one place.
-   */
-  private async openResponseStreamIterator(
-    req: TurnRequest,
-    timeoutSignal: AbortSignal,
-    onProviderError: (error: StructuredError) => void,
-    onStreamLiveness?: StreamLivenessListener,
-  ): Promise<AsyncIterator<StreamEvent>> {
-    // Bridge: chatSession.sendMessageStream still expects Google-shaped
-    // SendMessageParameters (until P21). The value is structurally compatible;
-    // normalizeToolInteractionInput handles any shape at runtime.
-    const responseStream = await this.chat.sendMessageStream(
-      {
-        message: req as Parameters<
-          typeof this.chat.sendMessageStream
-        >[0]['message'],
-        config: {
-          abortSignal: timeoutSignal,
-          onProviderError,
-          ...(onStreamLiveness !== undefined ? { onStreamLiveness } : {}),
-        },
-      },
-      this.prompt_id,
-    );
-    return responseStream[Symbol.asyncIterator]();
   }
 
   private handlePendingFunctionCall(

@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { ToolDeclaration } from '@vybestack/llxprt-code-core/llm-types/toolDeclaration.js';
 
 /**
  * @fileoverview Pure request-preparation helpers extracted from StreamProcessor.
@@ -14,7 +15,6 @@
 
 import type { BeforeModelHookOutput } from '@vybestack/llxprt-code-core/hooks/types.js';
 import {
-  toolDeclarationsFromLegacyToolset,
   type ToolChoice,
   type ModelStreamChunk,
 } from '@vybestack/llxprt-code-core/llm-types/index.js';
@@ -23,11 +23,10 @@ import type {
   UsageStats,
 } from '@vybestack/llxprt-code-core/services/history/IContent.js';
 import type { SendMessageParams } from './chatSession.js';
-import { logApiRequest } from './turnLogging.js';
+import { logApiRequest, type TurnTelemetryPorts } from './turnLogging.js';
 import type { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { AgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeContext.js';
-import type { Config } from '@vybestack/llxprt-code-core/config/config.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
+import type { HookExecutionOwner } from '@vybestack/llxprt-code-core/hooks/hookEventHandler.js';
+import type { ProviderRequestCollaborators } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import { DebugLogger } from '@vybestack/llxprt-code-core/debug/index.js';
 import type { AgentClientGenerateConfig } from '@vybestack/llxprt-code-core/core/clientContract.js';
 import {
@@ -35,23 +34,19 @@ import {
   SCOPE_LOCAL_EMIT_TOOL_NAME,
 } from './toolGovernance.js';
 
-export type ToolGroupArray = Array<{
-  functionDeclarations?: Array<{
-    name: string;
-    description?: string;
-    parametersJsonSchema?: unknown;
-  }>;
-}>;
-
 export interface ToolSelectionHookResult {
-  tools: unknown;
+  tools: ToolDeclaration[] | undefined;
   allowedFunctionNames: string[] | undefined;
+  conversationLogEmptyTools?: boolean;
 }
 
 /** Result of preparing a request payload with its runtime contexts. */
 export interface PreparedRequest {
-  requestPayload: { contents: IContent[]; tools: unknown };
-  baseRuntimeContext: ProviderRuntimeContext;
+  requestPayload: {
+    contents: IContent[];
+    tools: ToolDeclaration[] | undefined;
+  };
+  baseRuntimeContext: ProviderRequestCollaborators;
 }
 
 /**
@@ -90,8 +85,8 @@ export function buildRequestContentsResult(
  */
 export function selectRequestTools(
   params: SendMessageParams,
-  fallbackTools: unknown,
-): unknown {
+  fallbackTools: ToolDeclaration[] | undefined,
+): ToolDeclaration[] | undefined {
   return params.config?.tools ?? fallbackTools;
 }
 
@@ -106,57 +101,45 @@ export function extractAllowedToolNames(
 }
 
 export async function applyToolSelectionHook(
-  configForHooks: AgentRuntimeContext['providerRuntime']['config'],
   tools: AgentClientGenerateConfig['tools'],
   model: string,
+  owner?: HookExecutionOwner,
 ): Promise<ToolSelectionHookResult> {
-  if (configForHooks === undefined) {
+  if (owner?.beforeToolSelection === undefined)
     return { tools, allowedFunctionNames: undefined };
-  }
-
-  const getToolSelectionHooksEnabled = configForHooks.getEnableHooks;
-  if (
-    typeof getToolSelectionHooksEnabled !== 'function' ||
-    getToolSelectionHooksEnabled.call(configForHooks) !== true
-  ) {
-    return { tools, allowedFunctionNames: undefined };
-  }
-
-  const getToolSelectionHookSystem = configForHooks.getHookSystem;
-  const hookSystem =
-    typeof getToolSelectionHookSystem === 'function'
-      ? getToolSelectionHookSystem.call(configForHooks)
-      : undefined;
-  if (hookSystem === undefined) {
-    return { tools, allowedFunctionNames: undefined };
-  }
-
-  await hookSystem.initialize();
-  const toolsFromConfig = Array.isArray(tools) ? (tools as ToolGroupArray) : [];
-  const toolSelectionResult = await hookSystem.fireBeforeToolSelectionEvent({
-    model,
-    contents: [],
-    tools: toolDeclarationsFromLegacyToolset(toolsFromConfig),
-  });
+  const toolsFromConfig = tools ?? [];
+  const toolSelectionResult = await owner.beforeToolSelection(
+    {
+      model,
+      contents: [],
+      tools: toolsFromConfig,
+    },
+    owner.signal,
+  );
   const modifiedConfig = toolSelectionResult?.applyToolChoiceModifications({
     tools: toolsFromConfig,
   });
 
   const toolChoice: ToolChoice | undefined = modifiedConfig?.toolChoice;
   if (toolChoice?.mode === 'none') {
-    return { tools: [], allowedFunctionNames: [] };
+    return {
+      tools: [],
+      allowedFunctionNames: [],
+      conversationLogEmptyTools: true,
+    };
   }
   const allowedFunctions = extractAllowedToolNames(toolChoice);
   if (allowedFunctions === undefined) {
-    return { tools: toolsFromConfig, allowedFunctionNames: undefined };
+    return {
+      tools,
+      allowedFunctionNames: undefined,
+      conversationLogEmptyTools: tools === undefined,
+    };
   }
 
   const emitterName = canonicalizeToolName(SCOPE_LOCAL_EMIT_TOOL_NAME);
   const hasScopeLocalEmitter = toolsFromConfig.some(
-    (toolGroup) =>
-      toolGroup.functionDeclarations?.some(
-        (declaration) => canonicalizeToolName(declaration.name) === emitterName,
-      ) === true,
+    (decl) => canonicalizeToolName(decl.name) === emitterName,
   );
   const effectiveAllowedFunctions = hasScopeLocalEmitter
     ? Array.from(new Set([...allowedFunctions, SCOPE_LOCAL_EMIT_TOOL_NAME]))
@@ -164,21 +147,13 @@ export async function applyToolSelectionHook(
   const allowedNames = new Set(
     effectiveAllowedFunctions.map(canonicalizeToolName),
   );
-  const filteredTools = toolsFromConfig
-    .map((toolGroup) => ({
-      ...toolGroup,
-      functionDeclarations: Array.isArray(toolGroup.functionDeclarations)
-        ? toolGroup.functionDeclarations.filter(
-            (fn) =>
-              typeof fn.name === 'string' &&
-              allowedNames.has(canonicalizeToolName(fn.name)),
-          )
-        : [],
-    }))
-    .filter((group) => group.functionDeclarations.length > 0) as ToolGroupArray;
+  const filteredTools = toolsFromConfig.filter((decl) =>
+    allowedNames.has(canonicalizeToolName(decl.name)),
+  );
   return {
     tools: filteredTools,
     allowedFunctionNames: effectiveAllowedFunctions,
+    conversationLogEmptyTools: filteredTools.length === 0,
   };
 }
 
@@ -188,9 +163,9 @@ export async function applyToolSelectionHook(
  * original Config instance untouched.
  */
 export function buildRuntimeContext(
-  baseRuntimeContext: ProviderRuntimeContext,
+  baseRuntimeContext: ProviderRequestCollaborators,
   params: SendMessageParams,
-): ProviderRuntimeContext {
+): ProviderRequestCollaborators {
   if (!params.config?.abortSignal) return baseRuntimeContext;
   return {
     ...baseRuntimeContext,
@@ -203,12 +178,12 @@ export function buildRuntimeContext(
 
 interface PrepareRequestPayloadParams {
   requestContents: IContent[];
-  tools: unknown;
+  tools: ToolDeclaration[] | undefined;
   logger: DebugLogger;
   providerRuntimeBuilder: (
     source: string,
     extras?: Record<string, unknown>,
-  ) => ProviderRuntimeContext;
+  ) => ProviderRequestCollaborators;
   providerName: string;
   modelName: string;
   baseUrl: string | undefined;
@@ -317,36 +292,15 @@ export function applyRequestModifications(
 }
 
 /**
- * Resolve the user-memory string from the provider runtime config.
- *
- * `Config.getUserMemory()` is declared as a required method, but tests may
- * mock Config without it, so boundary-validate `typeof === 'function'`.
- */
-export function resolveUserMemory(
-  config: Config | undefined,
-): string | undefined {
-  if (config && typeof config.getUserMemory === 'function') {
-    return config.getUserMemory();
-  }
-  return undefined;
-}
-
-/**
- * Log the outgoing API request via the telemetry runtime context.
+ * Log the outgoing API request through the turn telemetry ports.
  */
 export function logOutgoingRequest(
-  runtimeContext: AgentRuntimeContext,
+  telemetry: TurnTelemetryPorts,
   requestPayload: { contents: IContent[] },
   modelName: string,
   promptId: string,
 ): void {
-  logApiRequest(
-    runtimeContext,
-    runtimeContext.state,
-    requestPayload.contents,
-    modelName,
-    promptId,
-  );
+  logApiRequest(telemetry, requestPayload.contents, modelName, promptId);
 }
 
 const systemInstructionLogger = new DebugLogger(
@@ -472,6 +426,21 @@ export function withReportedUsage(
  * mid-stream. Taking the last chunk verbatim would then record a billed
  * request as having cost nothing (#3130).
  */
+export function preserveProviderDiagnosticsAfterHook(
+  providerChunk: ModelStreamChunk,
+  hookChunk: ModelStreamChunk,
+): ModelStreamChunk {
+  return {
+    ...hookChunk,
+    ...(providerChunk.stopDetails === undefined
+      ? {}
+      : { stopDetails: providerChunk.stopDetails }),
+    ...(providerChunk.requestId === undefined
+      ? {}
+      : { requestId: providerChunk.requestId }),
+  };
+}
+
 export function contentForTelemetryPreservingUsage(
   chunk: ModelStreamChunk,
   previous: IContent | undefined,

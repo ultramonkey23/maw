@@ -327,8 +327,17 @@ describe('keyMatchers', () => {
     },
     {
       command: Command.TOGGLE_TODO_DIALOG,
-      positive: [createKey('q', { ctrl: true })],
-      negative: [createKey('q'), createKey('t', { ctrl: true })],
+      positive: [createKey('f10')],
+      negative: [createKey('q', { ctrl: true }), createKey('backspace')],
+    },
+    {
+      command: Command.TOGGLE_TRANSCRIPT_VIEW,
+      positive: [createKey('f6')],
+      negative: [
+        createKey('w', { ctrl: true }),
+        createKey('f10'),
+        createKey('f12'),
+      ],
     },
     {
       command: Command.SHOW_IDE_CONTEXT_DETAIL,
@@ -500,5 +509,13 @@ describe('keyMatchers', () => {
         false,
       );
     });
+  });
+  it('keeps Shift+Ctrl+C separate from default quit and clear bindings', () => {
+    const shiftedCopy = createKey('c', { ctrl: true, shift: true });
+    const bareInterrupt = createKey('c', { ctrl: true });
+    expect(keyMatchers[Command.QUIT](shiftedCopy)).toBe(false);
+    expect(keyMatchers[Command.CLEAR_INPUT](shiftedCopy)).toBe(false);
+    expect(keyMatchers[Command.QUIT](bareInterrupt)).toBe(true);
+    expect(keyMatchers[Command.CLEAR_INPUT](bareInterrupt)).toBe(true);
   });
 });

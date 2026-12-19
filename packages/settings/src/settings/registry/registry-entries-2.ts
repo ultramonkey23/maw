@@ -5,8 +5,35 @@
  */
 
 import type { SettingSpec, ValidationResult } from './registry-types.js';
+import { deepFreezeTable } from '../immutableTable.js';
+import {
+  DEFAULT_TOKEN_USAGE_LOG_LEVEL,
+  TOKEN_USAGE_LOG_LEVELS,
+  invalidTokenUsageLogLevelMessage,
+  normalizeTokenUsageLogLevel,
+} from '../tokenUsageLogLevel.js';
 
-export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
+/** True when `value` is an integer in the inclusive [min, max] range. */
+function isIntegerInRange(value: unknown, min: number, max: number): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+/** True when `value` is a period option: -1 (disabled) or 1..max. */
+function isPeriodOption(value: unknown, max: number): boolean {
+  return (
+    (typeof value === 'number' && value === -1) ||
+    isIntegerInRange(value, 1, max)
+  );
+}
+
+export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = deepFreezeTable<
+  readonly SettingSpec[]
+>([
   {
     key: 'tool-output-item-size-limit',
     category: 'cli-behavior',
@@ -108,6 +135,63 @@ export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
           'toolCallLoopThreshold must be a positive integer or -1 for unlimited',
       };
     },
+  },
+  {
+    key: 'toolCallCycleWindow',
+    category: 'cli-behavior',
+    owner: 'agent-policy',
+    propagation: 'next-turn',
+    description:
+      'Number of recent tool calls tracked for repeating-sequence loop detection (default: 20)',
+    type: 'number',
+    persistToProfile: true,
+    default: 20,
+    validate: (value: unknown): ValidationResult => {
+      if (
+        typeof value === 'number' &&
+        Number.isInteger(value) &&
+        value > 0 &&
+        value <= 1000
+      ) {
+        return { success: true, value };
+      }
+      return {
+        success: false,
+        message: 'toolCallCycleWindow must be an integer between 1 and 1000',
+      };
+    },
+  },
+  {
+    key: 'toolCallCycleMaxPeriod',
+    category: 'cli-behavior',
+    owner: 'agent-policy',
+    propagation: 'next-turn',
+    description:
+      'Longest repeating tool-call sequence period detected (default: 10, -1 = disabled)',
+    type: 'number',
+    persistToProfile: true,
+    default: 10,
+    validate: (value: unknown): ValidationResult => {
+      if (isPeriodOption(value, 1000)) {
+        return { success: true, value };
+      }
+      return {
+        success: false,
+        message:
+          'toolCallCycleMaxPeriod must be an integer between 1 and 1000, or -1 to disable sequence detection',
+      };
+    },
+  },
+  {
+    key: 'toolCallCycleNudge',
+    category: 'cli-behavior',
+    owner: 'agent-policy',
+    propagation: 'next-turn',
+    description:
+      'Send a nudge message instead of stopping on the first repeating tool-call sequence detection (default: true)',
+    type: 'boolean',
+    persistToProfile: true,
+    default: true,
   },
   {
     key: 'contentLoopThreshold',
@@ -260,21 +344,28 @@ export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
     parse: (raw: string) => raw.toLowerCase(),
   },
   {
-    key: 'dumponerror',
+    key: 'dump-retention-max-bytes',
     category: 'cli-behavior',
     owner: 'application',
-    propagation: 'profile-transition',
-    description:
-      'Dump API request body to the dumps directory in your LLxprt cache directory on errors (enabled/disabled)',
-    type: 'enum',
-    enumValues: ['enabled', 'disabled'],
+    propagation: 'restart-required',
+    description: 'Maximum total size of managed diagnostic dump files',
+    type: 'number',
+    persistToProfile: false,
+  },
+  {
+    key: 'dump-retention-max-age-days',
+    category: 'cli-behavior',
+    owner: 'application',
+    propagation: 'restart-required',
+    description: 'Maximum age in days of managed diagnostic dump files',
+    type: 'number',
     persistToProfile: false,
   },
   {
     key: 'dumpcontext',
     category: 'cli-behavior',
     owner: 'application',
-    propagation: 'profile-transition',
+    propagation: 'restart-required',
     description: 'Control context dumping (now/status/on/error/off)',
     type: 'enum',
     enumValues: ['now', 'status', 'on', 'error', 'off'],
@@ -540,8 +631,9 @@ export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
     owner: 'agent-policy',
     propagation: 'next-turn',
     description:
-      'Inactivity timeout in seconds for shell commands. Kills commands that produce no output for this duration. Resets on each output event.',
+      'Inactivity timeout in seconds for shell commands. Kills commands that produce no output for this duration. Resets on each output event. Default: 300 (5 minutes). Use -1 for unlimited.',
     type: 'number',
+    default: 300,
     persistToProfile: true,
     validate: (value: unknown): ValidationResult => {
       if (
@@ -586,13 +678,36 @@ export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
     owner: 'application',
     propagation: 'next-turn',
     description:
-      'Log estimate-vs-actual token usage per turn to a per-session JSONL file (counts only, no prompt text)',
-    type: 'boolean',
-    default: true,
+      'Per-session token-usage JSONL detail: off, summary (one scalar record per request), or debug (adds tool attribution and request-shape detail). Counts only, no prompt text. Legacy true/false mean summary/off.',
+    type: 'enum',
+    enumValues: [...TOKEN_USAGE_LOG_LEVELS],
+    default: DEFAULT_TOKEN_USAGE_LOG_LEVEL,
     persistToProfile: true,
+    // `/set token-usage-log true` must keep working after the boolean became a
+    // level, so the legacy words are mapped at the CLI parse boundary too.
+    parse: (raw: string) => {
+      const lowered = raw.trim().toLowerCase();
+      if (lowered === 'true') return true;
+      if (lowered === 'false') return false;
+      return lowered;
+    },
+    normalize: (value: unknown) => normalizeTokenUsageLogLevel(value) ?? value,
+    validate: (value: unknown): ValidationResult => {
+      const level = normalizeTokenUsageLogLevel(value);
+      return level === undefined
+        ? { success: false, message: invalidTokenUsageLogLevelMessage(value) }
+        : { success: true, value: level };
+    },
     completionOptions: [
-      { value: 'true', description: 'Enable per-turn token usage logging' },
-      { value: 'false', description: 'Disable per-turn token usage logging' },
+      { value: 'off', description: 'Do not write token usage records' },
+      {
+        value: 'summary',
+        description: 'Write compact scalar request records (default)',
+      },
+      {
+        value: 'debug',
+        description: 'Include request-shape and tool attribution details',
+      },
     ],
   },
   {
@@ -624,7 +739,7 @@ export const REGISTRY_ENTRIES_PART_2: readonly SettingSpec[] = [
     type: 'string-array',
     persistToProfile: true,
   },
-];
+]);
 
 function validateTaskMaxAsync(value: unknown): ValidationResult {
   if (typeof value !== 'number' || !Number.isInteger(value)) {

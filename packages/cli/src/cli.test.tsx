@@ -3,6 +3,14 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import { useCommandOwners as installCommandOwners } from './__tests__/command-owner-fixture.js';
+const makeForegroundAgent = installCommandOwners();
+
+import {
+  AgentProfilePreflight,
+  type Agent,
+} from '@vybestack/llxprt-code-agents';
+import { handoffCliConfig } from './test-utils/bootstrap-config.js';
 
 import {
   describe,
@@ -23,21 +31,21 @@ import {
   __resetUnhandledRejectionStateForTesting,
   formatNonInteractiveError,
 } from './cli.js';
-import type { LoadedSettings } from './config/settings.js';
+import { createInteractiveConfigFactory } from './__tests__/interactive-config-fixture.js';
+import { createLoadedSettings } from './__tests__/loaded-settings-fixture.js';
+const actualSettings = { ...(await import('./config/settings.js')) };
 import { loadSettings } from './config/settings.js';
 import { loadCliConfig } from './config/config.js';
 import { parseArguments } from './config/cliArgParser.js';
 import { appEvents, AppEvent, type AppEvents } from './utils/events.js';
 import { EventEmitter } from 'node:events';
-import type { Config } from '@vybestack/llxprt-code-core';
-import { FatalConfigError, OutputFormat } from '@vybestack/llxprt-code-core';
+import { Config, FatalConfigError } from '@vybestack/llxprt-code-core';
 import { dynamicSettingsRegistry } from './utils/dynamicSettings.js';
 import { shouldRelaunchForMemory, isDebugMode } from './utils/bootstrap.js';
 import { relaunchAppInChildProcess } from './utils/relaunch.js';
 import { getCliVersion } from './utils/version.js';
 import { createForegroundAgent } from './cliAgentBootstrap.js';
 import { __setRenderForTesting } from './session/interactiveUI.js';
-import { createTestSessionMediaConfig } from './__tests__/sessionMediaConfig.js';
 
 // Custom error to identify mock process.exit calls
 class MockProcessExitError extends Error {
@@ -49,16 +57,13 @@ class MockProcessExitError extends Error {
 
 // Mock dependencies
 void vi.mock('./config/settings.js', () => ({
-  loadSettings: vi.fn().mockReturnValue({
-    merged: {
-      advanced: {},
+  ...actualSettings,
+  loadSettings: vi.fn().mockReturnValue(
+    createLoadedSettings({
       security: { auth: {} },
       ui: { useAlternateBuffer: true },
-    },
-    setValue: vi.fn(),
-    forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-    errors: [],
-  }),
+    }),
+  ),
   migrateDeprecatedSettings: vi.fn(),
   SettingScope: {
     User: 'user',
@@ -153,31 +158,16 @@ void vi.mock('./utils/cleanup.js', () => ({
   runExitCleanup: vi.fn(),
 }));
 
-// Mock the Agent composition root so interactive-path tests do not construct a
-// real Agent via fromConfig (which would require a fully wired Config). The
-// fake exposes getMessageBus() because dispatch reads the session bus from the
-// Agent (#2378).
+const actualCreateForegroundAgent = createForegroundAgent;
+const foregroundAgents: Agent[] = [];
 void vi.mock('./cliAgentBootstrap.js', () => ({
-  createForegroundAgent: vi.fn(async () => ({
-    dispose: vi.fn().mockResolvedValue(undefined),
-    getMessageBus: vi.fn(() => ({})),
-    tools: { get: vi.fn(() => undefined) },
-  })),
-}));
-
-// Mock the public activation preflight so main() does not invoke real provider
-// runtime mutators. These tests verify surrounding CLI orchestration.
-const { preflightAgentActivationMock } = {
-  preflightAgentActivationMock: vi.fn().mockResolvedValue({
-    authFailed: false,
-    activeProvider: 'gemini',
-    infoMessages: [],
-  }),
-};
-const actualActual2 = { ...(await import('@vybestack/llxprt-code-agents')) };
-void vi.mock('@vybestack/llxprt-code-agents', () => ({
-  ...actualActual2,
-  preflightAgentActivation: preflightAgentActivationMock,
+  createForegroundAgent: vi.fn(
+    async (...args: Parameters<typeof createForegroundAgent>) => {
+      const agent = await actualCreateForegroundAgent(...args);
+      foregroundAgents.push(agent);
+      return agent;
+    },
+  ),
 }));
 
 void vi.mock('./ui/utils/mouse.js', () => ({
@@ -204,6 +194,11 @@ void vi.mock('@vybestack/llxprt-code-core', () => ({
   writeToStderr: vi.fn().mockReturnValue(true),
   patchStdio: vi.fn(() => vi.fn()),
 }));
+
+const interactiveConfigs: Config[] = [];
+
+const makeInteractiveConfig =
+  createInteractiveConfigFactory(interactiveConfigs);
 
 describe('cli.tsx main function', () => {
   /**
@@ -237,14 +232,6 @@ describe('cli.tsx main function', () => {
     loadSettingsMock = loadSettings as Mock<typeof loadSettings>;
     projectTempDir = await mkdtemp(join(tmpdir(), 'cli-main-'));
     dynamicSettingsRegistry.reset();
-    // Re-establish the default resolved value after afterEach's
-    // vi.restoreAllMocks() clears mock implementations.
-    preflightAgentActivationMock.mockResolvedValue({
-      authFailed: false,
-      activeProvider: 'gemini',
-      infoMessages: [],
-    });
-
     // Store and clear sandbox-related env variables to ensure a consistent test environment
     originalEnvLlxprtSandbox = process.env.LLXPRT_SANDBOX;
     originalEnvSandbox = process.env.SANDBOX;
@@ -256,6 +243,10 @@ describe('cli.tsx main function', () => {
   });
 
   afterEach(async () => {
+    for (const agent of foregroundAgents.splice(0)) await agent.dispose();
+    for (const config of interactiveConfigs.splice(0)) {
+      await config.dispose();
+    }
     await rm(projectTempDir, { recursive: true, force: true });
 
     // Restore original env variables
@@ -279,6 +270,74 @@ describe('cli.tsx main function', () => {
       process.removeListener('unhandledRejection', addedListener);
     }
     vi.restoreAllMocks();
+  });
+
+  it('runs a headless request through the actual foreground owner after a sibling retires', async () => {
+    const owner = await makeForegroundAgent('root-headless-owner');
+    const peer = await makeForegroundAgent('root-headless-peer');
+    const { config } = makeInteractiveConfig(
+      projectTempDir,
+      owner.getRuntimeId(),
+    );
+    vi.spyOn(config, 'isInteractive').mockReturnValue(false);
+    vi.spyOn(config, 'getQuestion').mockReturnValue(
+      'Request from the actual CLI composition root',
+    );
+    (
+      createForegroundAgent as Mock<typeof createForegroundAgent>
+    ).mockResolvedValueOnce(owner);
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({ ui: { autoConfigureMaxOldSpaceSize: false } }),
+    );
+    (loadCliConfig as Mock<typeof loadCliConfig>).mockImplementationOnce(
+      handoffCliConfig(config),
+    );
+    const originalIsTTY = process.stdin.isTTY;
+    const originalSetRawMode = process.stdin.setRawMode;
+    Object.defineProperty(process.stdin, 'isTTY', {
+      value: true,
+      configurable: true,
+    });
+    Object.defineProperty(process.stdin, 'setRawMode', {
+      value: () => process.stdin,
+      configurable: true,
+    });
+    const output = vi
+      .spyOn(process.stdout, 'write')
+      .mockImplementation(() => true);
+    vi.spyOn(process, 'exit').mockImplementation((code) => {
+      throw new MockProcessExitError(code);
+    });
+    try {
+      expect(owner.getRuntimeId()).toBe(peer.getRuntimeId());
+      await peer.dispose();
+      await expect(main()).rejects.toMatchObject({ code: 0 });
+      expect(await owner.getHistory()).toStrictEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            speaker: 'human',
+            blocks: expect.arrayContaining([
+              expect.objectContaining({
+                type: 'text',
+                text: expect.stringContaining('actual CLI composition root'),
+              }),
+            ]),
+          }),
+          expect.objectContaining({ speaker: 'ai' }),
+        ]),
+      );
+      expect(owner.getModel()).toBe('root-headless-owner-initial');
+    } finally {
+      output.mockRestore();
+      Object.defineProperty(process.stdin, 'isTTY', {
+        value: originalIsTTY,
+        configurable: true,
+      });
+      Object.defineProperty(process.stdin, 'setRawMode', {
+        value: originalSetRawMode,
+        configurable: true,
+      });
+    }
   });
 
   it('should throw InvalidConfigurationError if settings have errors', async () => {
@@ -481,63 +540,25 @@ describe('cli.tsx main function', () => {
   });
 
   it('initializes content generator config before interactive provider usage', async () => {
+    const configuredWorkspace = vi.spyOn(
+      AgentProfilePreflight.prototype,
+      'prepareConfiguredWorkspace',
+    );
     const freshSessionId = randomUUID();
-    const providerManager = {
-      getActiveProvider: vi.fn().mockReturnValue({ name: 'gemini' }),
-      getActiveProviderName: vi.fn().mockReturnValue('gemini'),
-      hasActiveProvider: vi.fn().mockReturnValue(true),
-    };
-    const mockConfig = {
-      initialize: vi.fn().mockResolvedValue(undefined),
-      refreshAuth: vi.fn().mockResolvedValue(undefined),
-      getProvider: vi.fn(() => undefined),
-      getProviderManager: vi.fn(() => providerManager),
-      getConversationLoggingEnabled: vi.fn(() => false),
-      getMcpServers: vi.fn(() => ({})),
-      getDebugMode: vi.fn(() => false),
-      getIdeMode: vi.fn(() => false),
-      getIdeClient: vi.fn(() => null),
-      getListExtensions: vi.fn(() => false),
-      getOutputFormat: vi.fn(() => OutputFormat.TEXT),
-      getToolRegistryInfo: vi.fn(() => ({ registered: [], unregistered: [] })),
-      getSandbox: vi.fn(() => false),
-      getModel: vi.fn(() => 'gemini-2.5-pro'),
-      getProjectRoot: vi.fn(() => '/tmp/project'),
-      isInteractive: vi.fn(() => true),
-      getSessionId: vi.fn(() => freshSessionId),
-      getQuestion: vi.fn(() => ''),
-      isContinueSession: vi.fn(() => false),
-      getExperimentalZedIntegration: vi.fn(() => false),
-      getZedIntegrationEnabled: vi.fn(() => false),
-      getTrustedFolder: vi.fn(() => true),
-      getScreenReader: vi.fn(() => false),
-      storage: {},
-      getProjectTempDir: vi.fn(() => projectTempDir),
-      ...createTestSessionMediaConfig(projectTempDir),
-      getContinueSessionRef: vi.fn(() => null),
-      getWorkspaceContext: vi.fn(() => ({
-        getDirectories: () => ['/tmp/project'],
-      })),
-      setTerminalBackground: vi.fn(),
-      getTerminalBackground: vi.fn(() => undefined),
-      getPolicyEngine: vi.fn(() => null),
-      getTelemetrySettings: vi.fn(() => ({
-        perf: { enabled: false, memory: false },
-      })),
-    } as unknown as Config;
+    const { config: mockConfig } = makeInteractiveConfig(
+      projectTempDir,
+      freshSessionId,
+    );
 
     const loadSettingsMock = loadSettings as Mock<typeof loadSettings>;
-    loadSettingsMock.mockReturnValue({
-      merged: {
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({
         ui: { autoConfigureMaxOldSpaceSize: false },
-      },
-      setValue: vi.fn(),
-      forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-      errors: [],
-    } as unknown as LoadedSettings);
+      }),
+    );
 
-    (loadCliConfig as Mock<typeof loadCliConfig>).mockResolvedValueOnce(
-      mockConfig,
+    (loadCliConfig as Mock<typeof loadCliConfig>).mockImplementationOnce(
+      handoffCliConfig(mockConfig),
     );
     (parseArguments as Mock<typeof parseArguments>).mockResolvedValueOnce({
       model: undefined,
@@ -563,7 +584,7 @@ describe('cli.tsx main function', () => {
       extensions: undefined,
       listExtensions: undefined,
       provider: undefined,
-      key: undefined,
+      key: 'synthetic-cli-main-key',
       keyfile: undefined,
       baseurl: undefined,
       proxy: undefined,
@@ -618,6 +639,11 @@ describe('cli.tsx main function', () => {
     }
 
     expect(renderMock).toHaveBeenCalledTimes(1);
+    const selected = configuredWorkspace.mock.contexts[0];
+    if (!(selected instanceof AgentProfilePreflight))
+      throw new Error('Configured workspace must retain its actual preflight');
+    await selected.updateTelemetrySettings({ logPrompts: true });
+    expect(selected.readTelemetrySettings().logPrompts).toBe(true);
 
     // The interactive path creates exactly one Agent at the composition root,
     // adopting the existing Config.
@@ -626,7 +652,18 @@ describe('cli.tsx main function', () => {
     ).toHaveBeenCalledTimes(1);
     expect(
       createForegroundAgent as Mock<typeof createForegroundAgent>,
-    ).toHaveBeenCalledWith(expect.objectContaining({ config: mockConfig }));
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ admitForegroundAgent: expect.any(Function) }),
+      expect.any(Object),
+      expect.objectContaining({ provider: mockConfig.getProvider() }),
+      expect.any(Object),
+      expect.any(Object),
+    );
+
+    expect(configuredWorkspace).toHaveBeenCalledWith(
+      mockConfig,
+      expect.any(Function),
+    );
 
     // Avoid the process.exit error from being thrown in later tests.
     processExitSpy.mockRestore();
@@ -646,62 +683,20 @@ describe('cli.tsx main function', () => {
   it('should call setupTerminalAndTheme when isInteractive is true', async () => {
     const freshSessionId = randomUUID();
     const { setupTerminalAndTheme } = await import('./utils/terminalTheme.js');
-    const providerManager = {
-      getActiveProvider: vi.fn().mockReturnValue({ name: 'gemini' }),
-      getActiveProviderName: vi.fn().mockReturnValue('gemini'),
-      hasActiveProvider: vi.fn().mockReturnValue(true),
-    };
-    const mockConfig = {
-      initialize: vi.fn().mockResolvedValue(undefined),
-      refreshAuth: vi.fn().mockResolvedValue(undefined),
-      getProvider: vi.fn(() => undefined),
-      getProviderManager: vi.fn(() => providerManager),
-      getConversationLoggingEnabled: vi.fn(() => false),
-      getMcpServers: vi.fn(() => ({})),
-      getDebugMode: vi.fn(() => false),
-      getIdeMode: vi.fn(() => false),
-      getIdeClient: vi.fn(() => null),
-      getListExtensions: vi.fn(() => false),
-      getOutputFormat: vi.fn(() => OutputFormat.TEXT),
-      getToolRegistryInfo: vi.fn(() => ({ registered: [], unregistered: [] })),
-      getSandbox: vi.fn(() => false),
-      getModel: vi.fn(() => 'gemini-2.5-pro'),
-      getProjectRoot: vi.fn(() => '/tmp/project'),
-      isInteractive: vi.fn(() => true),
-      getSessionId: vi.fn(() => freshSessionId),
-      getQuestion: vi.fn(() => ''),
-      isContinueSession: vi.fn(() => false),
-      getExperimentalZedIntegration: vi.fn(() => false),
-      getZedIntegrationEnabled: vi.fn(() => false),
-      getTrustedFolder: vi.fn(() => true),
-      getScreenReader: vi.fn(() => false),
-      storage: {},
-      getProjectTempDir: vi.fn(() => projectTempDir),
-      ...createTestSessionMediaConfig(projectTempDir),
-      getContinueSessionRef: vi.fn(() => null),
-      getWorkspaceContext: vi.fn(() => ({
-        getDirectories: () => ['/tmp/project'],
-      })),
-      setTerminalBackground: vi.fn(),
-      getTerminalBackground: vi.fn(() => undefined),
-      getPolicyEngine: vi.fn(() => null),
-      getTelemetrySettings: vi.fn(() => ({
-        perf: { enabled: false, memory: false },
-      })),
-    } as unknown as Config;
+    const { config: mockConfig } = makeInteractiveConfig(
+      projectTempDir,
+      freshSessionId,
+    );
 
     const loadSettingsMock = loadSettings as Mock<typeof loadSettings>;
-    loadSettingsMock.mockReturnValue({
-      merged: {
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({
         ui: { autoConfigureMaxOldSpaceSize: false },
-      },
-      setValue: vi.fn(),
-      forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-      errors: [],
-    } as unknown as LoadedSettings);
+      }),
+    );
 
-    (loadCliConfig as Mock<typeof loadCliConfig>).mockResolvedValueOnce(
-      mockConfig,
+    (loadCliConfig as Mock<typeof loadCliConfig>).mockImplementationOnce(
+      handoffCliConfig(mockConfig),
     );
     (parseArguments as Mock<typeof parseArguments>).mockResolvedValueOnce({
       model: undefined,
@@ -727,7 +722,7 @@ describe('cli.tsx main function', () => {
       extensions: undefined,
       listExtensions: undefined,
       provider: undefined,
-      key: undefined,
+      key: 'synthetic-cli-main-key',
       keyfile: undefined,
       baseurl: undefined,
       proxy: undefined,
@@ -823,14 +818,11 @@ describe('cli.tsx deferred initialization', () => {
     // Simulate need for relaunch
     shouldRelaunchMock.mockReturnValue(['--max-old-space-size=4096']);
     relaunchMock.mockResolvedValue(0);
-    loadSettingsMock.mockReturnValue({
-      merged: {
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({
         ui: { autoConfigureMaxOldSpaceSize: true, maxHeapSizeMB: 8192 },
-      },
-      setValue: vi.fn(),
-      forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-      errors: [],
-    } as unknown as LoadedSettings);
+      }),
+    );
 
     const processExitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
       throw new Error('PROCESS_EXIT');
@@ -933,14 +925,11 @@ describe('cli.tsx deferred initialization', () => {
     isDebugModeMock.mockReturnValue(true);
     shouldRelaunchMock.mockReturnValue([]);
 
-    loadSettingsMock.mockReturnValue({
-      merged: {
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({
         ui: { autoConfigureMaxOldSpaceSize: true, maxHeapSizeMB: 8192 },
-      },
-      setValue: vi.fn(),
-      forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-      errors: [],
-    } as unknown as LoadedSettings);
+      }),
+    );
 
     try {
       await main();
@@ -964,14 +953,11 @@ describe('cli.tsx deferred initialization', () => {
     isDebugModeMock.mockReturnValue(false);
     shouldRelaunchMock.mockReturnValue([]);
 
-    loadSettingsMock.mockReturnValue({
-      merged: {
+    loadSettingsMock.mockReturnValue(
+      createLoadedSettings({
         ui: { autoConfigureMaxOldSpaceSize: true, maxHeapSizeMB: 4096 },
-      },
-      setValue: vi.fn(),
-      forScope: () => ({ settings: {}, originalSettings: {}, path: '' }),
-      errors: [],
-    } as unknown as LoadedSettings);
+      }),
+    );
 
     try {
       await main();

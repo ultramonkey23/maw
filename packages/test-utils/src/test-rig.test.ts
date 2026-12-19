@@ -12,12 +12,29 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { restoreEnv, setEnv } from './env-test-helpers.js';
 import { TestRig } from './test-rig.js';
 import { readLedger } from './model-request-ledger.js';
+import { spawnRunWithTimeout } from './process-run.js';
+
+/** Resolves with the bound port only once the server is accepting connections. */
+async function listenOnLoopback(server: Server): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('Local test server has no TCP port');
+  }
+  return address.port;
+}
 
 function requireTestDir(testDir: string | null): string {
   if (testDir === null) {
@@ -87,6 +104,7 @@ describe('TestRig setup and cleanup behavior', () => {
         'openai-request-timeout-ms': 850_000,
         'openai-headers-timeout-ms': 900_000,
       },
+      modelParams: { temperature: 0, seed: 20260101 },
     });
   });
 
@@ -105,6 +123,7 @@ describe('TestRig setup and cleanup behavior', () => {
         'utf8',
       ),
     );
+    expect(profile.modelParams).toStrictEqual({});
     expect(profile.ephemeralSettings).not.toHaveProperty(
       'stream-first-response-timeout-ms',
     );
@@ -128,7 +147,11 @@ describe('TestRig setup and cleanup behavior', () => {
     setEnv('LLXPRT_CONTEXT_LIMIT', '32768');
     setEnv('LLXPRT_MAX_OUTPUT_TOKENS', '8192');
 
-    const requests: Array<{ path: string | undefined; body: string }> = [];
+    const requests: Array<{
+      path: string | undefined;
+      body: string;
+      receivedAt: string;
+    }> = [];
     const server = createServer((request, response) => {
       const chunks: Buffer[] = [];
       request.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -136,6 +159,7 @@ describe('TestRig setup and cleanup behavior', () => {
         requests.push({
           path: request.url,
           body: Buffer.concat(chunks).toString(),
+          receivedAt: new Date().toISOString(),
         });
         const chunk = JSON.stringify({
           id: 'chatcmpl-local-profile-test',
@@ -152,36 +176,58 @@ describe('TestRig setup and cleanup behavior', () => {
         response.end(`data: ${chunk}\n\ndata: [DONE]\n\n`);
       });
     });
-    server.listen(0, '127.0.0.1');
+    const port = await listenOnLoopback(server);
     try {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error('Local test server has no TCP port');
-      }
-      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${address.port}/v1`);
+      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${port}/v1`);
       const rig = new TestRig();
       rig.setup('real CLI local model E2E profile');
-
-      await rig.run({ args: 'Respond with OK', timeoutMs: 20_000 });
-
-      const completionRequest = requests.find(
-        (request) => request.path === '/v1/chat/completions',
+      const profilePath = join(
+        requireTestDir(rig.testDir),
+        '.llxprt',
+        'profiles',
+        'local-model-e2e.json',
       );
-      expect({
-        path: completionRequest?.path,
-        model:
-          completionRequest === undefined
-            ? undefined
-            : JSON.parse(completionRequest.body).model,
-        reasoningEffort:
-          completionRequest === undefined
-            ? undefined
-            : JSON.parse(completionRequest.body).reasoning_effort,
-      }).toStrictEqual({
-        path: '/v1/chat/completions',
-        model: 'qwen3.5:2b',
-        reasoningEffort: 'none',
-      });
+
+      try {
+        await rig.run({ args: 'Respond with OK', timeoutMs: 20_000 });
+
+        const completionRequest = requests.find(
+          (request) => request.path === '/v1/chat/completions',
+        );
+        expect({
+          path: completionRequest?.path,
+          model:
+            completionRequest === undefined
+              ? undefined
+              : JSON.parse(completionRequest.body).model,
+          reasoningEffort:
+            completionRequest === undefined
+              ? undefined
+              : JSON.parse(completionRequest.body).reasoning_effort,
+          temperature:
+            completionRequest === undefined
+              ? undefined
+              : JSON.parse(completionRequest.body).temperature,
+          seed:
+            completionRequest === undefined
+              ? undefined
+              : JSON.parse(completionRequest.body).seed,
+        }).toStrictEqual({
+          path: '/v1/chat/completions',
+          model: 'qwen3.5:2b',
+          reasoningEffort: 'none',
+          temperature: 0,
+          seed: 20260101,
+        });
+      } catch (error) {
+        const capture = rig.getLastRunCapture();
+        throw new Error(
+          `Generated local-model profile CLI test failed: ${String(error)}\n` +
+            `profile=${profilePath}\n` +
+            `requests=${JSON.stringify(requests.map(({ path, receivedAt }) => ({ path, receivedAt })))}\n` +
+            `lastRunCapture=${JSON.stringify(capture)}`,
+        );
+      }
     } finally {
       server.closeAllConnections();
       server.close();
@@ -205,13 +251,9 @@ describe('TestRig setup and cleanup behavior', () => {
         );
       }, 1_500);
     });
-    server.listen(0, '127.0.0.1');
+    const port = await listenOnLoopback(server);
     try {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error('Local test server has no TCP port');
-      }
-      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${address.port}/v1`);
+      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${port}/v1`);
       const rig = new TestRig();
       rig.setup('local profile headers deadline');
       const profilePath = join(
@@ -255,13 +297,9 @@ describe('TestRig setup and cleanup behavior', () => {
         );
       }, 1_500);
     });
-    server.listen(0, '127.0.0.1');
+    const port = await listenOnLoopback(server);
     try {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error('Local test server has no TCP port');
-      }
-      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${address.port}/v1`);
+      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${port}/v1`);
       const rig = new TestRig();
       rig.setup('local profile SDK deadline');
       const profilePath = join(
@@ -300,13 +338,9 @@ describe('TestRig setup and cleanup behavior', () => {
     const server = createServer((_request, _response) => {
       // Keep the first response pending so only the CLI watchdog can end it.
     });
-    server.listen(0, '127.0.0.1');
+    const port = await listenOnLoopback(server);
     try {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error('Local test server has no TCP port');
-      }
-      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${address.port}/v1`);
+      setEnv('OPENAI_BASE_URL', `http://127.0.0.1:${port}/v1`);
       const rig = new TestRig();
       rig.setup('local profile watchdog');
       const profilePath = join(
@@ -317,6 +351,9 @@ describe('TestRig setup and cleanup behavior', () => {
       );
       const profile = JSON.parse(readFileSync(profilePath, 'utf8'));
       profile.ephemeralSettings['stream-first-response-timeout-ms'] = 100;
+      // A timed-out request is resent by default (issue #4093); with no
+      // resends the first timeout ends the run.
+      profile.ephemeralSettings['stream-timeout-retries'] = 0;
       writeFileSync(profilePath, JSON.stringify(profile));
 
       await expect(
@@ -369,9 +406,11 @@ describe('TestRig setup and cleanup behavior', () => {
     await firstRun;
   });
 
-  // The run is recorded before the CLI is spawned. Emptying PATH makes the
-  // spawn fail with ENOENT straight away, so the recording is observable
-  // without a real provider call and without leaving a child process behind.
+  // The run is recorded before the CLI is spawned. Selecting the installed
+  // `llxprt` binary and emptying PATH makes the spawn fail with ENOENT
+  // straight away, so the recording is observable without a real provider call
+  // and without leaving a child process behind. (The source-entry command is
+  // the absolute Bun path, which an empty PATH does not hide.)
   it('records a real-provider run to the ledger when LLXPRT_E2E_MODEL_LEDGER is set', async () => {
     const root = createRoot();
     setEnv('LLXPRT_DEFAULT_PROVIDER', 'openai');
@@ -379,6 +418,7 @@ describe('TestRig setup and cleanup behavior', () => {
     setEnv('OPENAI_API_KEY', 'test-key');
     setEnv('OPENAI_BASE_URL', 'http://127.0.0.1:1');
     setEnv('LLXPRT_TEST_PROFILE', undefined);
+    setEnv('INTEGRATION_TEST_USE_INSTALLED_LLXPRT', 'true');
     setEnv('PATH', join(root, 'no-executables-here'));
 
     const ledgerPath = join(root, 'ledger.jsonl');
@@ -449,6 +489,33 @@ describe('TestRig setup and cleanup behavior', () => {
     await rig.run({ args: 'test prompt' }).catch(() => {});
 
     expect(existsSync(ledgerPath)).toBe(false);
+  });
+
+  it('includes child output when a process times out', async () => {
+    const root = createRoot();
+    const context = {
+      command: process.execPath,
+      commandArgs: [
+        '-e',
+        "process.stdout.write('stdout-begin-marker' + 'x'.repeat(5000) + ' stdout tail'); process.stderr.write('stderr-begin-marker' + 'y'.repeat(5000) + ' stderr tail'); setInterval(() => {}, 1000)",
+      ],
+      testDir: root,
+      childEnv: { LLXPRT_FAKE_RESPONSES: 'test-fixture' },
+    };
+
+    const timeoutMessage = await spawnRunWithTimeout(
+      context,
+      {},
+      false,
+      (stdout) => stdout,
+      50,
+    ).catch((error: unknown) => String(error));
+
+    expect(timeoutMessage).toContain('stdout tail');
+    expect(timeoutMessage).toContain('stderr tail');
+    expect(timeoutMessage).not.toContain('stdout-begin-marker');
+    expect(timeoutMessage).not.toContain('stderr-begin-marker');
+    expect(timeoutMessage.length).toBeLessThan(8_200);
   });
 
   it('uses a per-run deadline without changing the default TestRig timeout', async () => {

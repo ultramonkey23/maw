@@ -12,28 +12,32 @@
  * Extracted from the original monolithic compression-retry.test.ts.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
-import { ChatSession } from '../../core/chatSession.js';
-import * as compressionFactory from '../compressionStrategyFactory.js';
-import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import { EmptySummaryError } from '@vybestack/llxprt-code-core/core/compression/types.js';
 import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/AgentRuntimeState.js';
 import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
+import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
 import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
-import type { ProviderRuntimeContext } from '@vybestack/llxprt-code-core/runtime/providerRuntimeContext.js';
-import { EmptySummaryError } from '@vybestack/llxprt-code-core/core/compression/types.js';
+import { createChatSessionRuntime } from '@vybestack/llxprt-code-test-utils/core/runtime.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { ChatSession } from '../../core/chatSession.js';
+import { chatSessionPorts } from '../../core/chatSessionPorts.js';
+import * as compressionFactory from '../compressionStrategyFactory.js';
 import { makeHttpError } from './compression-retry-helpers.js';
 
 const original = { ...(await import('@vybestack/llxprt-code-settings')) };
 void vi.mock('@vybestack/llxprt-code-settings', () => ({
   ...original,
-  Storage: {
-    ...original.Storage,
-    getGlobalConfigDir: vi.fn(() => '/tmp/llxprt-test-config'),
+  // Subclass so every static Storage path helper (spreading a class drops its
+  // non-enumerable statics) stays available to Config construction.
+  Storage: class TestStorage extends original.Storage {
+    static override getGlobalConfigDir(): string {
+      return '/tmp/llxprt-test-config';
+    }
   },
 }));
 
@@ -60,7 +64,6 @@ describe('Hard-limit compression behavior (Issue #1791)', () => {
     runtimeSetup = createChatSessionRuntime();
     providerRuntimeSnapshot = {
       ...runtimeSetup.runtime,
-      config: runtimeSetup.config,
     };
   });
 
@@ -124,10 +127,8 @@ describe('Hard-limit compression behavior (Issue #1791)', () => {
           target: null,
         },
       },
-      provider: createProviderAdapterFromManager(
-        runtimeSetup.config.getProviderManager(),
-      ),
-      telemetry: createTelemetryAdapterFromConfig(runtimeSetup.config),
+      provider: createProviderAdapterFromManager(runtimeSetup.providerManager),
+      telemetry: createTelemetryAdapter(runtimeSetup.config),
       tools: createToolRegistryViewFromRegistry(),
       providerRuntime: providerRuntimeSnapshot,
     });
@@ -139,7 +140,19 @@ describe('Hard-limit compression behavior (Issue #1791)', () => {
       embedContent: vi.fn(),
     };
 
-    return new ChatSession(view, mockContentGenerator, { maxOutputTokens }, []);
+    return new ChatSession(
+      chatSessionPorts(view),
+      runtimeSetup.config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockContentGenerator,
+      { maxOutputTokens },
+      [],
+    );
   }
 
   /**

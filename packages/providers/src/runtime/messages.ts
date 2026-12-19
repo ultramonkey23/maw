@@ -13,15 +13,15 @@
 export { MissingProviderRuntimeError } from '../errors.js';
 
 const PLAN_TAG = '@plan:PLAN-20251023-STATELESS-HARDENING.P10';
-const MISSING_RUNTIME_REQUIREMENTS = [
+const MISSING_RUNTIME_REQUIREMENTS = Object.freeze([
   '@requirement:REQ-SP4-001',
   '@requirement:REQ-SP4-004',
   '@requirement:REQ-SP4-005',
-] as const;
-const NORMALIZATION_REQUIREMENTS = [
+] as const);
+const NORMALIZATION_REQUIREMENTS = Object.freeze([
   '@requirement:REQ-SP4-002',
   '@requirement:REQ-SP4-005',
-] as const;
+] as const);
 
 function formatSteps(steps: readonly string[]): string {
   return steps.map((step) => `- ${step}`).join('\n');
@@ -52,9 +52,8 @@ export function formatMissingRuntimeMessage({
       ? missingFields.join(', ')
       : 'runtime registration';
   const remediationSteps = [
-    'Call activateIsolatedRuntimeContext()/setCliRuntimeContext() before consuming CLI helpers.',
-    'Run registerCliProviderInfrastructure() within the activation scope so Config, SettingsService, and ProviderManager are stored.',
-    'If running tests, invoke configureCliStatelessHardening("strict") to verify the runtime wiring or temporarily switch to "legacy" only while debugging migrations.',
+    'Activate the owning runtime before consuming CLI helpers.',
+    'Pass the owning Config and provider manager explicitly to the runtime operation.',
     ...extraSteps,
   ];
 
@@ -89,7 +88,7 @@ export function formatNormalizationFailureMessage({
     missingFields.length > 0 ? missingFields.join(', ') : 'runtime metadata';
   const stageSuffix = stage ? ` (${stage})` : '';
   const remediationSteps = [
-    'Invoke ensureStatelessProviderReady() so ProviderManager receives normalized settings/config/metadata.',
+    'Supply the owning runtime context when preparing a stateless provider invocation.',
     'Re-run profile bootstrap (e.g., llx profile apply <name>) to refresh the runtime Config + SettingsService pair.',
     'Review docs/release-notes/2025-10.md#cli-guard-messaging--diagnostics for the required runtime inputs.',
     ...extraSteps,

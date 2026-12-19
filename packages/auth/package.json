@@ -70,6 +70,11 @@
       "types": "./dist/src/mcp-auth-provider-type.d.ts",
       "bun": "./src/mcp-auth-provider-type.ts",
       "import": "./dist/src/mcp-auth-provider-type.js"
+    },
+    "./network-fetch.js": {
+      "types": "./dist/src/network-fetch.d.ts",
+      "bun": "./src/network-fetch.ts",
+      "import": "./dist/src/network-fetch.js"
     }
   },
   "scripts": {
@@ -99,6 +104,6 @@
     "typescript": "^5.3.3"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=24.22.1"
   }
 }

@@ -3,42 +3,23 @@
  * Copyright 2025 Vybestack LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import type { CommandOwnerFixture } from '../../__tests__/mockCommandContext.js';
 
-import {
-  vi,
-  describe,
-  it,
-  expect,
-  beforeEach,
-  afterEach,
-  type Mock,
-} from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { initCommand } from './initCommand.js';
+import { createInitCommand } from './initCommand.js';
 import { createMockCommandContext } from '../../__tests__/mockCommandContext.js';
-import { type CommandContext } from './types.js';
-
-// Mock the 'fs' module
-const realFsModule = { ...(await import('fs')) };
-
-void vi.mock('fs', () => {
-  const actual = realFsModule;
-  return {
-    ...actual,
-    default: actual,
-    existsSync: vi.fn(),
-    writeFileSync: vi.fn(),
-  };
-});
 
 describe('initCommand', () => {
-  let mockContext: CommandContext;
-  const targetDir = '/test/dir';
-  const llxprtMdPath = path.join(targetDir, 'LLXPRT.md');
+  let mockContext: CommandOwnerFixture;
+  let targetDir: string;
+  let llxprtMdPath: string;
 
   beforeEach(() => {
-    // Create a fresh mock context for each test
+    targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llxprt-init-'));
+    llxprtMdPath = path.join(targetDir, 'LLXPRT.md');
     mockContext = createMockCommandContext({
       services: {
         config: {
@@ -49,39 +30,35 @@ describe('initCommand', () => {
   });
 
   afterEach(() => {
-    // Clear all mocks after each test
-    vi.clearAllMocks();
+    fs.rmSync(targetDir, { recursive: true, force: true });
   });
 
+  const runInit = (): ReturnType<
+    NonNullable<ReturnType<typeof createInitCommand>['action']>
+  > =>
+    createInitCommand(
+      mockContext.services.config?.getTargetDir(),
+      mockContext.ui.addItem,
+    ).action!(mockContext, '');
+
   it('should inform the user if LLXPRT.md already exists', async () => {
-    // Arrange: Simulate that the file exists
-    (fs.existsSync as Mock<typeof fs.existsSync>).mockReturnValue(true);
+    fs.writeFileSync(llxprtMdPath, 'my notes');
 
-    // Act: Run the command's action
-    const result = await initCommand.action!(mockContext, '');
+    const result = await runInit();
 
-    // Assert: Check for the correct informational message
     expect(result).toStrictEqual({
       type: 'message',
       messageType: 'info',
       content:
         'A LLXPRT.md file already exists in this directory. No changes were made.',
     });
-    // Assert: Ensure no file was written
-    expect(fs.writeFileSync).not.toHaveBeenCalled();
+    expect(fs.readFileSync(llxprtMdPath, 'utf8')).toBe('my notes');
   });
 
   it('should create LLXPRT.md and submit a prompt if it does not exist', async () => {
-    // Arrange: Simulate that the file does not exist
-    (fs.existsSync as Mock<typeof fs.existsSync>).mockReturnValue(false);
+    const result = await runInit();
 
-    // Act: Run the command's action
-    const result = await initCommand.action!(mockContext, '');
-
-    // Assert: Check that writeFileSync was called correctly
-    expect(fs.writeFileSync).toHaveBeenCalledWith(llxprtMdPath, '', 'utf8');
-
-    // Assert: Check that an informational message was added to the UI
+    expect(fs.readFileSync(llxprtMdPath, 'utf8')).toBe('');
     expect(mockContext.ui.addItem).toHaveBeenCalledWith(
       {
         type: 'info',
@@ -89,23 +66,40 @@ describe('initCommand', () => {
       },
       expect.any(Number),
     );
-
-    // Assert: Check that the correct prompt is submitted
-    expect(result.type).toBe('submit_prompt');
+    if (result?.type !== 'submit_prompt')
+      throw new Error('Expected submitted prompt');
     expect(result.content).toContain(
       'You are an AI agent that brings the power of multiple LLM providers',
     );
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'should not create a file through a dangling LLXPRT.md symlink',
+    async () => {
+      const elsewhere = path.join(targetDir, 'elsewhere.txt');
+      fs.symlinkSync(elsewhere, llxprtMdPath);
+
+      const result = await runInit();
+
+      expect(result).toStrictEqual({
+        type: 'message',
+        messageType: 'info',
+        content:
+          'A LLXPRT.md file already exists in this directory. No changes were made.',
+      });
+      expect(fs.existsSync(elsewhere)).toBe(false);
+    },
+  );
+
   it('should return an error if config is not available', async () => {
-    // Arrange: Create a context without config
     const noConfigContext = createMockCommandContext();
     noConfigContext.services.config = null;
 
-    // Act: Run the command's action
-    const result = await initCommand.action!(noConfigContext, '');
+    const result = await createInitCommand(
+      noConfigContext.services.config?.getTargetDir(),
+      noConfigContext.ui.addItem,
+    ).action!(noConfigContext, '');
 
-    // Assert: Check for the correct error message
     expect(result).toStrictEqual({
       type: 'message',
       messageType: 'error',

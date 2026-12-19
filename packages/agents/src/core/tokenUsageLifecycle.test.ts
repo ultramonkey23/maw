@@ -1,3 +1,8 @@
+import { RootTelemetry } from '@vybestack/llxprt-code-telemetry';
+import { afterEach as closeInvocationRoots } from 'bun:test';
+import { SessionSettingsOwner } from '@vybestack/llxprt-code-core/session/session-settings-owner.js';
+const retainedInvocationOwners: SessionSettingsOwner[] = [];
+
 /**
  * @license
  * Copyright 2026 Vybestack LLC
@@ -30,7 +35,7 @@ import { createAgentRuntimeState } from '@vybestack/llxprt-code-core/runtime/Age
 import { createAgentRuntimeContext } from '@vybestack/llxprt-code-core/runtime/createAgentRuntimeContext.js';
 import {
   createProviderAdapterFromManager,
-  createTelemetryAdapterFromConfig,
+  createTelemetryAdapter,
   createToolRegistryViewFromRegistry,
 } from '@vybestack/llxprt-code-core/runtime/runtimeAdapters.js';
 import { HistoryService } from '@vybestack/llxprt-code-core/services/history/HistoryService.js';
@@ -40,6 +45,10 @@ import type {
   StrategyCompressionResult,
 } from '@vybestack/llxprt-code-core/core/compression/types.js';
 import type { CompressionProviderResult } from '@vybestack/llxprt-code-core/core/compression/types.js';
+import type { NetworkFetch } from '@vybestack/llxprt-code-core/utils/fetch.js';
+
+const requestFetch: NetworkFetch = () =>
+  Promise.reject(new Error('This test must not make network requests'));
 
 // ---------------------------------------------------------------------------
 // Temp file helpers
@@ -86,7 +95,6 @@ function buildCompressionHandler(logFile: string): {
   const runtimeSetup = createChatSessionRuntime();
   const providerRuntimeSnapshot: ProviderRuntimeContext = {
     ...runtimeSetup.runtime,
-    config: runtimeSetup.config,
   };
 
   const runtimeState = createAgentRuntimeState({
@@ -130,7 +138,20 @@ function buildCompressionHandler(logFile: string): {
   );
   vi.spyOn(historyService, 'getCacheAnchorSeq').mockReturnValue(0);
 
+  const invocationOwner = new SessionSettingsOwner(
+    runtimeSetup.settingsService,
+  );
+  retainedInvocationOwners.push(invocationOwner);
   const view = createAgentRuntimeContext({
+    prepareProviderInvocation: (name, parameters, signal) =>
+      invocationOwner.prepareProviderInvocation(
+        runtimeState.runtimeId,
+        name,
+        parameters,
+        signal,
+        undefined,
+        requestFetch,
+      ),
     state: runtimeState,
     history: historyService,
     settings: {
@@ -139,10 +160,16 @@ function buildCompressionHandler(logFile: string): {
       preserveThreshold: 0.2,
       telemetry: { enabled: false, target: null },
     },
-    provider: createProviderAdapterFromManager(
-      runtimeSetup.config.getProviderManager(),
+    provider: createProviderAdapterFromManager(runtimeSetup.providerManager),
+    telemetry: createTelemetryAdapter(
+      runtimeSetup.config,
+      RootTelemetry.prepare({
+        enabled: false,
+        sessionId: 'isolated-adapter-fixture',
+        maxBytes: 1024,
+        maxFiles: 1,
+      }),
     ),
-    telemetry: createTelemetryAdapterFromConfig(runtimeSetup.config),
     tools: createToolRegistryViewFromRegistry(),
     providerRuntime: providerRuntimeSnapshot,
   });
@@ -162,13 +189,18 @@ function buildCompressionHandler(logFile: string): {
 
   const handler = new CompressionHandler(
     view,
+    runtimeSetup.config,
     historyService,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
     {},
     providerResolver,
     hookTrigger,
   );
 
-  const logger = new TokenUsageLogger(true, logFile);
+  const logger = new TokenUsageLogger('debug', logFile);
   handler.tokenUsageLogger = logger;
 
   return { handler, logger };
@@ -218,6 +250,11 @@ function installCompressingStrategy(): void {
                 originalMessageCount: context.history.length,
                 compressedMessageCount: 3,
                 strategyUsed: 'middle-out',
+                auditProvenance: {
+                  summaryAuthorModel: COMPRESSION_MODEL,
+                  summaryAuthorProvider: COMPRESSION_PROVIDER,
+                  compressionStrategy: 'middle-out',
+                },
                 llmCallMade: true,
                 topPreserved: 0,
                 bottomPreserved: 2,
@@ -236,6 +273,11 @@ function installCompressingStrategy(): void {
 }
 
 describe('TokenUsageLogger — lifecycle event emission (issue #3130 slice 5)', () => {
+  closeInvocationRoots(async () => {
+    for (const owner of retainedInvocationOwners.splice(0))
+      await owner.dispose();
+  });
+
   let logFile: string;
 
   beforeEach(() => {
@@ -360,7 +402,7 @@ describe('TokenUsageLogger — lifecycle event emission (issue #3130 slice 5)', 
     const { handler } = buildCompressionHandler(logFile);
 
     // Replace logger with a disabled one
-    handler.tokenUsageLogger = new TokenUsageLogger(false, logFile);
+    handler.tokenUsageLogger = new TokenUsageLogger('off', logFile);
 
     await handler.performCompression('test-prompt-disabled');
 

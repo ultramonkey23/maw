@@ -6,25 +6,34 @@
  * Behavioral tests for the /continue command.
  * @plan PLAN-20260214-SESSIONBROWSER.P19
  */
+import type { CommandOwnerFixture } from '../../../__tests__/mockCommandContext.js';
 
 import { assertNotNull } from '@vybestack/llxprt-code-test-utils';
-import { describe, it, expect, beforeEach } from 'bun:test';
+import { describe, it, expect, beforeEach, vi } from 'bun:test';
 import * as fc from 'fast-check';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { continueCommand } from '../continueCommand.js';
+import { useOwnerSessionAgents } from '../../hooks/__tests__/owner-session-agents.js';
+import { createContinueCommandForTest } from './continue-command-test-owner.js';
 import { createMockCommandContext } from '../../../__tests__/mockCommandContext.js';
 import {
   exportSessionMediaPackage,
   LocalMediaStore,
-  RecordingIntegration,
   SessionDiscovery,
   SessionRecordingService,
 } from '@vybestack/llxprt-code-core';
 import type {
-  CommandContext,
   SlashCommandActionReturn,
   MessageActionReturn,
   OpenDialogActionReturn,
@@ -36,6 +45,7 @@ import type {
   LiteralArgument,
 } from '../schema/types.js';
 import { assertDefined, assertType } from '../../../__tests__/assertions.js';
+import { debugLogger } from '@vybestack/llxprt-code-telemetry';
 
 /**
  * Helper to narrow a command argument to the ValueArgument variant.
@@ -85,38 +95,61 @@ function isPerformResumeAction(
   return result !== undefined && result.type === 'perform_resume';
 }
 
-class ExportBoundaryRecordingService extends SessionRecordingService {
-  async flushInitialContent(): Promise<void> {
-    await super.flush();
-  }
-
-  override async flush(): Promise<void> {
-    this.recordContent({
-      speaker: 'human',
-      blocks: [{ type: 'text', text: 'active recording boundary' }],
-    });
-    await super.flush();
-  }
-}
-
-class RejectingFlushRecordingService extends SessionRecordingService {
-  private rejectNextFlush = true;
-
-  override async flush(): Promise<void> {
-    if (this.rejectNextFlush) {
-      this.rejectNextFlush = false;
-      throw new Error('integration flush rejected');
-    }
-    await super.flush();
-  }
-}
-
 describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
-  let ctx: CommandContext;
+  const openAgent = useOwnerSessionAgents();
+  let ctx: CommandOwnerFixture;
+  let media: LocalMediaStore | undefined;
+  const continueCommand = createContinueCommandForTest(
+    () => ctx,
+    () => media,
+  );
 
   beforeEach(() => {
+    media = undefined;
     ctx = createMockCommandContext();
   });
+
+  it('exports the active facade recording even when a borrowed sibling cleared the Config pointer', async () => {
+    const { agent, config } = await openAgent();
+    const sibling = await openAgent();
+    await agent.setHistory([
+      {
+        speaker: 'human',
+        blocks: [{ type: 'text', text: 'owner export' }],
+      },
+    ]);
+    await agent.session.setRecording({ enabled: true });
+    await sibling.agent.dispose();
+    await agent.addHistory({
+      speaker: 'human',
+      blocks: [{ type: 'text', text: 'pending export boundary' }],
+    });
+    const path = agent.session.getRecording().path;
+    if (path === undefined) throw new Error('Expected active recording path');
+    const sessionInfo = (await agent.session.listSessions()).at(0);
+    if (sessionInfo === undefined) throw new Error('Expected listed session');
+    const destination = join(config.projectTempDir, 'owner-export');
+    const commandContext = createMockCommandContext({
+      services: {
+        agent,
+        config: {
+          isInteractive: () => true,
+          projectChatsDir: join(config.projectTempDir, 'chats'),
+          projectTempDir: config.projectTempDir,
+        },
+      },
+    });
+    ctx = commandContext;
+    const result = await continueCommand.action!(
+      commandContext,
+      `export ${sessionInfo.id} ${destination}`,
+    );
+    assertType(result, isMessageAction);
+    expect(result.messageType).toBe('info');
+    expect(
+      await readFile(join(destination, 'session.jsonl'), 'utf8'),
+    ).toContain('pending export boundary');
+  }, 30000);
 
   describe('No-args path @requirement:REQ-EN-001', () => {
     it('returns dialog action when interactive with no args', async () => {
@@ -392,11 +425,8 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
           services: {
             config: {
               isInteractive: () => true,
-              storage: {
-                getProjectChatsDir: () => chatsDir,
-                getProjectTempDir: () => projectTempDir,
-              },
-              getLocalMediaStore: () => undefined,
+              projectChatsDir: chatsDir,
+              projectTempDir,
             },
           },
         });
@@ -415,6 +445,78 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
         expect(values).toContain('release-ready');
         expect(values).toContain(sessionId);
       } finally {
+        try {
+          await recording.dispose();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    });
+  });
+
+  describe('Tab completion with an unreadable recording (issue #3732)', () => {
+    it('still completes healthy sessions and reports the skipped recording on the debug log', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'continue-completion-bad-'));
+      const projectTempDir = join(root, 'completion-project');
+      const chatsDir = join(projectTempDir, 'chats');
+      const recording = new SessionRecordingService({
+        sessionId: randomUUID(),
+        projectHash: 'completion-project',
+        chatsDir,
+        workspaceDirs: [root],
+        provider: 'test-provider',
+        model: 'test-model',
+      });
+      const warnings: string[] = [];
+      const warn = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation((...args: unknown[]) => {
+          warnings.push(args.map(String).join(' '));
+        });
+
+      try {
+        recording.recordContent({
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'healthy content' }],
+        });
+        await recording.flush();
+        await mkdir(chatsDir, { recursive: true });
+        const brokenPath = join(
+          chatsDir,
+          'session-2026-10-08T21-18-08-broken000001.jsonl',
+        );
+        await writeFile(brokenPath, '', 'utf-8');
+
+        ctx = createMockCommandContext({
+          services: {
+            config: {
+              isInteractive: () => true,
+              projectChatsDir: chatsDir,
+              projectTempDir,
+            },
+          },
+        });
+        const schema = continueCommand.schema;
+        assertDefined(schema);
+        const firstArg = schema[0];
+        assertDefined(firstArg);
+        assertType(firstArg, isValueArgument);
+        assertDefined(firstArg.completer);
+
+        const completions = await firstArg.completer(ctx, '', mockTokenInfo());
+        const values = completions.map((completion) =>
+          typeof completion === 'string' ? completion : completion.value,
+        );
+
+        expect({
+          values,
+          warnings: warnings.map((text) => text.includes(brokenPath)),
+        }).toStrictEqual({
+          values: ['latest', recording.getSessionId()],
+          warnings: [true],
+        });
+      } finally {
+        warn.mockRestore();
         try {
           await recording.dispose();
         } finally {
@@ -457,15 +559,13 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
         rootDirectory: join(projectTemp, 'media'),
         quotaBytes: 1024,
       });
+      media = destinationStore;
       ctx = createMockCommandContext({
         services: {
           config: {
             isInteractive: () => false,
-            storage: {
-              getProjectChatsDir: () => destinationChats,
-              getProjectTempDir: () => projectTemp,
-            },
-            getLocalMediaStore: () => destinationStore,
+            projectChatsDir: destinationChats,
+            projectTempDir: projectTemp,
           },
         },
         ui: {
@@ -495,147 +595,84 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
       }
     });
 
-    it('awaits integration and active recording flushes before exporting', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'continue-export-'));
-      const projectTemp = join(root, 'portable-project');
-      const chatsDir = join(projectTemp, 'chats');
-      const mediaStore = new LocalMediaStore({
-        rootDirectory: join(projectTemp, 'media'),
-        quotaBytes: 1024,
-      });
-      const recording = new ExportBoundaryRecordingService({
-        sessionId: randomUUID(),
-        projectHash: 'portable-project',
-        chatsDir,
-        workspaceDirs: [],
-        provider: 'test',
-        model: 'test',
-        mediaStore,
-      });
-      recording.recordContent({
-        speaker: 'human',
-        blocks: [{ type: 'text', text: 'discoverable export' }],
-      });
-      await recording.flushInitialContent();
-      const integrationRecording = new SessionRecordingService({
-        sessionId: randomUUID(),
-        projectHash: 'portable-project',
-        chatsDir,
-        workspaceDirs: [],
-        provider: 'test',
-        model: 'test',
-      });
-      integrationRecording.recordContent({
-        speaker: 'human',
-        blocks: [{ type: 'text', text: 'integration boundary' }],
-      });
-      const integration = new RecordingIntegration(integrationRecording);
-      const packageDirectory = join(root, 'exported-session');
-      ctx = createMockCommandContext({
-        services: {
-          config: {
-            isInteractive: () => true,
-            storage: {
-              getProjectChatsDir: () => chatsDir,
-              getProjectTempDir: () => projectTemp,
-            },
-            getLocalMediaStore: () => mediaStore,
-            getSessionRecordingService: () => recording,
-          },
+    it('returns the owner export error without publishing a package', async () => {
+      const { agent } = await openAgent();
+      await agent.setHistory([
+        {
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'failed export' }],
         },
-        recordingIntegration: integration,
-      });
-
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const sessionInfo = (await agent.session.listSessions()).at(0);
+      if (sessionInfo === undefined) throw new Error('Expected listed session');
+      const sourcePath = agent.session.getRecording().path;
+      if (sourcePath === undefined) throw new Error('Expected recording path');
+      // A truncated JSON line fails the owner's replay on every platform
+      // after staging begins; the staging directory is then removed cleanly,
+      // so the owner's own error is what surfaces rather than an aggregate.
+      await appendFile(sourcePath, '{"v":1,"seq":99,"type":"truncated"\n');
+      const destinationParent = await mkdtemp(
+        join(tmpdir(), 'continue-export-failure-'),
+      );
       try {
+        const destination = join(destinationParent, 'package');
+        ctx = createMockCommandContext({ services: { agent } });
         const result = await continueCommand.action!(
           ctx,
-          `export ${recording.getSessionId()} ${packageDirectory}`,
+          `export ${sessionInfo.id} ${destination}`,
         );
-
-        assertType(result, isMessageAction);
-        expect(result.messageType).toBe('info');
-        expect(
-          await readFile(join(packageDirectory, 'session.jsonl'), 'utf8'),
-        ).toContain('active recording boundary');
-        const integrationPath = integrationRecording.getFilePath();
-        assertNotNull(integrationPath, 'Expected integration recording path');
-        expect(await readFile(integrationPath, 'utf8')).toContain(
-          'integration boundary',
-        );
-      } finally {
-        await integration.dispose();
-        await integrationRecording.dispose();
-        await recording.dispose();
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-
-    it('propagates an integration flush failure without publishing an export', async () => {
-      const root = await mkdtemp(join(tmpdir(), 'continue-export-failure-'));
-      const projectTemp = join(root, 'portable-project');
-      const chatsDir = join(projectTemp, 'chats');
-      const mediaStore = new LocalMediaStore({
-        rootDirectory: join(projectTemp, 'media'),
-        quotaBytes: 1024,
-      });
-      const recording = new SessionRecordingService({
-        sessionId: randomUUID(),
-        projectHash: 'portable-project',
-        chatsDir,
-        workspaceDirs: [],
-        provider: 'test',
-        model: 'test',
-        mediaStore,
-      });
-      recording.recordContent({
-        speaker: 'human',
-        blocks: [{ type: 'text', text: 'discoverable failed export' }],
-      });
-      await recording.flush();
-      const integrationRecording = new RejectingFlushRecordingService({
-        sessionId: randomUUID(),
-        projectHash: 'portable-project',
-        chatsDir,
-        workspaceDirs: [],
-        provider: 'test',
-        model: 'test',
-      });
-      const integration = new RecordingIntegration(integrationRecording);
-      const packageDirectory = join(root, 'must-not-exist');
-      ctx = createMockCommandContext({
-        services: {
-          config: {
-            isInteractive: () => true,
-            storage: {
-              getProjectChatsDir: () => chatsDir,
-              getProjectTempDir: () => projectTemp,
-            },
-            getLocalMediaStore: () => mediaStore,
-            getSessionRecordingService: () => recording,
-          },
-        },
-        recordingIntegration: integration,
-      });
-
-      try {
-        const result = await continueCommand.action!(
-          ctx,
-          `export ${recording.getSessionId()} ${packageDirectory}`,
-        );
-
         assertType(result, isMessageAction);
         expect(result.messageType).toBe('error');
-        expect(result.content).toContain('integration flush rejected');
-        await expect(stat(packageDirectory)).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
+        expect(result.content).toMatch(/^JSON Parse error/);
+        expect(await readdir(destinationParent)).toStrictEqual([]);
       } finally {
-        await integration.dispose();
-        await integrationRecording.dispose();
-        await recording.dispose();
-        await rm(root, { recursive: true, force: true });
+        await rm(destinationParent, { recursive: true, force: true });
       }
-    });
+    }, 30000);
+
+    it('reports the aggregate failure when the staging cleanup also fails', async () => {
+      const { agent } = await openAgent();
+      await agent.setHistory([
+        {
+          speaker: 'human',
+          blocks: [{ type: 'text', text: 'failed export and cleanup' }],
+        },
+      ]);
+      await agent.session.setRecording({ enabled: true });
+      const sessionInfo = (await agent.session.listSessions()).at(0);
+      if (sessionInfo === undefined) throw new Error('Expected listed session');
+      const sourcePath = agent.session.getRecording().path;
+      if (sourcePath === undefined) throw new Error('Expected recording path');
+      // A destination that runs through the recording file cannot be created,
+      // and removing the staging directory beneath it fails as well wherever
+      // the platform reports a path through a file as ENOTDIR. Windows reports
+      // it as absent, so there the cleanup succeeds and the owner's own error
+      // is what is returned; the probe selects the matching expectation.
+      const destination = join(sourcePath, 'not-a-directory');
+      const cleanupFails = await rm(`${destination}.probe.tmp`, {
+        recursive: true,
+        force: true,
+      }).then(
+        () => false,
+        () => true,
+      );
+      ctx = createMockCommandContext({ services: { agent } });
+      const result = await continueCommand.action!(
+        ctx,
+        `export ${sessionInfo.id} ${destination}`,
+      );
+      assertType(result, isMessageAction);
+      expect(result.messageType).toBe('error');
+      expect(result.content).toMatch(
+        cleanupFails
+          ? /^Session package export and cleanup failed$/
+          : /ENOTDIR/,
+      );
+      await expect(stat(destination)).rejects.toMatchObject({
+        code: process.platform === 'win32' ? 'ENOENT' : 'ENOTDIR',
+      });
+    }, 30000);
 
     it('validates an import into a staged resume action without publishing it', async () => {
       const root = await mkdtemp(join(tmpdir(), 'continue-import-'));
@@ -675,15 +712,13 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
         rootDirectory: join(destinationProject, 'media'),
         quotaBytes: 1024,
       });
+      media = destinationStore;
       ctx = createMockCommandContext({
         services: {
           config: {
             isInteractive: () => true,
-            storage: {
-              getProjectChatsDir: () => destinationChats,
-              getProjectTempDir: () => join(root, 'portable-project'),
-            },
-            getLocalMediaStore: () => destinationStore,
+            projectChatsDir: destinationChats,
+            projectTempDir: join(root, 'portable-project'),
           },
         },
       });
@@ -756,15 +791,13 @@ describe('continueCommand @plan:PLAN-20260214-SESSIONBROWSER.P19', () => {
         rootDirectory: join(destinationProject, 'media'),
         quotaBytes: 1024,
       });
+      media = destinationStore;
       ctx = createMockCommandContext({
         services: {
           config: {
             isInteractive: () => true,
-            storage: {
-              getProjectChatsDir: () => destinationChats,
-              getProjectTempDir: () => join(root, 'portable-project'),
-            },
-            getLocalMediaStore: () => destinationStore,
+            projectChatsDir: destinationChats,
+            projectTempDir: join(root, 'portable-project'),
           },
         },
       });

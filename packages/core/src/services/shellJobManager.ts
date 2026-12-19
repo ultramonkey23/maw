@@ -6,12 +6,10 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
-import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { getShellConfiguration } from '../utils/shell-utils.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
-  SIGKILL_TIMEOUT_MS,
   boundedTaskkill,
   isKillablePid,
   type TaskkillResult,
@@ -23,7 +21,7 @@ import {
   applyTerminal,
   childIsRunning,
   createJobContext,
-  killProcessGroupSafe,
+  emitTerminalEvent,
   readJobState,
   type ShellJobContext,
 } from './shellJobInternal.js';
@@ -37,6 +35,7 @@ import {
   type ShellJob,
   type ShellJobLaunchInput,
   type ShellJobRecord,
+  type ShellProcessIdentity,
   type ShellJobState,
   type ShellJobTailOptions,
   type ShellJobTailResult,
@@ -44,10 +43,14 @@ import {
 } from './shellJobTypes.js';
 import { ShellExecutionService } from './shellExecutionService.js';
 import {
-  spawnDetached,
   spawnWindowsBackground,
   type SpawnedProcess,
 } from './shellJobSpawn.js';
+import { spawnShellJobGroup, type ShellJobGroup } from './shellJobGroup.js';
+import {
+  ShellJobDisposalError,
+  type SurvivorInfo,
+} from './shellJobDisposalError.js';
 
 export type {
   ShellJob,
@@ -72,7 +75,7 @@ export interface ShellJobPrefixLookup {
  * never a numeric pid alone — which is safe against PID reuse.
  */
 export interface SurvivorEntry {
-  readonly child: ChildProcess;
+  readonly child: ShellProcessIdentity;
   readonly pid: number | undefined;
 }
 
@@ -85,42 +88,12 @@ export function survivorNeedsReap(entry: SurvivorEntry): boolean {
   return childIsRunning(entry.child);
 }
 
-/**
- * Structured information about a surviving process tree that dispose() could
- * not kill. Each entry carries the job id, its pid, and the exact remediation
- * command a human can run to force-kill the tree.
- */
-export interface SurvivorInfo {
-  readonly id: string;
-  readonly pid: number | undefined;
-  readonly remediation: string;
-}
+export { ShellJobDisposalError } from './shellJobDisposalError.js';
+export type { SurvivorInfo } from './shellJobDisposalError.js';
 
 /**
- * Thrown by {@link ShellJobManager.dispose} when one or more Windows process
- * trees could not be killed after bounded retry. The error carries the
- * surviving job ids, their pids, and the exact `taskkill /T /F /PID <pid>`
- * remediation command for each so the caller (or human operator) can act.
- */
-export class ShellJobDisposalError extends Error {
-  readonly survivors: readonly SurvivorInfo[];
-
-  constructor(survivors: readonly SurvivorInfo[]) {
-    const lines = survivors
-      .map((s) => `  job ${s.id} (pid ${s.pid}): ${s.remediation}`)
-      .join('\n');
-    super(
-      `dispose() could not kill ${survivors.length} surviving process tree(s):\n${lines}`,
-    );
-    this.name = 'ShellJobDisposalError';
-    this.survivors = survivors;
-  }
-}
-
-/**
- * Manages background shell jobs using direct detached spawn. Each job runs in
- * its own process group; cancellation targets the group with SIGTERM → SIGKILL
- * escalation. Terminal transitions are exactly-once through a guarded primitive.
+ * Manages background shell jobs with a self-signalling POSIX group supervisor.
+ * Command results and observed group drain have separate lifetimes. Terminal transitions are exactly-once through a guarded primitive.
  *
  * Under Bun, `Bun.spawn` is used instead of `node:child_process.spawn` because
  * Bun's ChildProcess `exit` event is intermittently not delivered for the first
@@ -153,12 +126,20 @@ export class ShellJobManager {
    * the check and the assignment.
    */
   private disposalPromise: Promise<void> | null = null;
+  private readonly notificationErrors: unknown[] = [];
+  private readonly posixGroups = new Map<string, ShellJobGroup>();
+  private ownershipLost = false;
+  private readonly windowsKills = new Set<Promise<TaskkillResult>>();
+  private readonly windowsKillFailures: Error[] = [];
+  private readonly groupErrors: unknown[] = [];
+  private readonly terminationPlatform: NodeJS.Platform;
 
   constructor(options?: {
     maxBackgroundJobs?: number;
     logMaxBytes?: number;
     baseDir?: string;
     taskkillImpl?: (pid: number) => Promise<TaskkillResult>;
+    terminationPlatform?: NodeJS.Platform;
   }) {
     this.emitter = new EventEmitter();
     this.emitter.setMaxListeners(50);
@@ -168,6 +149,7 @@ export class ShellJobManager {
     this.logMaxBytes = options?.logMaxBytes ?? DEFAULT_LOG_MAX_BYTES;
     this.logStore = new ShellJobLogStore(options?.baseDir);
     this.taskkillImpl = options?.taskkillImpl ?? boundedTaskkill;
+    this.terminationPlatform = options?.terminationPlatform ?? os.platform();
   }
 
   setMaxBackgroundJobs(max: number): void {
@@ -185,9 +167,11 @@ export class ShellJobManager {
    * failure, or spawn-setup failure.
    */
   launch(input: ShellJobLaunchInput): ShellJob {
-    if (this.disposalPromise !== null) {
+    if (this.disposalPromise !== null || this.ownershipLost) {
       throw new Error(
-        'Cannot launch a background job: ShellJobManager is disposing or disposed.',
+        this.ownershipLost
+          ? 'Cannot launch a background job: shell supervisor ownership was lost.'
+          : 'Cannot launch a background job: ShellJobManager is disposing or disposed.',
       );
     }
     // On Windows, live survivors (unkillable process trees whose budget was
@@ -229,14 +213,7 @@ export class ShellJobManager {
       throw e;
     }
 
-    const { executable, argsPrefix, env } = this.prepareSpawn();
-    const spawned = spawnDetached(
-      executable,
-      [...argsPrefix, input.command],
-      input.cwd,
-      env,
-      logFd,
-    );
+    const spawned = this.spawnPosix(input, id, logFd);
 
     let resolveTerminal!: () => void;
     const terminalPromise = new Promise<void>((resolve) => {
@@ -254,22 +231,17 @@ export class ShellJobManager {
       logPath,
       child: spawned.child,
       exited: spawned.exited,
-      onError: spawned.onError,
+      onError: (handler) => spawned.onError(handler),
       terminalPromise,
       resolveTerminal,
     };
     record.phase = null;
 
     const ctx = createJobContext(record, this.emitter);
+    this.retainGroup(ctx, spawned);
     this.attachListeners(ctx);
     this.jobs.set(id, ctx);
     this.budget.consume();
-
-    try {
-      fs.closeSync(logFd);
-    } catch {
-      // Parent's copy of the fd may already be closed by the OS after spawn.
-    }
 
     this.ensureCapPollRunning();
     return toPublicJob(record);
@@ -278,7 +250,7 @@ export class ShellJobManager {
   /**
    * Windows-specific launch path using Start-Process semantics. Opens a
    * stdout/stderr log pair, spawns via spawnWindowsBackground, and registers
-   * the job. The POSIX path in launch() stays byte-for-byte unchanged.
+   * the job.
    */
   private launchWindows(input: ShellJobLaunchInput, id: string): ShellJob {
     let logPath: string;
@@ -341,6 +313,51 @@ export class ShellJobManager {
 
     this.ensureCapPollRunning();
     return toPublicJob(record);
+  }
+
+  private spawnPosix(
+    input: ShellJobLaunchInput,
+    id: string,
+    logFd: number,
+  ): ShellJobGroup {
+    try {
+      const { executable, argsPrefix, env } = this.prepareSpawn();
+      return spawnShellJobGroup(
+        executable,
+        [...argsPrefix, input.command],
+        input.cwd,
+        env,
+        logFd,
+      );
+    } catch (error) {
+      this.budget.release();
+      this.logStore.deleteLog(id);
+      throw error;
+    } finally {
+      fs.closeSync(logFd);
+    }
+  }
+
+  private retainGroup(ctx: ShellJobContext, group: ShellJobGroup): void {
+    this.posixGroups.set(ctx.record.id, group);
+    group.onOwnershipLost((error) => {
+      this.ownershipLost = true;
+      debugLogger.error('[ShellJobManager] ownership lost:', error);
+    });
+    void group.drained.then(
+      () => {
+        this.posixGroups.delete(ctx.record.id);
+        this.enforceRetention();
+      },
+      (error: unknown) => {
+        this.ownershipLost = true;
+        this.groupErrors.push(error);
+        this.handleError(
+          ctx,
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      },
+    );
   }
 
   private prepareSpawn(): {
@@ -469,6 +486,7 @@ export class ShellJobManager {
       this.budget.releaseActive();
       this.maybeStopCapPoll();
       this.enforceRetention();
+      this.notificationErrors.push(...emitTerminalEvent(ctx, state));
     }
   }
 
@@ -487,12 +505,16 @@ export class ShellJobManager {
       return false;
     }
     if (ctx.record.state !== 'running') {
+      const group = this.posixGroups.get(id);
+      group?.stop();
+      await group?.drained;
       return false;
     }
 
     // The first terminal claimant owns termination and the terminal transition.
     if (ctx.record.phase === 'capping' || ctx.record.phase === 'cancelling') {
       await ctx.record.terminalPromise;
+      await this.posixGroups.get(id)?.drained;
       return false;
     }
 
@@ -501,10 +523,11 @@ export class ShellJobManager {
 
     this.sendTermAndEscalate(ctx);
 
-    if (os.platform() === 'win32') {
+    if (this.terminationPlatform === 'win32') {
       await this.awaitBoundedCancel(ctx);
     } else {
       await ctx.record.terminalPromise;
+      await this.posixGroups.get(id)?.drained;
     }
     return readJobState(ctx.record) === 'cancelled';
   }
@@ -536,20 +559,28 @@ export class ShellJobManager {
   private sendTermAndEscalate(ctx: ShellJobContext): void {
     const { record } = ctx;
     const pid = record.pid;
-    if (os.platform() === 'win32') {
+    if (this.terminationPlatform === 'win32') {
       // Guard against PID reuse: only kill if the ORIGINAL child is still
       // running, so a pid that was reused by an unrelated process is never
       // targeted.
       if (childIsRunning(record.child)) {
-        void this.safeWindowsKill(pid);
+        void this.startWindowsKill(pid);
       }
       return;
     }
-    killProcessGroupSafe(pid, 'SIGTERM');
+    this.posixGroups.get(record.id)?.stop();
+  }
 
-    record.escalateTimer = setTimeout(() => {
-      killProcessGroupSafe(pid, 'SIGKILL');
-    }, SIGKILL_TIMEOUT_MS);
+  private startWindowsKill(pid: number | undefined): Promise<TaskkillResult> {
+    const reportFailure = this.disposalPromise !== null;
+    const kill = this.safeWindowsKill(pid);
+    this.windowsKills.add(kill);
+    void kill.then((result) => {
+      this.windowsKills.delete(kill);
+      if (reportFailure && !result.ok && result.error !== undefined)
+        this.windowsKillFailures.push(result.error);
+    });
+    return kill;
   }
 
   get(id: string): ShellJob | undefined {
@@ -629,6 +660,14 @@ export class ShellJobManager {
     return record.notifiedAt === undefined;
   }
 
+  hasPendingWork(): boolean {
+    return this.posixGroups.size > 0 || this.countLiveSurvivors() > 0;
+  }
+
+  hasLostOwnership(): boolean {
+    return this.ownershipLost;
+  }
+
   getRunningJobs(): ShellJob[] {
     const result: ShellJob[] = [];
     for (const ctx of this.jobs.values()) {
@@ -656,8 +695,8 @@ export class ShellJobManager {
 
   /**
    * Terminate every running job CONCURRENTLY (not sequentially). Each job
-   * receives SIGTERM → SIGKILL escalation; cancel() returns promptly because
-   * the `exited` Promise resolves reliably. Zero orphans.
+   * receives supervisor-owned SIGTERM → SIGKILL escalation. POSIX groups remain
+   * retained independently of command status until the OS confirms absence.
    *
    * On Windows, only tracked survivors (force-finalised without observing
    * the original child exit) whose ORIGINAL ChildProcess handle confirms
@@ -665,8 +704,10 @@ export class ShellJobManager {
    * which is vulnerable to PID reuse.
    *
    * Idempotent: concurrent and repeated calls share one disposal promise and
-   * settle identically (both resolve, or both reject with the same
-   * {@link ShellJobDisposalError} instance).
+   * settle identically. Subscriber failures are retained independently of job
+   * retention and reported as an AggregateError after cleanup, together with
+   * any cleanup failure. Without subscriber failures, cleanup errors retain
+   * their original type (including {@link ShellJobDisposalError}).
    *
    * The {@link disposalPromise} lifecycle gate is assigned within this method's
    * own synchronous call stack — before this method returns, and therefore
@@ -677,7 +718,21 @@ export class ShellJobManager {
     if (this.disposalPromise !== null) {
       return this.disposalPromise;
     }
-    this.disposalPromise = this.disposeInternal();
+    this.disposalPromise = Promise.resolve().then(async () => {
+      const cleanupErrors: unknown[] = [];
+      try {
+        await this.disposeInternal();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      if (this.notificationErrors.length > 0) {
+        throw new AggregateError(
+          [...this.notificationErrors, ...cleanupErrors],
+          'Shell job disposal encountered terminal notification failures',
+        );
+      }
+      if (cleanupErrors.length > 0) throw cleanupErrors[0];
+    });
     return this.disposalPromise;
   }
 
@@ -685,12 +740,32 @@ export class ShellJobManager {
     this.stopCapPoll();
     const running = this.getRunningJobs();
     const cancelPromises = running.map((job) => this.cancel(job.id));
-    await Promise.all(cancelPromises);
+    for (const group of this.posixGroups.values()) group.stop();
+    const results = await Promise.allSettled([
+      ...cancelPromises,
+      ...Array.from(this.posixGroups.values(), (group) => group.drained),
+      ...this.windowsKills,
+    ]);
+    const failures = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
+    if (failures.length > 0 || this.groupErrors.length > 0) {
+      for (const [id, ctx] of this.jobs) {
+        if (!this.posixGroups.has(id) && ctx.record.state !== 'running') {
+          this.logStore.deleteLog(id);
+          this.jobs.delete(id);
+        }
+      }
+      throw new AggregateError(
+        [...new Set([...failures, ...this.groupErrors])],
+        'Shell process group cleanup failed; logs retained',
+      );
+    }
 
     // Reconcile any jobs that somehow didn't reach terminal.
     for (const ctx of this.jobs.values()) {
       if (ctx.record.state === 'running') {
-        if (os.platform() === 'win32') {
+        if (this.terminationPlatform === 'win32') {
           this.survivors.set(ctx.record.id, {
             child: ctx.record.child,
             pid: ctx.record.pid,
@@ -709,10 +784,11 @@ export class ShellJobManager {
     // for tracking so a live process tree is never orphaned without ownership.
     // Total time is bounded: one kill cycle plus short verification delays.
     let remainingSurvivors: SurvivorInfo[] = [];
-    if (os.platform() === 'win32') {
+    if (this.terminationPlatform === 'win32') {
       remainingSurvivors = await this.reapSurvivorsBounded();
     }
 
+    const killFailures = this.windowsKillFailures.splice(0);
     if (remainingSurvivors.length > 0) {
       // Retain survivor log files, log-store tracking entries, and job records
       // so the failure is diagnosable and the log is not yanked out from under
@@ -724,11 +800,16 @@ export class ShellJobManager {
           this.jobs.delete(id);
         }
       }
-      throw new ShellJobDisposalError(remainingSurvivors);
+      throw new ShellJobDisposalError(remainingSurvivors, killFailures);
     }
 
     await this.logStore.destroy();
     this.jobs.clear();
+    if (killFailures.length > 0)
+      throw new AggregateError(
+        killFailures,
+        'Windows process tree termination failed during disposal',
+      );
   }
 
   /**
@@ -772,7 +853,7 @@ export class ShellJobManager {
 
     await Promise.all(
       liveEntries.map(async ([id, entry]) => {
-        await this.safeWindowsKill(entry.pid);
+        await this.startWindowsKill(entry.pid);
         if (!childIsRunning(entry.child)) {
           this.survivors.delete(id);
         }
@@ -825,7 +906,7 @@ export class ShellJobManager {
     if (this.capPollTimer !== null) {
       return;
     }
-    if (os.platform() === 'win32') {
+    if (this.terminationPlatform === 'win32') {
       // Windows path needs async taskkill with survivor recording, so the
       // poll callback awaits.
       this.capPollTimer = setInterval(() => {
@@ -879,7 +960,7 @@ export class ShellJobManager {
       if (ctx.record.phase === 'cancelling') {
         return;
       }
-      killProcessGroupSafe(ctx.record.pid, 'SIGTERM');
+      this.sendTermAndEscalate(ctx);
       this.finalizeJob(ctx, 'failed', {
         failureReason: `Log output exceeded cap (${this.logMaxBytes} bytes)`,
       });
@@ -924,7 +1005,7 @@ export class ShellJobManager {
           child: ctx.record.child,
           pid: ctx.record.pid,
         });
-        await this.safeWindowsKill(ctx.record.pid);
+        await this.startWindowsKill(ctx.record.pid);
       }
       ctx.record.phase = null;
       this.finalizeJob(ctx, 'failed', {
@@ -964,7 +1045,10 @@ export class ShellJobManager {
     const excess = terminal.length - historyLimit;
     for (let i = 0; i < excess && i < terminal.length; i++) {
       const ctx = terminal[i];
-      if (ctx.record.notifiedAt === undefined) {
+      if (
+        ctx.record.notifiedAt === undefined ||
+        this.posixGroups.has(ctx.record.id)
+      ) {
         break;
       }
       this.logStore.deleteLog(ctx.record.id);

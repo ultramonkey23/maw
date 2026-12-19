@@ -12,19 +12,30 @@ import { z } from 'zod';
 /**
  * OAuth bucket authentication configuration
  */
-export interface AuthConfig {
-  type: 'oauth' | 'apikey';
-  buckets?: string[];
-}
+type OAuthAuthConfig =
+  | { type: 'oauth'; buckets?: string[]; bucketSelector?: never }
+  | { type: 'oauth'; bucketSelector: 'all'; buckets?: never };
+
+export type AuthConfig =
+  | OAuthAuthConfig
+  | { type: 'apikey'; buckets?: never; bucketSelector?: never };
 
 /**
  * Zod schema for AuthConfig validation
  */
-export const AuthConfigSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('oauth'),
-    buckets: z.array(z.string()).optional(),
-  }),
+export const AuthConfigSchema = z.union([
+  z
+    .object({
+      type: z.literal('oauth'),
+      buckets: z.array(z.string().regex(/^[^{}]+$/u)).optional(),
+      bucketSelector: z.literal('all').optional(),
+    })
+    .strict()
+    .refine(
+      (config): config is OAuthAuthConfig =>
+        config.buckets === undefined || config.bucketSelector === undefined,
+      'OAuth auth cannot specify both buckets and bucketSelector',
+    ),
   z
     .object({
       type: z.literal('apikey'),
@@ -153,9 +164,11 @@ export interface ProfileEphemeralSettings {
   maxTurnsPerPrompt?: number;
   loopDetectionEnabled?: boolean;
   toolCallLoopThreshold?: number;
+  toolCallCycleWindow?: number;
+  toolCallCycleMaxPeriod?: number;
+  toolCallCycleNudge?: boolean;
   contentLoopThreshold?: number;
   dumpcontext?: 'now' | 'status' | 'on' | 'error' | 'off';
-  dumponerror?: 'enabled' | 'disabled';
   emojifilter?: 'allowed' | 'auto' | 'warn' | 'error';
   'reasoning.enabled'?: boolean;
   'reasoning.effort'?: ReasoningEffort;
@@ -174,6 +187,11 @@ export interface ProfileEphemeralSettings {
   'responses-stateful'?: boolean;
   'compression.strategy'?: string;
   'compression.profile'?: string;
+  'refusal.retries'?: number;
+  'refusal.backoff-ms'?: number;
+  'refusal.rewrite'?: boolean;
+  'refusal.review-profile'?: string;
+  'refusal.max-rewrites'?: number;
   'compression.density.readWritePruning'?: boolean;
   'compression.density.fileDedupe'?: boolean;
   'compression.density.recencyPruning'?: boolean;
@@ -181,6 +199,7 @@ export interface ProfileEphemeralSettings {
   'compression.density.compressHeadroom'?: number;
   'stream-first-response-timeout-ms'?: number;
   'stream-idle-timeout-ms'?: number;
+  'stream-timeout-retries'?: number;
   'image-payload-budget-bytes'?: number;
   'media-store-quota-bytes'?: number;
   'session-recording-queue-max-bytes'?: number;
