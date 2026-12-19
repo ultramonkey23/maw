@@ -44,7 +44,8 @@ export interface MawLabHeartbeatOptions {
   model: string | (() => string);
   intervalMs?: number;
   timeoutMs?: number;
-  tokenTotals?: () => MawTokenTotals;
+  /** Undefined = totals not assembled yet: liveness beat, watermark held. */
+  tokenTotals?: () => MawTokenTotals | undefined;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -142,31 +143,34 @@ export class MawLabHeartbeat {
     try {
       const tool = await this.resolveIngestTool();
       if (tool === null) return false;
-      const totals = this.options.tokenTotals?.() ?? ZERO_TOTALS;
+      const totals = this.options.tokenTotals?.();
       // Clamp at zero: a totals reset (e.g. /clear) must not produce a
       // negative delta the Lab rightly rejects, poisoning every retry.
-      const delta: MawTokenTotals = {
-        totalInputTokens: Math.max(
-          0,
-          totals.totalInputTokens - this.watermark.totalInputTokens,
-        ),
-        totalOutputTokens: Math.max(
-          0,
-          totals.totalOutputTokens - this.watermark.totalOutputTokens,
-        ),
-        totalCachedTokens: Math.max(
-          0,
-          totals.totalCachedTokens - this.watermark.totalCachedTokens,
-        ),
-        totalThoughtsTokens: Math.max(
-          0,
-          totals.totalThoughtsTokens - this.watermark.totalThoughtsTokens,
-        ),
-        requestCount: Math.max(
-          0,
-          totals.requestCount - this.watermark.requestCount,
-        ),
-      };
+      const delta: MawTokenTotals =
+        totals === undefined
+          ? { ...ZERO_TOTALS }
+          : {
+              totalInputTokens: Math.max(
+                0,
+                totals.totalInputTokens - this.watermark.totalInputTokens,
+              ),
+              totalOutputTokens: Math.max(
+                0,
+                totals.totalOutputTokens - this.watermark.totalOutputTokens,
+              ),
+              totalCachedTokens: Math.max(
+                0,
+                totals.totalCachedTokens - this.watermark.totalCachedTokens,
+              ),
+              totalThoughtsTokens: Math.max(
+                0,
+                totals.totalThoughtsTokens - this.watermark.totalThoughtsTokens,
+              ),
+              requestCount: Math.max(
+                0,
+                totals.requestCount - this.watermark.requestCount,
+              ),
+            };
       // Reuse the pending seq/key until acked: an ack-lost retry then
       // re-acks as a Lab-side duplicate instead of double-counting.
       this.pendingSeq ??= this.seq + 1;
@@ -190,7 +194,9 @@ export class MawLabHeartbeat {
       // failed beat re-send the same delta instead of double-counting.
       this.seq = this.pendingSeq;
       this.pendingSeq = undefined;
-      this.watermark = { ...totals };
+      // A liveness-only beat (totals unassembled) must not regress the
+      // watermark to zero and re-send already-acked usage later.
+      if (totals !== undefined) this.watermark = { ...totals };
       return true;
     } catch {
       // Rediscover next beat: the Lab server may have restarted or gained
@@ -221,6 +227,43 @@ export interface MawLabHeartbeatConfig {
   getTargetDir(): string;
   getProvider(): string | undefined;
   getModel(): string;
+  getTokenTotals?: () => MawTokenTotals | undefined;
+}
+
+/** Structural shape of the canonical session-metrics snapshot totals. */
+export interface MawTokenSnapshot {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalThoughtsTokens: number;
+  totalApiRequests: number;
+}
+
+/**
+ * Adapt the session metrics owner's snapshot into heartbeat totals. The
+ * reader is lazy and fail-soft: telemetry may not be assembled when the
+ * MCP runtime is constructed, and a throwing/absent source yields
+ * undefined (liveness-only beat) rather than invented zero usage.
+ */
+export function mawTokenTotalsReader(
+  readSnapshot: () => MawTokenSnapshot | undefined,
+): () => MawTokenTotals | undefined {
+  return () => {
+    let snap: MawTokenSnapshot | undefined;
+    try {
+      snap = readSnapshot();
+    } catch {
+      return undefined;
+    }
+    if (snap === undefined) return undefined;
+    return {
+      totalInputTokens: snap.totalInputTokens,
+      totalOutputTokens: snap.totalOutputTokens,
+      totalCachedTokens: snap.totalCachedTokens,
+      totalThoughtsTokens: snap.totalThoughtsTokens,
+      requestCount: snap.totalApiRequests,
+    };
+  };
 }
 
 /**
@@ -229,9 +272,9 @@ export interface MawLabHeartbeatConfig {
  * return its stopper for the owner's subscription teardown. Session
  * identity carries a per-runtime suffix: several runtime owners can
  * exist in one process, and independent seq counters under one session
- * id would collide in the Lab store. Token totals are not threaded into
- * the MCP assembly yet, so beats carry liveness with a zero
- * external-usage delta rather than invented usage.
+ * id would collide in the Lab store. Token totals come from the session
+ * metrics owner threaded through MCP assembly; a host without one beats
+ * liveness with a zero external-usage delta rather than invented usage.
  */
 export function startMawLabHeartbeat(
   getLabClient: () => MawLabHeartbeatClient | undefined,
@@ -253,6 +296,7 @@ export function startMawLabHeartbeat(
     workspace: () => config.getTargetDir(),
     provider: () => config.getProvider() ?? '',
     model: () => config.getModel(),
+    tokenTotals: config.getTokenTotals,
   });
   heartbeat.start();
   return () => {

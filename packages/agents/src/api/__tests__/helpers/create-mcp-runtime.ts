@@ -60,6 +60,9 @@ export interface McpRuntimeTestOperations {
   readonly emitFeedback?: HostFeedbackSink;
   readonly skillOperations?: WorkspaceSkillAssemblyOperations;
   readonly mcpSettings?: SessionMcpSettingsReads;
+  readonly tokenTotals?: () =>
+    | import('../../mawLabHeartbeat.js').MawTokenTotals
+    | undefined;
 }
 
 /**
@@ -165,6 +168,7 @@ export function createTestMcpRuntime(
       emitFeedback: operations.emitFeedback ?? defaultFeedbackSink,
       skillOperations: capabilityOf(operations.skillOperations),
       mcpSettings: capabilityOf(operations.mcpSettings),
+      tokenTotals: capabilityOf(operations.tokenTotals),
     },
   );
 }

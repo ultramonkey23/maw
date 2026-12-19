@@ -130,7 +130,10 @@ import {
   type McpRuntimeAcquisition,
   type McpRuntimeOperations,
 } from './mcp-runtime-construction.js';
-import { startMawLabHeartbeat } from './mawLabHeartbeat.js';
+import {
+  startMawLabHeartbeat,
+  type MawTokenTotals,
+} from './mawLabHeartbeat.js';
 import type {
   AgentExtensionOperationsPort,
   AgentRuntimeMcpPort,
@@ -275,6 +278,7 @@ export class McpRuntimeOwner
   private readonly config: Config;
   private readonly managerFactory: typeof McpClientManager;
   private readonly mcpSettings: SessionMcpSettingsReads | undefined;
+  private readonly tokenTotals: (() => MawTokenTotals | undefined) | undefined;
 
   private constructor(
     resources: McpConstructionResources,
@@ -286,6 +290,7 @@ export class McpRuntimeOwner
     this.managerFactory = inputs.managerFactory;
     this.ownsMemory = handoffOwnership(inputs.memory) === 'runtime';
     this.mcpSettings = capabilityValue(operations.mcpSettings);
+    this.tokenTotals = capabilityValue(operations.tokenTotals);
     this.serverCommand = inputs.config.getMcpServerCommand();
     this.debugMode = inputs.config.getDebugMode();
     [this.serverSettings, this.extensions, this.allowedServers] =
@@ -511,7 +516,19 @@ export class McpRuntimeOwner
         );
       });
     this.subscriptions.push(
-      startMawLabHeartbeat(() => this.manager?.getClient('lab'), this.config),
+      startMawLabHeartbeat(
+        // General Lab use: the MCP server name is a host profile choice,
+        // not baked into the heartbeat machinery.
+        () =>
+          this.manager?.getClient(process.env['MAW_LAB_MCP_SERVER'] ?? 'lab'),
+        {
+          getSessionId: () => this.config.getSessionId(),
+          getTargetDir: () => this.config.getTargetDir(),
+          getProvider: () => this.config.getProvider(),
+          getModel: () => this.config.getModel(),
+          getTokenTotals: this.tokenTotals,
+        },
+      ),
     );
     await this.initializeExtensions();
     await this.workspaceLsp.initialize(

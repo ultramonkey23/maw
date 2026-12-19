@@ -95,6 +95,7 @@ export async function discoverAgentSkills(
         emitFeedback: defaultFeedbackSink,
         skillOperations: { kind: 'none' },
         mcpSettings: { kind: 'none' },
+        tokenTotals: { kind: 'none' },
       },
     );
   } catch (error) {

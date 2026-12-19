@@ -237,6 +237,32 @@ export async function prepareTerminalSession(
   patchConsoleForRun(config);
 }
 
+/**
+ * Bound for exit cleanup after an interactive termination signal. Cleanup
+ * flushes session recording, but a hung cleanup must not strand the
+ * process past the signal: Android/Termux escalates to SIGKILL, losing
+ * the flush anyway and leaving the terminal raw.
+ */
+export const INTERACTIVE_SIGNAL_CLEANUP_BOUND_MS = 5_000;
+
+export async function runBoundedExitCleanup(
+  boundMs: number = INTERACTIVE_SIGNAL_CLEANUP_BOUND_MS,
+  cleanup: () => Promise<void> = runExitCleanup,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      cleanup().then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), boundMs);
+        if (typeof timer === 'object') timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function enableInteractiveRawModeIfNeeded(
   config: Config,
   stdinManager: StdinRawModeManager,
@@ -252,14 +278,14 @@ export async function enableInteractiveRawModeIfNeeded(
   process.on('SIGTERM', () => {
     stdinManager.disable(true);
     void (async () => {
-      await runExitCleanup();
+      await runBoundedExitCleanup();
       process.exit(0);
     })();
   });
   process.on('SIGINT', () => {
     stdinManager.disable(true);
     void (async () => {
-      await runExitCleanup();
+      await runBoundedExitCleanup();
       process.exit(130);
     })();
   });

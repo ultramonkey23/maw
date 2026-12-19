@@ -5,7 +5,11 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import { MawLabHeartbeat } from './mawLabHeartbeat.js';
+import {
+  MawLabHeartbeat,
+  mawTokenTotalsReader,
+  type MawTokenTotals,
+} from './mawLabHeartbeat.js';
 
 function fakeClient(tools: string[]) {
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -165,5 +169,67 @@ describe('MawLabHeartbeat', () => {
       totalThoughtsTokens: 0,
       requestCount: 0,
     });
+  });
+  it('undefined totals beat liveness only and hold the watermark', async () => {
+    const client = fakeClient(['continuity_heartbeat_ingest']);
+    let totals: MawTokenTotals | undefined = {
+      totalInputTokens: 100,
+      totalOutputTokens: 40,
+      totalCachedTokens: 10,
+      totalThoughtsTokens: 5,
+      requestCount: 2,
+    };
+    const hb = new MawLabHeartbeat({
+      ...base,
+      client,
+      env: { MAW_LAB_MODE: 'on' },
+      tokenTotals: () => totals,
+    });
+    expect(await hb.beat()).toBe(true);
+    totals = undefined; // telemetry unassembled / transient read failure
+    expect(await hb.beat()).toBe(true);
+    expect(client.calls[1].args['token_usage_delta']).toStrictEqual({
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCachedTokens: 0,
+      totalThoughtsTokens: 0,
+      requestCount: 0,
+    });
+    totals = {
+      totalInputTokens: 130,
+      totalOutputTokens: 40,
+      totalCachedTokens: 10,
+      totalThoughtsTokens: 5,
+      requestCount: 3,
+    };
+    expect(await hb.beat()).toBe(true);
+    // Delta is from the last acked totals, not re-sent from zero.
+    expect(client.calls[2].args['token_usage_delta']).toMatchObject({
+      totalInputTokens: 30,
+      requestCount: 1,
+    });
+  });
+
+  it('mawTokenTotalsReader maps the metrics snapshot, fail-soft', () => {
+    const read = mawTokenTotalsReader(() => ({
+      totalInputTokens: 10,
+      totalOutputTokens: 4,
+      totalCachedTokens: 1,
+      totalThoughtsTokens: 2,
+      totalApiRequests: 3,
+    }));
+    expect(read()).toStrictEqual({
+      totalInputTokens: 10,
+      totalOutputTokens: 4,
+      totalCachedTokens: 1,
+      totalThoughtsTokens: 2,
+      requestCount: 3,
+    });
+    expect(mawTokenTotalsReader(() => undefined)()).toBeUndefined();
+    expect(
+      mawTokenTotalsReader(() => {
+        throw new Error('telemetry not assembled');
+      })(),
+    ).toBeUndefined();
   });
 });

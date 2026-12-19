@@ -26,6 +26,7 @@ import type {
   McpTrustHandoff,
 } from './mcp-runtime-construction.js';
 import { McpRuntimeOwner } from './mcpRuntimeAssembly.js';
+import { mawTokenTotalsReader } from './mawLabHeartbeat.js';
 
 export type MemoryHandoff =
   | { readonly owner: WorkspaceMemoryOwner; readonly ownership?: 'caller' }
@@ -171,6 +172,15 @@ export async function assembleMcpRuntime(
       emitFeedback: feedback,
       skillOperations: { kind: 'none' },
       mcpSettings,
+      tokenTotals:
+        settingsOwner === undefined
+          ? { kind: 'none' }
+          : {
+              kind: 'supplied',
+              capability: mawTokenTotalsReader(() =>
+                settingsOwner.telemetry.localMetrics.getSessionSnapshot(),
+              ),
+            },
     },
   );
   options.onTransferAccepted?.();

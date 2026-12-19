@@ -31,6 +31,7 @@ import type {
 } from '@vybestack/llxprt-code-mcp';
 import type { HostFeedbackSink } from '@vybestack/llxprt-code-mcp/host/hostServices.js';
 import type { WorkspaceMemoryOwner } from '@vybestack/llxprt-code-core/services/workspace-memory-owner.js';
+import type { MawTokenTotals } from './mawLabHeartbeat.js';
 
 /**
  * A caller either supplies an owner with the promise of who releases it, or
@@ -134,6 +135,11 @@ export interface McpRuntimeOperations {
   readonly skillOperations: McpCapability<WorkspaceSkillAssemblyOperations>;
   /** `none` means server reload is unavailable in this composition. */
   readonly mcpSettings: McpCapability<SessionMcpSettingsReads>;
+  /**
+   * Session token totals for the Lab continuity heartbeat. `none` beats
+   * liveness only; hosts with a session metrics owner supply its reader.
+   */
+  readonly tokenTotals: McpCapability<() => MawTokenTotals | undefined>;
 }
 /**
  * Caller-supplied workspace owners handed over with runtime ownership are

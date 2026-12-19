@@ -63,6 +63,7 @@ import { cleanupFailedAdoption } from './fromConfig-cleanup.js';
 
 import { assembleHostGitHubBroker } from './host-github-broker-owner.js';
 import { McpRuntimeOwner } from './mcpRuntimeAssembly.js';
+import { mawTokenTotalsReader } from './mawLabHeartbeat.js';
 import type {
   McpCapability,
   McpRuntimeAcquisition,
@@ -446,6 +447,12 @@ export class AgentActivationBootstrap implements AgentActivationOperation {
         },
       },
       mcpSettings: this.#readMcpSettingsCapability(),
+      tokenTotals: {
+        kind: 'supplied',
+        capability: mawTokenTotalsReader(() =>
+          this.#sessionResources.settingsOwner.telemetry.localMetrics.getSessionSnapshot(),
+        ),
+      },
     };
     this.#ownsFilesystem = false;
     this.#ownsDefinitions = false;

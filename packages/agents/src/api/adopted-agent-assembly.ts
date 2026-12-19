@@ -255,6 +255,7 @@ export class AdoptedAgentAssembly implements ForegroundAdoptionView {
           capability: DEFAULT_SKILL_OPERATIONS,
         },
         mcpSettings: { kind: 'none' },
+        tokenTotals: { kind: 'none' },
       },
     );
   }
