@@ -17,6 +17,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { replaySession } from './ReplayEngine.js';
+import { appendDurable } from './durableAppend.js';
 import { SessionDiscovery } from './SessionDiscovery.js';
 import {
   SessionLockManager,
@@ -151,7 +152,7 @@ async function appendEvent(
     type,
     payload,
   };
-  await fs.appendFile(filePath, `${JSON.stringify(event)}\n`, 'utf-8');
+  await appendDurable(filePath, `${JSON.stringify(event)}\n`);
 }
 
 export class CheckpointService {
@@ -536,7 +537,7 @@ export class CheckpointService {
           type: 'checkpoint_created',
           payload: { checkpointId, name: trimmed },
         };
-        await fs.appendFile(filePath, `${JSON.stringify(event)}\n`, 'utf-8');
+        await appendDurable(filePath, `${JSON.stringify(event)}\n`);
         return { checkpointId, name: trimmed, sequence };
       } finally {
         await lock.release().catch(() => undefined);

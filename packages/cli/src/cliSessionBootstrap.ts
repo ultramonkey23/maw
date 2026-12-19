@@ -268,7 +268,10 @@ export async function setupOwnerSessionRecording(
     | 'getContinueSessionRef'
     | 'dispose'
   >,
-  session: Pick<Agent['session'], 'getRecording' | 'setRecording' | 'resume'>,
+  session: Pick<
+    Agent['session'],
+    'getRecording' | 'setRecording' | 'resume' | 'flushRecording'
+  >,
   listTargets: Agent['session']['listBrowserTargetsDetailed'],
   argv: Pick<ParsedCliArgs, 'listSessions' | 'deleteSession'>,
   bootstrapSelection: BootstrapSelection | null,
@@ -299,6 +302,11 @@ export async function setupOwnerSessionRecording(
 
     const observation = setupObservation(config, bootstrapSelection);
     registerCleanup(() => observation.cleanup());
+    // SIGTERM/SIGINT exit cleanup flushes queued recording records
+    // (fsynced at the recording boundary) instead of stranding them.
+    registerCleanup(async () => {
+      await session.flushRecording();
+    });
     return { history, observation };
   } catch (error: unknown) {
     if (session.getRecording().enabled) {

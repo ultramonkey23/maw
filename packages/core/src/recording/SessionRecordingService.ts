@@ -29,6 +29,7 @@ import {
   containsRecordedMedia,
 } from '../storage/recorded-media-transfer.js';
 import * as fs from 'node:fs/promises';
+import { appendDurable } from './durableAppend.js';
 import * as path from 'node:path';
 import {
   mkdirSync,
@@ -462,13 +463,13 @@ export class SessionRecordingService {
         .split('\n')
         .map((line): unknown => JSON.parse(line));
       if (!containsRecordedMedia(records)) {
-        await fs.appendFile(filePath, lines, 'utf-8');
+        await appendDurable(filePath, lines);
         return true;
       }
       const before = await fs.stat(filePath);
       await publishRecordedMedia(this.mediaStore, records, async () => {
         try {
-          await fs.appendFile(filePath, lines, 'utf-8');
+          await appendDurable(filePath, lines);
         } catch (error) {
           try {
             await fs.truncate(filePath, before.size);

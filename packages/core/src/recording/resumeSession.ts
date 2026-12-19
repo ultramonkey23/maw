@@ -144,7 +144,11 @@ async function resolveAndLockSession(
 function initializeRecordingForResume(
   lockedSession: LockedSession,
   request: ResumeRequest,
-  replayResult: { metadata: SessionMetadata; lastSeq: number },
+  replayResult: {
+    metadata: SessionMetadata;
+    lastSeq: number;
+    warnings?: string[];
+  },
 ): SessionRecordingService {
   const recording = new SessionRecordingService({
     sessionId: replayResult.metadata.sessionId,
@@ -181,9 +185,14 @@ function initializeRecordingForResume(
     );
   }
 
+  const recoveryWarnings = replayResult.warnings ?? [];
   recording.recordSessionEvent(
-    'info',
-    `Session resumed (originally started ${replayResult.metadata.startTime})`,
+    recoveryWarnings.length > 0 ? 'warning' : 'info',
+    `Session resumed (originally started ${replayResult.metadata.startTime})` +
+      (recoveryWarnings.length > 0
+        ? `; recovered with ${recoveryWarnings.length} replay warning(s): ` +
+          recoveryWarnings.slice(0, 5).join('; ')
+        : ''),
   );
 
   return recording;

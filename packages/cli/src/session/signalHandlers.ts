@@ -12,19 +12,26 @@ export function installNonInteractiveSigintHandler(
   exitProcess: NonInteractiveSigintExit = defaultSigintExit,
 ): () => void {
   let exiting = false;
-  const handler = () => {
+  const makeHandler = (code: number, message: string) => () => {
     if (exiting) {
       return;
     }
     exiting = true;
-    process.stderr.write('\nCancelled.\n');
+    process.stderr.write(message);
+    // Exit cleanup flushes session recording (registered in
+    // setupOwnerSessionRecording) before the process goes away, so an
+    // Android/Termux SIGTERM does not strand queued records.
     void runExitCleanup().finally(() => {
-      exitProcess(130);
+      exitProcess(code);
     });
   };
-  process.on('SIGINT', handler);
+  const sigintHandler = makeHandler(130, '\nCancelled.\n');
+  const sigtermHandler = makeHandler(143, '\nTerminated.\n');
+  process.on('SIGINT', sigintHandler);
+  process.on('SIGTERM', sigtermHandler);
   return () => {
-    process.off('SIGINT', handler);
+    process.off('SIGINT', sigintHandler);
+    process.off('SIGTERM', sigtermHandler);
   };
 }
 
