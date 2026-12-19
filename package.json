@@ -3,7 +3,7 @@
   "version": "0.12.0",
   "engines": {
     "node": ">=24.22.1",
-    "bun": ">=1.4.4"
+    "bun": ">=1.3.14"
   },
   "type": "module",
   "workspaces": [
@@ -41,7 +41,7 @@
     "@ast-grep/lang-scala",
     "@ast-grep/lang-swift",
     "@lvce-editor/ripgrep",
-        "tree-sitter-bash"
+    "tree-sitter-bash"
   ],
   "private": true,
   "repository": {
@@ -324,7 +324,6 @@
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
     "ansi-regex": "^6.2.2",
-    "bun": "1.4.4",
     "chalk": "^5.3.0",
     "chardet": "^2.1.0",
     "cli-spinners": "2.9.2",
@@ -396,22 +395,22 @@
     "@lydell/node-pty-win32-arm64": "1.1.0",
     "@lydell/node-pty-win32-x64": "1.1.0",
     "@napi-rs/keyring": "^1.3.0",
-    "@oven/bun-darwin-aarch64": "1.4.4",
-    "@oven/bun-darwin-x64": "1.4.4",
-    "@oven/bun-darwin-x64-baseline": "1.4.4",
-    "@oven/bun-freebsd-aarch64": "1.4.4",
-    "@oven/bun-freebsd-x64": "1.4.4",
-    "@oven/bun-linux-aarch64": "1.4.4",
+    "@oven/bun-darwin-aarch64": "1.3.14",
+    "@oven/bun-darwin-x64": "1.3.14",
+    "@oven/bun-darwin-x64-baseline": "1.3.14",
+    "@oven/bun-freebsd-aarch64": "1.3.14",
+    "@oven/bun-freebsd-x64": "1.3.14",
+    "@oven/bun-linux-aarch64": "1.3.14",
     "@oven/bun-linux-aarch64-android": "1.4.2",
-    "@oven/bun-linux-aarch64-musl": "1.4.4",
-    "@oven/bun-linux-x64": "1.4.4",
-    "@oven/bun-linux-x64-android": "1.4.4",
-    "@oven/bun-linux-x64-baseline": "1.4.4",
-    "@oven/bun-linux-x64-musl": "1.4.4",
-    "@oven/bun-linux-x64-musl-baseline": "1.4.4",
-    "@oven/bun-windows-aarch64": "1.4.4",
-    "@oven/bun-windows-x64": "1.4.4",
-    "@oven/bun-windows-x64-baseline": "1.4.4",
+    "@oven/bun-linux-aarch64-musl": "1.3.14",
+    "@oven/bun-linux-x64": "1.3.14",
+    "@oven/bun-linux-x64-android": "1.3.14",
+    "@oven/bun-linux-x64-baseline": "1.3.14",
+    "@oven/bun-linux-x64-musl": "1.3.14",
+    "@oven/bun-linux-x64-musl-baseline": "1.3.14",
+    "@oven/bun-windows-aarch64": "1.3.14",
+    "@oven/bun-windows-x64": "1.3.14",
+    "@oven/bun-windows-x64-baseline": "1.3.14",
     "@x70102/ink": "^6.4.0-hotfix-flicker-scroll-merge",
     "node-pty": "^1.0.0"
   },
