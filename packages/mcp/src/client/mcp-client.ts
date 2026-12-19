@@ -11,8 +11,6 @@ import {
   type ReadResourceResult,
   type Resource,
   ReadResourceResultSchema,
-  ResourceListChangedNotificationSchema,
-  ToolListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPServerConfig } from '../config/index.js';
 import type * as Host from '../host/hostInterfaces.js';
@@ -24,6 +22,12 @@ import {
 } from '../host/hostServices.js';
 import { DebugLogger } from '@vybestack/llxprt-code-telemetry/debug/index.js';
 import type { DiscoveredMCPTool } from './mcp-tool.js';
+import {
+  callNamedMcpTool,
+  listMcpToolNames,
+  registerMcpNotificationHandlers,
+  type McpNamedToolOptions,
+} from './mcp-named-tool.js';
 
 import { MCPServerStatus, MCPDiscoveryState } from './mcp-status.js';
 import { MCP_DEFAULT_TIMEOUT_MSEC, createTransport } from './mcp-transport.js';
@@ -166,7 +170,13 @@ export class McpClient {
         return;
       }
 
-      this.registerNotificationHandlers(client);
+      registerMcpNotificationHandlers(
+        client,
+        this.serverName,
+        (m) => debugLogger.log(m),
+        () => this.refreshTools(),
+        () => this.refreshResources(),
+      );
       this.client = client;
       attachMcpConnectionHandlers(
         client,
@@ -269,9 +279,10 @@ export class McpClient {
     this.discoveryAbortController = abortController;
     const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
     try {
-      const prompts = await this.discoverPrompts({
+      const prompts = await discoverPrompts(this.serverName, connectedClient, {
         timeout: timeoutMs,
         signal: abortController.signal,
+        isAuthorized,
       });
       if (
         !(await this.continueAuthorizedPublication(publicationIsAuthorized))
@@ -287,10 +298,11 @@ export class McpClient {
       ) {
         return;
       }
-      const resources = await this.discoverResources({
-        timeout: timeoutMs,
-        signal: abortController.signal,
-      });
+      const resources = await discoverResources(
+        this.serverName,
+        connectedClient,
+        { timeout: timeoutMs, signal: abortController.signal, isAuthorized },
+      );
 
       if (
         prompts.length === 0 &&
@@ -380,7 +392,9 @@ export class McpClient {
       if (!(await this.continueAuthorizedPublication(isAuthorized))) {
         return;
       }
-      this.updateResourceRegistry([...resources]);
+      this.resourceRegistry.setResourcesForServer(this.serverName, [
+        ...resources,
+      ]);
       if (!(await this.continueAuthorizedPublication(isAuthorized))) {
         return;
       }
@@ -483,6 +497,31 @@ export class McpClient {
     }
   }
 
+  /** Host-producer named call; see mcp-named-tool. Not for model tools. */
+  callNamedTool(
+    name: string,
+    args: Record<string, unknown>,
+    options?: McpNamedToolOptions,
+  ): Promise<unknown> {
+    const client = this.getConnectedClient();
+    return callNamedMcpTool(
+      client,
+      this.createCapabilityAuthorization(client),
+      name,
+      args,
+      { timeout: this.serverConfig.timeout, ...options },
+    );
+  }
+
+  listToolNames(options?: McpNamedToolOptions): Promise<string[]> {
+    const client = this.getConnectedClient();
+    return listMcpToolNames(
+      client,
+      this.createCapabilityAuthorization(client),
+      { timeout: this.serverConfig.timeout, ...options },
+    );
+  }
+
   private getConnectedClient(): Client {
     this.assertConnected();
     if (!this.client) {
@@ -515,32 +554,6 @@ export class McpClient {
     );
   }
 
-  private async discoverPrompts(options?: {
-    timeout?: number;
-    signal?: AbortSignal;
-  }): Promise<Prompt[]> {
-    const client = this.getConnectedClient();
-    return discoverPrompts(this.serverName, client, {
-      ...options,
-      isAuthorized: this.createCapabilityAuthorization(client),
-    });
-  }
-
-  private async discoverResources(options?: {
-    timeout?: number;
-    signal?: AbortSignal;
-  }): Promise<Resource[]> {
-    const client = this.getConnectedClient();
-    return discoverResources(this.serverName, client, {
-      ...options,
-      isAuthorized: this.createCapabilityAuthorization(client),
-    });
-  }
-
-  private updateResourceRegistry(resources: Resource[]): void {
-    this.resourceRegistry.setResourcesForServer(this.serverName, resources);
-  }
-
   async readResource(
     uri: string,
     signal?: AbortSignal,
@@ -569,14 +582,11 @@ export class McpClient {
   }
 
   getInstructions(): string {
-    if (!this.client) {
-      return '';
-    }
-    return this.client.getInstructions() ?? '';
+    return this.client?.getInstructions() ?? '';
   }
 
   private removeAllServerArtifacts(): void {
-    for (const [label, cleanup] of [
+    const cleanups: Array<[string, () => void]> = [
       [
         'tools',
         () => this.toolRegistry.removeMcpToolsByServer(this.serverName),
@@ -589,51 +599,16 @@ export class McpClient {
         'resources',
         () => this.resourceRegistry.removeResourcesByServer(this.serverName),
       ],
-    ] as const) {
+    ];
+    cleanups.forEach(([label, cleanup]) => {
       try {
         cleanup();
-      } catch (cleanupError) {
+      } catch (e) {
         debugLogger.error(
-          `Error cleaning up ${label} for '${this.serverName}': ${getErrorMessage(cleanupError)}`,
+          `Error cleaning up ${label} for '${this.serverName}': ${getErrorMessage(e)}`,
         );
       }
-    }
-  }
-
-  private registerNotificationHandlers(client: Client): void {
-    const capabilities = client.getServerCapabilities();
-
-    if (capabilities?.tools?.listChanged === true) {
-      debugLogger.log(
-        `Server '${this.serverName}' supports tool updates. Listening for changes...`,
-      );
-
-      client.setNotificationHandler(
-        ToolListChangedNotificationSchema,
-        async () => {
-          debugLogger.log(
-            ` Received tool update notification from '${this.serverName}'`,
-          );
-          await this.refreshTools();
-        },
-      );
-    }
-
-    if (capabilities?.resources?.listChanged === true) {
-      debugLogger.log(
-        `Server '${this.serverName}' supports resource updates. Listening for changes...`,
-      );
-
-      client.setNotificationHandler(
-        ResourceListChangedNotificationSchema,
-        async () => {
-          debugLogger.log(
-            ` Received resource update notification from '${this.serverName}'`,
-          );
-          await this.refreshResources();
-        },
-      );
-    }
+    });
   }
 
   private async refreshTools(): Promise<void> {
@@ -824,9 +799,10 @@ export class McpClient {
     try {
       let newResources;
       try {
-        newResources = await this.discoverResources({
+        newResources = await discoverResources(this.serverName, client, {
           timeout: timeoutMs,
           signal: abortController.signal,
+          isAuthorized: this.createCapabilityAuthorization(client),
         });
       } catch (err) {
         debugLogger.error(
@@ -847,7 +823,10 @@ export class McpClient {
         }
         return false;
       }
-      this.updateResourceRegistry(newResources);
+      this.resourceRegistry.setResourcesForServer(
+        this.serverName,
+        newResources,
+      );
       if (
         !this.isRefreshAuthorized(
           client,
