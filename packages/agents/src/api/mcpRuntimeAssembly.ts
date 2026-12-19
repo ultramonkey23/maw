@@ -130,6 +130,7 @@ import {
   type McpRuntimeAcquisition,
   type McpRuntimeOperations,
 } from './mcp-runtime-construction.js';
+import { startMawLabHeartbeat } from './mawLabHeartbeat.js';
 import type {
   AgentExtensionOperationsPort,
   AgentRuntimeMcpPort,
@@ -509,6 +510,9 @@ export class McpRuntimeOwner
           `MCP discovery rejected: ${getErrorMessage(error)}`,
         );
       });
+    this.subscriptions.push(
+      startMawLabHeartbeat(() => this.manager?.getClient('lab'), this.config),
+    );
     await this.initializeExtensions();
     await this.workspaceLsp.initialize(
       this.tools.publication,
