@@ -150,6 +150,14 @@ function trackSequence(
       warnings.push(
         `Line ${lineNumber}: non-monotonic seq ${seq} (expected > ${lastSeq})`,
       );
+    } else if (eventCount > 0 && seq > lastSeq + 1) {
+      // A forward jump means records between lastSeq+1 and seq-1 never
+      // reached disk (kill mid-flush, lost batch). History is silently
+      // incomplete unless this is surfaced like every other replay loss.
+      warnings.push(
+        `Line ${lineNumber}: seq gap ${lastSeq + 1}..${seq - 1} missing ` +
+          `(${seq - lastSeq - 1} record(s) lost before seq ${seq})`,
+      );
     }
     return Math.max(lastSeq, seq);
   }

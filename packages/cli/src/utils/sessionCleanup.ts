@@ -54,11 +54,15 @@ export type { SessionCleanupResult as CleanupResult };
  *   full CLI→core pipeline is exercised without affecting the real machine
  *   global temp directory.
  */
+/** Startup must never wait unboundedly on the janitor sweep. */
+export const JANITOR_STARTUP_BUDGET_MS = 15_000;
+
 export async function cleanupExpiredSessions(
   config: Config,
   settings: Settings,
   globalTempDirOverride?: string,
   readActiveHistory: () => Promise<readonly IContent[]> = async () => [],
+  budgetMs: number = JANITOR_STARTUP_BUDGET_MS,
 ): Promise<SessionCleanupResult> {
   // Configuration resolution happens before any external filesystem access so
   // invalid settings fail fast and clearly (finding D).  This throw is
@@ -70,12 +74,40 @@ export async function cleanupExpiredSessions(
 
   try {
     const activeHistory = await readActiveHistory();
-    const result = await runSessionCleanup({
+    const sweep = runSessionCleanup({
       globalTempDir,
       currentSessionId,
       config: resolvedConfig,
       activeHistory,
     });
+    // Bound the startup wait: on budget expiry the sweep keeps running in
+    // the background (its cross-process lease still serializes janitors)
+    // and startup proceeds; a late failure is logged, never unhandled.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      sweep,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetMs);
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (result === null) {
+      sweep.catch((error: unknown) => {
+        debugLogger.error(
+          `Background session cleanup failed after startup budget: ${
+            error instanceof Error ? error.message : 'Unknown error'
+          }`,
+        );
+      });
+      debugLogger.error(
+        `Session cleanup exceeded ${budgetMs}ms startup budget; ` +
+          'continuing in background, startup not blocked.',
+      );
+      return {
+        ...emptyResult(false, false, resolvedConfig.maxTotalSizeBytes),
+        failed: 1,
+      };
+    }
 
     if (config.getDebugMode() && !result.disabled) {
       debugLogger.debug(

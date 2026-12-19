@@ -31,6 +31,7 @@ import {
   type UnreadableRecording,
 } from './types.js';
 import { SessionRecordingService } from './SessionRecordingService.js';
+import { hasUncleanShutdownMarker } from './durableAppend.js';
 import { SessionDiscovery } from './SessionDiscovery.js';
 import {
   SessionLockManager,
@@ -328,6 +329,15 @@ export async function resumeSession(
     }
     lockedSession = locked;
     replayResult = replay;
+  }
+
+  if (
+    hasUncleanShutdownMarker(request.chatsDir, replayResult.metadata.sessionId)
+  ) {
+    replayResult.warnings.push(
+      'Previous run did not shut down cleanly (running marker present); ' +
+        'the tail of the prior session may be missing.',
+    );
   }
 
   // Steps 5-7: Initialize recording for append

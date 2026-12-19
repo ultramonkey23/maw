@@ -20,6 +20,7 @@ import {
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import { syncDirectory, writeFileDurable } from '../recording/durableAppend.js';
 import { type IContent } from '../services/history/IContent.js';
 import { DebugLogger } from '../debug/index.js';
 import type { LocalMediaStore } from './local-media-store.js';
@@ -404,8 +405,9 @@ export class SessionPersistenceService {
 
     const restorePath = `${this.sessionFilePath}.restore.${crypto.randomUUID()}.tmp`;
     try {
-      await fs.promises.writeFile(restorePath, previousTargetBytes);
+      await writeFileDurable(restorePath, previousTargetBytes);
       await fs.promises.rename(restorePath, this.sessionFilePath);
+      await syncDirectory(path.dirname(this.sessionFilePath));
     } catch (error: unknown) {
       try {
         await fs.promises.rm(restorePath, { force: true });
@@ -553,7 +555,7 @@ export class SessionPersistenceService {
       );
       state.previousContents = await this.readPersistenceTarget();
       await fs.promises.mkdir(this.chatsDir, { recursive: true });
-      await fs.promises.writeFile(state.tempPath, serialized, 'utf-8');
+      await writeFileDurable(state.tempPath, serialized);
     } catch (error: unknown) {
       const failures: unknown[] = [error];
       await collectPersistenceCleanupFailure(failures, () =>
@@ -603,6 +605,7 @@ export class SessionPersistenceService {
       state.admittedHistory,
     );
     await fs.promises.rename(state.tempPath, this.sessionFilePath);
+    await syncDirectory(path.dirname(this.sessionFilePath));
     state.published = true;
     await state.durableMedia.finalize();
     await this.releasePreparedOwnership(state);
@@ -709,13 +712,14 @@ export class SessionPersistenceService {
       this.pendingBytes += accountingDelta;
       reservedContentIds = await this.reserveMedia(admittedHistory, ownerId);
       await fs.promises.mkdir(this.chatsDir, { recursive: true });
-      await fs.promises.writeFile(tempPath, serialized, 'utf-8');
+      await writeFileDurable(tempPath, serialized);
       await publishRecordedFile(
         this.mediaStore,
         { admittedHistory, tempPath },
         this.sessionFilePath,
         fs.promises.rename,
       );
+      await syncDirectory(path.dirname(this.sessionFilePath));
       logger.debug(
         'Session saved:',
         savedPersistenceSummary(this.sessionFilePath, admittedHistory, pending),

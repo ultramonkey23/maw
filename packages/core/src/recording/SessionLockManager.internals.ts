@@ -92,6 +92,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import * as os from 'node:os';
 import {
   isHardLinkUnavailable,
   linkOrCopyExclusive,
@@ -108,6 +109,22 @@ import {
 
 /** Fixed age bound for PID-reuse staleness (48 hours). */
 const LOCK_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+
+/**
+ * How often a live owner refreshes its lock mtime. The 48h PID-reuse
+ * bound must judge silence, not session age: a session legitimately
+ * running past 48h was previously takeover-eligible while alive.
+ */
+const LOCK_HEARTBEAT_MS = 60 * 60 * 1000;
+
+/** True when the lock payload names a different host than this one. */
+function isForeignHost(hostname: unknown): boolean {
+  return (
+    typeof hostname === 'string' &&
+    hostname !== '' &&
+    hostname !== os.hostname()
+  );
+}
 
 /** Suffix for the per-session transition guard file. */
 const TRANSITION_GUARD_SUFFIX = '.tguard';
@@ -146,6 +163,9 @@ export async function acquire(
   const lockTimestamp = new Date().toISOString();
   const lockContent = JSON.stringify({
     pid: process.pid,
+    // PID liveness is host-local; without the hostname a lock synced or
+    // shared from another machine is judged by an unrelated local PID.
+    hostname: os.hostname(),
     timestamp: lockTimestamp,
     sessionId,
     ownerToken,
@@ -162,6 +182,12 @@ export async function acquire(
   }
 
   ownedLockPaths.set(lockPath, ownerToken);
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    // mtime only: payload/ownership identity is untouched.
+    void fs.utimes(lockPath, now, now).catch(() => {});
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
   let released = false;
   return {
     lockPath,
@@ -170,6 +196,7 @@ export async function acquire(
     release: async (): Promise<void> => {
       if (released) return;
       released = true;
+      clearInterval(heartbeat);
       ownedLockPaths.delete(lockPath);
       // Ownership-checked release: only unlink when the on-disk lock still
       // carries our owner token.  This prevents removing a lock that another
@@ -381,12 +408,17 @@ export async function checkStale(lockPath: string): Promise<boolean> {
     return false;
   }
 
-  let lockData: { pid?: unknown };
+  let lockData: { pid?: unknown; hostname?: unknown };
   try {
     lockData = JSON.parse(content);
   } catch {
     // Corrupt JSON — treat as busy, not instantly stale (Item 3).
     return false;
+  }
+  if (isForeignHost(lockData.hostname)) {
+    // Local PID probing says nothing about a foreign owner's liveness;
+    // only the age bound (refreshed by the owner's heartbeat) applies.
+    return isOlderThanBound(lockPath);
   }
 
   // Validate PID as a positive safe integer before process.kill so that an
@@ -655,7 +687,12 @@ export async function checkStaleWithPidReuse(
     return isOlderThanBound(lockPath);
   }
 
-  let lockData: { pid?: unknown; timestamp?: unknown };
+  let lockData: {
+    pid?: unknown;
+    timestamp?: unknown;
+    hostname?: unknown;
+    sessionId?: unknown;
+  };
   try {
     lockData = JSON.parse(content);
   } catch {
@@ -675,12 +712,14 @@ export async function checkStaleWithPidReuse(
   }
   const lockPid = lockData.pid;
 
-  try {
-    process.kill(lockPid, 0);
-  } catch (error: unknown) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EPERM') {
-      return true; // ESRCH -> dead PID -> stale.
+  if (!isForeignHost(lockData.hostname)) {
+    try {
+      process.kill(lockPid, 0);
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM') {
+        return true; // ESRCH -> dead PID -> stale.
+      }
     }
   }
 
@@ -695,7 +734,19 @@ export async function checkStaleWithPidReuse(
   if (!Number.isFinite(timestampMs)) {
     return isOlderThanBound(lockPath);
   }
-  return Date.now() - timestampMs > LOCK_MAX_AGE_MS;
+  // Judge silence, not age: the owner's heartbeat refreshes mtime, so a
+  // live >48h session stays owned while an abandoned lock goes stale.
+  let lastSeenMs = timestampMs;
+  try {
+    // Session locks heartbeat their mtime; transition guards (claimToken
+    // payloads, no sessionId) do not and keep timestamp-age judgement.
+    if (typeof lockData.sessionId === 'string') {
+      lastSeenMs = Math.max(lastSeenMs, (await fs.stat(lockPath)).mtimeMs);
+    }
+  } catch {
+    // Keep timestamp-only judgement.
+  }
+  return Date.now() - lastSeenMs > LOCK_MAX_AGE_MS;
 }
 
 /**

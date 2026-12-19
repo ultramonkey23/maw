@@ -742,6 +742,7 @@ export interface AgentSessionControl {
         sessionId: string,
         reason: string,
       ) => void;
+      readonly onReplayWarnings?: (warnings: readonly string[]) => void;
     },
   ): Promise<readonly AgentHistoryItem[]>;
   /** Creates a durable branch point in the active recording. */

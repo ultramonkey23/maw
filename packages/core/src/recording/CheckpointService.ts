@@ -17,7 +17,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { replaySession } from './ReplayEngine.js';
-import { appendDurable } from './durableAppend.js';
+import { appendDurable, writeFileDurable } from './durableAppend.js';
 import { SessionDiscovery } from './SessionDiscovery.js';
 import {
   SessionLockManager,
@@ -92,7 +92,7 @@ async function runWithFileRollback<T>(
     const failures: unknown[] = [error];
     for (const snapshot of snapshots) {
       try {
-        await fs.writeFile(snapshot.filePath, snapshot.content);
+        await writeFileDurable(snapshot.filePath, snapshot.content);
       } catch (rollbackError: unknown) {
         failures.push(rollbackError);
       }

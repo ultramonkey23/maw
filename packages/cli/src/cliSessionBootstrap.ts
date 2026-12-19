@@ -235,6 +235,13 @@ async function resumeOwnerRecording(
         onStartupRestoreFailure: (sessionId, reason) => {
           restoreWarning = `Could not restore conversation history (session ${sessionId}): ${reason}. Falling back to a new session.`;
         },
+        onReplayWarnings: (warnings) => {
+          recordStartupWarning(
+            startupWarnings,
+            `Resumed session recovered with ${warnings.length} replay warning(s):\n` +
+              warnings.slice(0, 5).join('\n'),
+          );
+        },
       },
     );
   } catch (error: unknown) {

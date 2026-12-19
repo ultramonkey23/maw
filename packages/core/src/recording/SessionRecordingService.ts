@@ -29,7 +29,7 @@ import {
   containsRecordedMedia,
 } from '../storage/recorded-media-transfer.js';
 import * as fs from 'node:fs/promises';
-import { appendDurable } from './durableAppend.js';
+import * as durable from './durableAppend.js';
 import * as path from 'node:path';
 import {
   mkdirSync,
@@ -351,13 +351,8 @@ export class SessionRecordingService {
    * a model can produce content.
    */
   private reportHighWater(): void {
-    if (
-      this.highWaterReported ||
-      this.queue.length + this.preContentBuffer.length <
-        QUEUE_HIGH_WATER_RECORDS
-    ) {
-      return;
-    }
+    const pending = this.queue.length + this.preContentBuffer.length;
+    if (this.highWaterReported || pending < QUEUE_HIGH_WATER_RECORDS) return;
     this.highWaterReported = true;
     debugLogger.error(
       `[SessionRecording] pending queue exceeded ${QUEUE_HIGH_WATER_RECORDS} records ` +
@@ -392,6 +387,9 @@ export class SessionRecordingService {
     const filePath = path.join(this.chatsDir, fileName);
     mkdirSync(this.chatsDir, { recursive: true });
     writeFileSync(filePath, '', { flag: 'wx' });
+    // The new file's directory entry must be durable, not just its
+    // (fsynced) contents, or power loss can drop the recording whole.
+    durable.writeRunningMarkerSync(this.chatsDir, this.sessionId);
     this.filePath = filePath;
     this.startChatsDirWatcher();
   }
@@ -463,13 +461,13 @@ export class SessionRecordingService {
         .split('\n')
         .map((line): unknown => JSON.parse(line));
       if (!containsRecordedMedia(records)) {
-        await appendDurable(filePath, lines);
+        await durable.appendDurable(filePath, lines);
         return true;
       }
       const before = await fs.stat(filePath);
       await publishRecordedMedia(this.mediaStore, records, async () => {
         try {
-          await appendDurable(filePath, lines);
+          await durable.appendDurable(filePath, lines);
         } catch (error) {
           try {
             await fs.truncate(filePath, before.size);
@@ -603,6 +601,7 @@ export class SessionRecordingService {
     this.preContentBuffer = [];
     this.preContentBytes = 0;
     this.sessionTitle = title;
+    durable.writeRunningMarkerSync(this.chatsDir, this.sessionId);
     this.startChatsDirWatcher();
   }
 
@@ -635,6 +634,8 @@ export class SessionRecordingService {
       }
       this.chatsDirWatcher = null;
     }
+    if (failures.length === 0)
+      durable.clearRunningMarkerSync(this.chatsDir, this.sessionId);
     const lockHandle = this.lockHandle;
     try {
       await lockHandle?.release();

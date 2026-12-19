@@ -245,18 +245,14 @@ export class SessionControl implements AgentSessionControl {
         sessionId: string,
         reason: string,
       ) => void;
+      readonly onReplayWarnings?: (warnings: readonly string[]) => void;
     },
   ): Promise<readonly IContent[]> {
     // FINDING A1: serialize through the op-chain mutex so a concurrent
     // resume/setRecording/dispose cannot interleave their multi-await
     // recording/integration/lock swaps (use-after-free / orphaned lock).
     return this.runExclusive(async () => {
-      if (target === 'latest')
-        return this.resumeInternal(
-          target,
-          options?.startup,
-          options?.onStartupRestoreFailure,
-        );
+      if (target === 'latest') return this.resumeInternal(target, options);
       await this.recordingLifetime.ensureSubscribed();
       const targets = await this.continueTargets();
       const resolved = SessionDiscovery.resolveContinueRef(target, targets);
@@ -271,11 +267,7 @@ export class SessionControl implements AgentSessionControl {
         );
         return this.nativeHistory.getHistory();
       }
-      return this.resumeInternal(
-        resolved.target.session.sessionId,
-        options?.startup,
-        options?.onStartupRestoreFailure,
-      );
+      return this.resumeInternal(resolved.target.session.sessionId, options);
     });
   }
 
@@ -303,8 +295,7 @@ export class SessionControl implements AgentSessionControl {
    */
   private async resumeInternal(
     target: 'latest' | string,
-    startup = false,
-    onStartupRestoreFailure?: (sessionId: string, reason: string) => void,
+    options?: Parameters<SessionControl['resume']>[1],
   ): Promise<readonly IContent[]> {
     await this.recordingLifetime.ensureSubscribed();
     const request: ResumeRequest = {
@@ -323,12 +314,19 @@ export class SessionControl implements AgentSessionControl {
       throw new Error(`Failed to resume session: ${result.error}`);
     }
     warnSkippedRecordings(logger(), result.skippedRecordings);
+    if (result.warnings.length > 0) {
+      // Replay loss must reach the user, not only the recording file.
+      logger().warn(
+        `Replay warnings: ${result.warnings.slice(0, 5).join('; ')}`,
+      );
+      options?.onReplayWarnings?.(result.warnings);
+    }
     await this.commitPreparedSession(
       result.recording,
       result.lockHandle,
       result.history,
-      startup,
-      onStartupRestoreFailure,
+      options?.startup,
+      options?.onStartupRestoreFailure,
     );
     return result.history;
   }
